@@ -5,6 +5,7 @@ on:
 
 env:
   CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+  MUPEN64PLUS_NX_REF: 8623e490a8773fcb6c10f424cebbdb0ac44e88ea
 
 jobs:
   SyncUpstream:
@@ -99,14 +100,16 @@ jobs:
           $citra2 = "pkg\msvc\msvc-uwp\cores\x64\cores\citra_libretro.dll"
           Remove-Item -Path $empty1, $empty2, $citra1, $citra2 -ErrorAction SilentlyContinue
 
-      - name: Install GCC runtime
-        if: matrix.all_cores
+      - name: Install MSYS2
+        if: matrix.all_cores || matrix.config == 'ReleaseANGLE'
         id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: false
-          install: mingw-w64-x86_64-gcc-libs
+          install: >-
+            mingw-w64-x86_64-gcc-libs
+            ${{ matrix.config == 'ReleaseANGLE' && 'make mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm' || '' }}
 
       # Some nightly cores import the MSVC or GCC runtime; the package
       # root is on their DLL search path.
@@ -133,10 +136,55 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "pkg\msvc\x64" | Out-Null
           Set-Content "pkg\msvc\x64\runtimes.md" @(
-              "## Bundled Runtime Libraries"
+              "## Bundled Components"
               "* Microsoft Visual C++ runtime $($redist.Name), redistributed with Visual Studio"
               "* GCC runtime from MSYS2: $($versions -join ', '). Licenses: https://packages.msys2.org, source: https://repo.msys2.org/mingw/sources/"
           )
+
+      # The nightly Mupen64Plus-Next imports opengl32.dll, which the
+      # ANGLE build does not have.
+      - name: Checkout Mupen64Plus-Next
+        if: matrix.config == 'ReleaseANGLE'
+        uses: actions/checkout@v4
+        with:
+          repository: libretro/mupen64plus-libretro-nx
+          ref: ${{ env.MUPEN64PLUS_NX_REF }}
+          path: mupen64plus-libretro-nx
+
+      - name: Build Mupen64Plus-Next for ANGLE
+        if: matrix.config == 'ReleaseANGLE'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ws="$(cygpath -u "$GITHUB_WORKSPACE")"
+          angle="$ws/pkg/msvc/msvc-uwp/ANGLE/x64"
+          cores="$ws/pkg/msvc/msvc-uwp/cores/x64"
+
+          # Stock Khronos headers, as on Android: ANGLE's gl2ext.h claims
+          # GL_EXT_direct_state_access and hides GLideN64's glext.h types.
+          gl=https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/6af574a14089ccfee87efe230ebcdd8742859813/api
+          egl=https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/aa39a34729e6d20b0b982e279c351976a5c91075/api
+          for f in GLES2/gl2.h GLES2/gl2ext.h GLES2/gl2platform.h GLES3/gl3.h GLES3/gl31.h GLES3/gl32.h GLES3/gl3platform.h; do
+            curl -fsSL --create-dirs -o "/mingw64/include/$f" "$gl/$f"
+          done
+          for f in EGL/egl.h EGL/eglext.h EGL/eglplatform.h KHR/khrplatform.h; do
+            curl -fsSL --create-dirs -o "/mingw64/include/$f" "$egl/$f"
+          done
+
+          make -C mupen64plus-libretro-nx -j"$(nproc)" GLES3=1 GL_LIB="-L$angle -lGLESv2" EGL_LIB="-L$angle -lEGL"
+          core=mupen64plus-libretro-nx/mupen64plus_next_libretro.dll
+          cp "$core" "$cores/cores/"
+          for dll in $(objdump -p "$core" | awk '/DLL Name:/ {print $3}' | tr -d '\r'); do
+            if [ -f "/mingw64/bin/$dll" ]; then
+              cp "/mingw64/bin/$dll" "$cores/"
+              echo "Packaged $dll"
+            fi
+          done
+
+          notes="$ws/pkg/msvc/x64/runtimes.md"
+          mkdir -p "$(dirname "$notes")"
+          [ -f "$notes" ] || echo "## Bundled Components" > "$notes"
+          echo "* Mupen64Plus-Next for ANGLE, GPL-2.0, source: https://github.com/libretro/mupen64plus-libretro-nx/tree/$MUPEN64PLUS_NX_REF" >> "$notes"
       - name: Write uwp_assets_init source files
         shell: pwsh
         run: |
@@ -303,10 +351,9 @@ jobs:
               --pretty=format:"* %s (%h)" \
               -- ':!.github' >> release_notes.md
           fi
-          RUNTIMES=$(find artifacts -name runtimes.md | head -n 1)
-          if [ -n "$RUNTIMES" ]; then
+          if ls artifacts/*/runtimes.md > /dev/null 2>&1; then
             printf '\n\n' >> release_notes.md
-            cat "$RUNTIMES" >> release_notes.md
+            cat artifacts/*/runtimes.md | awk '!seen[$0]++' >> release_notes.md
           fi
       - name: Create a new release
         uses: softprops/action-gh-release@v2
