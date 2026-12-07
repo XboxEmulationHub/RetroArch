@@ -353,7 +353,7 @@ jobs:
           fi
           if ls artifacts/*/runtimes.md > /dev/null 2>&1; then
             printf '\n\n' >> release_notes.md
-            cat artifacts/*/runtimes.md | awk '!seen[$0]++' >> release_notes.md
+            cat artifacts/*/runtimes.md | tr -d '\r' | awk '!seen[$0]++' >> release_notes.md
           fi
       - name: Create a new release
         uses: softprops/action-gh-release@v2
