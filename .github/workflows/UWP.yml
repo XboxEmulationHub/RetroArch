@@ -74,7 +74,7 @@ jobs:
         run: |
           if ("${{ matrix.all_cores }}" -eq "true") {
               $baseUrl = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/"
-              $coresDir = "pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\cores\"
+              $coresDir = "pkg\msvc\msvc-uwp\cores\x64\cores\"
               
               # Scrape the directory listing for all .zip links
               $page = Invoke-WebRequest -Uri $baseUrl -UseBasicParsing
@@ -93,17 +93,17 @@ jobs:
           }
           if ("${{ matrix.config }}" -eq "ReleaseANGLE") {
               curl.exe -L "https://github.com/TheRhysWyrill/RA-Xbox-Files/raw/main/Angle%20Cores.zip" --output Angle_Cores.zip
-              7z x Angle_Cores.zip -aoa -o"pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\cores" *.* -r -y
+              7z x Angle_Cores.zip -aoa -o"pkg\msvc\msvc-uwp\cores\x64\cores" *.* -r -y
           }
           curl.exe -L "https://github.com/TheRhysWyrill/RA-Xbox-Files/raw/main/DLLs.zip.001" --output DLLs.zip.001
           curl.exe -L "https://github.com/TheRhysWyrill/RA-Xbox-Files/raw/main/DLLs.zip.002" --output DLLs.zip.002
-          7z x DLLs.zip.001 -o"pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64" *.* -r -y
+          7z x DLLs.zip.001 -o"pkg\msvc\msvc-uwp\cores\x64" *.* -r -y
           
           # Clean up unneeded files securely
-          $empty1 = "pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\.empty"
-          $empty2 = "pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\cores\.empty"
-          $citra1 = "pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\cores\citra2018_libretro.dll"
-          $citra2 = "pkg\msvc-uwp\RetroArch-msvcUWP\cores\x64\cores\citra_libretro.dll"
+          $empty1 = "pkg\msvc\msvc-uwp\cores\x64\.empty"
+          $empty2 = "pkg\msvc\msvc-uwp\cores\x64\cores\.empty"
+          $citra1 = "pkg\msvc\msvc-uwp\cores\x64\cores\citra2018_libretro.dll"
+          $citra2 = "pkg\msvc\msvc-uwp\cores\x64\cores\citra_libretro.dll"
           Remove-Item -Path $empty1, $empty2, $citra1, $citra2 -ErrorAction SilentlyContinue
       - name: Write uwp_assets_init source files
         shell: pwsh
@@ -172,9 +172,9 @@ jobs:
           #endif
           }
           '@
-          New-Item -ItemType Directory -Force -Path "uwp"
-          Set-Content -Path "uwp\uwp_assets_init.h" -Value $header
-          Set-Content -Path "uwp\uwp_assets_init.cpp" -Value $source
+          New-Item -ItemType Directory -Force -Path "os\uwp"
+          Set-Content -Path "os\uwp\uwp_assets_init.h" -Value $header
+          Set-Content -Path "os\uwp\uwp_assets_init.cpp" -Value $source
       - name: Patch source files and vcxproj
         shell: pwsh
         run: |
@@ -199,22 +199,22 @@ jobs:
           "@
           Add-Content "menu\cbs\menu_cbs_ok.c" $wrapper
           # Patch uwp_main.cpp using purely literal string replacements
-          $main = Get-Content "uwp\uwp_main.cpp" -Raw
+          $main = Get-Content "os\uwp\uwp_main.cpp" -Raw
           
           $main = $main.Replace('#include "uwp_async.h"', "#include `"uwp_async.h`"`r`n#include `"uwp_assets_init.h`"")
           $main = $main.Replace('if ((ret = rarch_main(', "uwp_init_assets();`r`n   if ((ret = rarch_main(")
           $main = $main.Replace('task_queue_check();', "task_queue_check();`r`n      uwp_check_asset_updates();")
           
-          Set-Content "uwp\uwp_main.cpp" $main
+          Set-Content "os\uwp\uwp_main.cpp" $main
           # Patch vcxproj
-          $vcx = Get-Content "pkg\msvc-UWP\RetroArch-msvcUWP\RetroArch-msvcUWP.vcxproj" -Raw
-          $inject = '<ItemGroup><ClCompile Include="..\..\..\uwp\uwp_assets_init.cpp" /></ItemGroup>'
+          $vcx = Get-Content "pkg\msvc\msvc-uwp\RetroArch-msvc2026-UWP.vcxproj" -Raw
+          $inject = '<ItemGroup><ClCompile Include="..\..\..\os\uwp\uwp_assets_init.cpp" /></ItemGroup>'
           $vcx = $vcx.Replace('</Project>', "$inject`r`n</Project>")
-          Set-Content "pkg\msvc-UWP\RetroArch-msvcUWP\RetroArch-msvcUWP.vcxproj" $vcx
+          Set-Content "pkg\msvc\msvc-uwp\RetroArch-msvc2026-UWP.vcxproj" $vcx
       - name: Compile Application
         shell: pwsh
         run: |
-          msbuild pkg\msvc-UWP\RetroArch-msvcUWP.sln `
+          msbuild pkg\msvc\RetroArch-msvc2026-UWP.sln `
           /p:AppxBundle=Always `
           /p:UapAppxPackageBuildMode=SideloadOnly `
           /p:AppxBundlePlatforms="x64" `
@@ -223,13 +223,13 @@ jobs:
       - name: Grab AppX package
         shell: pwsh
         run: |
-          $src = Get-Item "pkg\msvc-uwp\x64\${{ matrix.folder }}\RetroArch-msvcUWP\${{ matrix.appx_pattern }}" | Select-Object -First 1
-          Copy-Item $src.FullName "pkg\msvc-uwp\x64\${{ matrix.name }}.appx"
+          $src = Get-Item "pkg\msvc\x64\${{ matrix.folder }}\RetroArch-msvc2026-UWP\${{ matrix.appx_pattern }}" | Select-Object -First 1
+          Copy-Item $src.FullName "pkg\msvc\x64\${{ matrix.name }}.appx"
       - name: Upload AppX package
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ./pkg/msvc-uwp/x64/${{ matrix.name }}.appx
+          path: ./pkg/msvc/x64/${{ matrix.name }}.appx
 
   Publish-release:
     needs: Build
