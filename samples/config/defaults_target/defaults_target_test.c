@@ -4,10 +4,12 @@
  * defaults without ever swapping the pointer other threads read. */
 #include "../../../configuration.c"
 #include "../../../libretro-common/compat/compat_strl.c"
+#include "../../../gfx/video_views.c"
 
 #include <stdio.h>
 
 struct defaults g_defaults;
+void RARCH_ERR(const char *fmt, ...) { (void)fmt; }
 
 bool *audio_get_bool_ptr(enum audio_action action)
 {

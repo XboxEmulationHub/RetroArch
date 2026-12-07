@@ -41,67 +41,47 @@ jobs:
   samples-cores:
     name: Build and run samples/cores
     runs-on: ubuntu-latest
+    env:
+      APT_PKGS: build-essential pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libv4l-dev libasound2-dev ccache libavdevice-dev libavfilter-dev libpipewire-0.3-dev mesa-vulkan-drivers libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri
     timeout-minutes: 25
 
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          pkgs="build-essential pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libv4l-dev libasound2-dev"
-          if dpkg -s $pkgs >/dev/null 2>&1; then
-            echo "All packages already present on runner image; skipping apt."
-            exit 0
-          fi
-          for i in 1 2 3; do
-            sudo timeout 90 apt-get update -y \
-              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 && break
-            echo "apt-get update failed (attempt $i); retrying in 10s"
-            sleep 10
-          done
-          # Fetch first, under a bound: a download is safe to stop and
-          # resumes, an install is not. A mirror that stalls is left for
-          # the main archive on the next attempt.
-          for i in 1 2 3; do
-            sudo timeout 240 apt-get install -y --download-only \
-              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-              $pkgs && break
-            [ $i = 3 ] && exit 1
-            echo "package download failed or stalled (attempt $i); retrying from archive.ubuntu.com"
-            if [ ! -d /etc/apt/ra-orig ]; then
-              sudo mkdir /etc/apt/ra-orig
-              sudo cp -a /etc/apt/sources.list.d /etc/apt/ra-orig/
-              [ ! -f /etc/apt/sources.list ] || sudo cp -a /etc/apt/sources.list /etc/apt/ra-orig/
-            fi
-            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do
-              [ -f "$f" ] || continue
-              sudo sed -i -e 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu/#g' \
-                -e 's#http://azure\.archive\.ubuntu\.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$f"
-            done
-            # A refresh cut short or refused leaves apt no package lists: it
-            # is retried, without translations or command-not-found data, and
-            # the mirror is put back when the archive will not answer either.
-            upd="-o Acquire::Retries=3 -o Acquire::http::Timeout=30
-              -o Acquire::Languages=none
-              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-              -o APT::Update::Error-Mode=any"
-            ok=0
-            for j in 1 2; do
-              sudo timeout 120 apt-get update -y $upd && { ok=1; break; }
-            done
-            if [ $ok = 0 ]; then
-              sudo rm -rf /etc/apt/sources.list.d
-              sudo cp -a /etc/apt/ra-orig/sources.list.d /etc/apt/
-              [ ! -f /etc/apt/ra-orig/sources.list ] || sudo cp -a /etc/apt/ra-orig/sources.list /etc/apt/
-              sudo rm -rf /etc/apt/ra-orig
-              sudo timeout 120 apt-get update -y $upd || true
-            fi
-          done
-          sudo apt-get install -y \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-            $pkgs
-
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Apt cache key
+        id: apt
+        run: sh .github/workflows/scripts/apt-cache-key.sh "$APT_PKGS"
+
+      - name: Restore apt cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: sh .github/workflows/scripts/apt-install.sh $APT_PKGS
+
+      - name: Save apt cache
+        if: env.APT_CACHE_SAVE == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
+
+      - name: Select software Vulkan for CPU fixtures
+        run: |
+          set -eu
+          for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+            if [ -f "$icd" ]; then
+              printf 'VK_ICD_FILENAMES=%s\n' "$icd" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "Lavapipe ICD is missing" >&2
+          exit 1
 
       - name: Link with lld
         run: sh .github/workflows/scripts/use-lld.sh
@@ -117,7 +97,6 @@ jobs:
       - name: Enable ccache
         run: |
           set -eu
-          command -v ccache >/dev/null 2>&1 || sudo apt-get install -y -qq ccache
           export CCACHE_DIR="$HOME/.ccache"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
@@ -129,8 +108,6 @@ jobs:
         working-directory: samples/camera/ffmpeg_live
         run: |
           set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libavdevice-dev libavfilter-dev
           # The camera driver against lavfi: built with its input
           # format set to libavfilter, a filter graph is the device and
           # the whole pipeline runs with no camera attached - avformat
@@ -163,7 +140,6 @@ jobs:
         working-directory: samples/camera/pipewire_poll
         run: |
           set -eu
-          sudo apt-get install -y -qq libpipewire-0.3-dev
           # The pipewire camera driver's poll against a scripted
           # stream, the pw_stream calls link-wrapped: an empty queue
           # returns at once, and every buffer the poll takes - valid,
@@ -176,6 +152,31 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
              timeout 60 ./pipewire_poll_test
           echo "[pass] pipewire_poll_test (ASan)"
+
+      - name: FFmpeg hardware-context replacement (plain, ASan + UBSan)
+        working-directory: samples/cores/ffmpeg_hw_context
+        run: |
+          set -eu
+          make clean
+          make check
+          make clean
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            make check SANITIZER=address,undefined
+          python3 gles_upload.py
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g1' python3 gles_upload.py
+
+      - name: FFmpeg subtitle hand-off to the renderer (plain, ASan + UBSan, TSan)
+        working-directory: samples/cores/ffmpeg_ass_events
+        run: |
+          set -eu
+          make clean
+          make check
+          make clean
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            make check SANITIZER=address,undefined
+          make clean
+          TSAN_OPTIONS=halt_on_error=1 make check SANITIZER=thread
 
       - name: Build and run ffmpeg_sweep_test (plain, ASan + UBSan, TSan)
         shell: bash
@@ -233,6 +234,27 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1:suppressions=../ffmpeg_audio_pipe/tsan.supp \
              timeout 60 ./ffmpeg_finished_wait_test
           echo "[pass] ffmpeg_finished_wait_test"
+
+      - name: Build and run ffmpeg_gl_planar_test (ASan + UBSan, TSan)
+        shell: bash
+        working-directory: samples/cores/ffmpeg_gl_planar
+        run: |
+          set -eu
+          # The core's GL video path in an EGL surfaceless context on
+          # Mesa's software rasteriser: I420, odd-sized I420, NV12,
+          # full-range and BT.709 clips drawn from their own planes,
+          # with sws_scale() counted to prove it, against swscale; a
+          # 4:4:4 clip still through the scaler.
+          make clean SANITIZER=address,undefined && make -j$(nproc) all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+             timeout 600 ./ffmpeg_gl_planar_test | tee gl_planar.log
+          grep -q "PASS ffmpeg_gl_planar_test" gl_planar.log
+          make clean SANITIZER=thread && make -j$(nproc) all SANITIZER=thread
+          TSAN_OPTIONS=halt_on_error=1:suppressions=tsan.supp \
+             timeout 900 ./ffmpeg_gl_planar_test | tee gl_planar.log
+          grep -q "PASS ffmpeg_gl_planar_test" gl_planar.log
+          rm -f gl_planar.log
+          echo "[pass] ffmpeg_gl_planar_test"
 
       - name: Build and run ffmpeg_audio_pipe_test (ASan + UBSan, TSan)
         shell: bash

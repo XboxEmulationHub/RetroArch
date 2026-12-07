@@ -29,9 +29,6 @@
 #include <compat/strl.h>
 #include <retro_atomic.h>
 #include <rthreads/rthreads.h>
-#ifdef RETRO_ATOMIC_HAS_PTR
-#include <rthreads/retro_eventcount.h>
-#endif
 
 #include "video_mode_select.h"
 
@@ -91,6 +88,7 @@ typedef struct
 
 typedef struct
 {
+   mpsc_stack_node_t node;   /* replaced, waiting for its callers */
    unsigned       serial;
    unsigned       layout_mode;
    mdc_monitor_t *mon;
@@ -974,26 +972,16 @@ typedef struct mdc_request
    float              hz;
 } mdc_request_t;
 
-/* What the worker and its callers share. With pointer atomics nothing
- * here takes a lock: the worker publishes a snapshot by swapping the
- * pointer, a caller reading one counts itself in and out, and the
- * worker frees the snapshot it replaced once nobody is counted in.
- * Requests are pushed on a list the worker takes whole. Other backends
- * keep the snapshot and a fixed queue under a lock. */
+/* What the worker and its callers share, without a lock: the worker
+ * publishes a snapshot by swapping the pointer, a caller reading one
+ * enters and leaves, and the snapshot it replaced is freed once no
+ * caller is in, by whichever is last out (retro_retire.h). Requests
+ * are pushed on a list the worker takes whole. */
 typedef struct mdc_ctl
 {
-#ifdef RETRO_ATOMIC_HAS_PTR
    retro_atomic_ptr_t state;   /* mdc_state_t, NULL until Mutter answers */
-   retro_atomic_int_t users;   /* callers looking at a snapshot */
-   retro_eventcount_t idle;    /* notified as the last one leaves */
+   retro_retire_t     retire;
    retro_atomic_ptr_t reqs;    /* mdc_request_t, newest first */
-#else
-   slock_t      *lock;
-   mdc_state_t  *state;
-   int           status;
-   unsigned      nreq;
-   mdc_request_t req[MDC_MAX_REQUESTS];
-#endif
    int           wake[2];
 } mdc_ctl_t;
 
@@ -1045,21 +1033,22 @@ static enum mutter_dc_result mdc_check(const mdc_state_t *st,
    return MUTTER_DC_OK;
 }
 
-#ifdef RETRO_ATOMIC_HAS_PTR
+static void mdc_state_free_node(mpsc_stack_node_t *node)
+{
+   mdc_state_free((mdc_state_t*)node);
+}
+
 /* The snapshot, for the caller to read until mdc_state_put(); NULL
- * until Mutter has answered. Counted in before the pointer is read, so
- * the worker either sees the count or has already swapped. */
+ * until Mutter has answered. */
 static const mdc_state_t *mdc_state_get(mdc_ctl_t *ctl)
 {
-   (void)retro_atomic_fetch_add_seq_cst_int(&ctl->users, 1);
-   retro_atomic_thread_fence_seq_cst();
+   retro_retire_enter(&ctl->retire);
    return (const mdc_state_t*)retro_atomic_load_acquire_ptr(&ctl->state);
 }
 
 static void mdc_state_put(mdc_ctl_t *ctl)
 {
-   if (retro_atomic_fetch_sub_int(&ctl->users, 1) == 1)
-      retro_eventcount_notify(&ctl->idle);
+   retro_retire_leave(&ctl->retire, mdc_state_free_node);
 }
 
 static bool mdc_present(mdc_ctl_t *ctl)
@@ -1074,23 +1063,7 @@ static void mdc_publish(mdc_ctl_t *ctl, mdc_state_t *st, int status)
    mdc_state_t *old = (mdc_state_t*)
       retro_atomic_exchange_ptr(&ctl->state, st);
    (void)status;
-   if (!old)
-      return;
-   retro_atomic_thread_fence_seq_cst();
-   for (;;)
-   {
-      int key;
-      if (!retro_atomic_load_seq_cst_int(&ctl->users))
-         break;
-      key = retro_eventcount_prepare_wait(&ctl->idle);
-      if (!retro_atomic_load_seq_cst_int(&ctl->users))
-      {
-         retro_eventcount_cancel_wait(&ctl->idle);
-         break;
-      }
-      retro_eventcount_commit_wait(&ctl->idle, key);
-   }
-   mdc_state_free(old);
+   retro_retire(&ctl->retire, old ? &old->node : NULL, mdc_state_free_node);
 }
 
 static bool mdc_request_push(mdc_ctl_t *ctl, const mdc_request_t *r)
@@ -1129,57 +1102,6 @@ static unsigned mdc_requests_take(mdc_ctl_t *ctl, mdc_request_t *out)
    }
    return n;
 }
-#else
-static const mdc_state_t *mdc_state_get(mdc_ctl_t *ctl)
-{
-   slock_lock(ctl->lock);
-   return ctl->status == MDC_STATUS_PRESENT ? ctl->state : NULL;
-}
-
-static void mdc_state_put(mdc_ctl_t *ctl)
-{
-   slock_unlock(ctl->lock);
-}
-
-static bool mdc_present(mdc_ctl_t *ctl)
-{
-   bool ret = mdc_state_get(ctl) != NULL;
-   mdc_state_put(ctl);
-   return ret;
-}
-
-static void mdc_publish(mdc_ctl_t *ctl, mdc_state_t *st, int status)
-{
-   mdc_state_t *old;
-   slock_lock(ctl->lock);
-   old         = ctl->state;
-   ctl->state  = st;
-   ctl->status = status;
-   slock_unlock(ctl->lock);
-   mdc_state_free(old);
-}
-
-static bool mdc_request_push(mdc_ctl_t *ctl, const mdc_request_t *r)
-{
-   slock_lock(ctl->lock);
-   /* A full queue keeps its newest slot for the newest request. */
-   ctl->req[ctl->nreq < MDC_MAX_REQUESTS
-      ? ctl->nreq++ : MDC_MAX_REQUESTS - 1] = *r;
-   slock_unlock(ctl->lock);
-   return true;
-}
-
-static unsigned mdc_requests_take(mdc_ctl_t *ctl, mdc_request_t *out)
-{
-   unsigned n;
-   slock_lock(ctl->lock);
-   n = ctl->nreq;
-   memcpy(out, ctl->req, n * sizeof(out[0]));
-   ctl->nreq = 0;
-   slock_unlock(ctl->lock);
-   return n;
-}
-#endif
 
 static void mdc_worker(void *data)
 {
@@ -1282,13 +1204,7 @@ static mdc_ctl_t *mdc_start(void)
    if (!(ctl = (mdc_ctl_t*)calloc(1, sizeof(*ctl))))
       return NULL;
    ctl->wake[0] = ctl->wake[1] = -1;
-   if (
-#ifdef RETRO_ATOMIC_HAS_PTR
-            !retro_eventcount_init(&ctl->idle)
-#else
-            !(ctl->lock = slock_new())
-#endif
-         || pipe(ctl->wake) != 0
+   if (     pipe(ctl->wake) != 0
          || fcntl(ctl->wake[0], F_SETFL, O_NONBLOCK) != 0
          || fcntl(ctl->wake[1], F_SETFL, O_NONBLOCK) != 0
          || !(thread = sthread_create(mdc_worker, ctl)))
@@ -1297,12 +1213,6 @@ static mdc_ctl_t *mdc_start(void)
          close(ctl->wake[0]);
       if (ctl->wake[1] >= 0)
          close(ctl->wake[1]);
-#ifdef RETRO_ATOMIC_HAS_PTR
-      retro_eventcount_free(&ctl->idle);
-#else
-      if (ctl->lock)
-         slock_free(ctl->lock);
-#endif
       free(ctl);
       return NULL;
    }
@@ -1332,6 +1242,37 @@ enum mutter_dc_result mutter_displayconfig_get_resolution_list(
       return MUTTER_DC_UNAVAILABLE;
    if ((st = mdc_state_get(ctl)))
       ret = mdc_list_from(st, target, list, len);
+   mdc_state_put(ctl);
+   return ret;
+}
+
+enum mutter_dc_result mutter_displayconfig_has_rate(
+      const mutter_dc_target_t *target, unsigned dims, float hz)
+{
+   int i;
+   const mdc_state_t *st;
+   enum mutter_dc_result ret = MUTTER_DC_UNAVAILABLE;
+   mdc_ctl_t *ctl            = mdc_start();
+
+   if (!ctl)
+      return MUTTER_DC_UNAVAILABLE;
+   if ((st = mdc_state_get(ctl)))
+   {
+      const mdc_monitor_t *mon =
+         &st->mon[st->lm[mdc_pick_logical(st, target)].mon[0]];
+      ret = MUTTER_DC_FAILED;
+      for (i = 0; i < mon->nmodes; i++)
+      {
+         const mdc_mode_t *m = &mon->modes[i];
+         if (     VIDEO_SCALE_PACK(m->w, m->h) == dims
+               && VIDEO_MODE_RATE_MATCHES((unsigned)(m->refresh + 0.001),
+                     m->refresh, hz))
+         {
+            ret = MUTTER_DC_OK;
+            break;
+         }
+      }
+   }
    mdc_state_put(ctl);
    return ret;
 }

@@ -30,7 +30,7 @@ cd "$root"
 
 cc_line=$(mktemp)
 ld_line=$(mktemp)
-trap 'rm -f "$cc_line" "$ld_line"' EXIT
+trap 'rm -f "$cc_line" "$ld_line" "$ld_line.harness"' EXIT
 
 # The project's own compile line for retroarch.o, which also tells us
 # which object directory this configuration builds into.
@@ -49,6 +49,36 @@ if [ ! -f "$objdir/video_driver.o" ] && [ ! -f "$objdir/gfx/video_driver.o" ]; t
    echo "build RetroArch first: ./configure --disable-qt && make $MAKE_ARGS" >&2
    exit 1
 fi
+
+# Readback inspects only these prefixes. Extract them on every harness build
+# so a field added to the shipping driver cannot silently shift its reads.
+texture_prefix() {
+   awk -v name="$1" -v last="$2" '
+      { sub(/\r$/, "") }
+      $0 == "struct " name { on = 1 }
+      on { print }
+      on && $0 ~ last { print "};"; done = 1; exit }
+      END {
+         if (!done) {
+            print "build.sh: cannot extract Vulkan prefix " name > "/dev/stderr"
+            exit 1
+         }
+      }
+   ' gfx/drivers/vulkan.c
+}
+texture_prefix vk_texture '^[[:space:]]*VkImage image;' \
+   > "$out/vulkan_readback_types.h.tmp"
+texture_prefix vk_media_version '^[[:space:]]*struct vk_texture texture;' \
+   >> "$out/vulkan_readback_types.h.tmp"
+texture_prefix vk_media_pool '^[[:space:]]*struct vk_media_version [*]current;' \
+   >> "$out/vulkan_readback_types.h.tmp"
+sed -e 's/vk_texture/planar_vk_texture_head/g' \
+    -e 's/vk_media_version/planar_vk_media_version_head/g' \
+    -e 's/vk_media_pool/planar_vk_media_pool_head/g' \
+   "$out/vulkan_readback_types.h.tmp" > "$out/vulkan_readback_types.h"
+rm -f "$out/vulkan_readback_types.h.tmp"
+grep -q 'VkImage image;' "$out/vulkan_readback_types.h"
+grep -q 'struct planar_vk_media_version_head \*current;' "$out/vulkan_readback_types.h"
 
 # On macOS main() is Cocoa's (HAVE_MAIN in ui_cocoa.m) and it calls
 # rarch_main() with the application up; the harness keeps that main
@@ -101,15 +131,33 @@ if [ ! -s "$ld_line" ]; then
 fi
 
 # calloc() through the harness (its __wrap_calloc), for the lanes that
-# fail an allocation; Apple's linker has no --wrap, and the harness
-# leaves those lanes out there.
+# fail an allocation, and the clock (__wrap_cpu_features_get_time_usec)
+# for the lanes that move it themselves; Apple's linker has no --wrap,
+# and the harness leaves those lanes out there.
 rm -f $out/threaded_video_test $out/threaded_video_test.exe
-wrap="-Wl,--wrap=calloc"
+wrap="-Wl,--wrap=calloc -Wl,--wrap=cpu_features_get_time_usec"
 [ "$(uname -s)" = Darwin ] && wrap=""
 sed -e "s#$objdir/retroarch\.o#$out/retroarch_nomain.o $out/harness_main.o $cocoa_objs#" \
     -e "s#-o retroarch #$wrap -o $out/threaded_video_test #" \
     -e "s#-o retroarch_debug #$wrap -o $out/threaded_video_test #" \
-   "$ld_line" | sh
+   "$ld_line" > "$ld_line.harness"
+# Windows caps a command line at 32767 characters, which the object
+# list outgrew: the objects go to the linker as a response file there,
+# as the tree's own link does.
+case "$(uname -s)" in
+   MINGW*|MSYS*|CYGWIN*)
+      tr ' ' '\n' < "$ld_line.harness" | grep '\.o$' > "$out/threaded_video_test.objs"
+      awk -v rsp="@$out/threaded_video_test.objs" '{
+         out = ""; put = 0
+         for (i = 1; i <= NF; i++)
+         {
+            if ($i ~ /\.o$/) { if (!put) { out = out " " rsp; put = 1 } continue }
+            out = out " " $i
+         }
+         print substr(out, 2)
+      }' "$ld_line.harness" | sh ;;
+   *) sh "$ld_line.harness" ;;
+esac
 
 # Every substitution above is checked by its result. The link line
 # used to be rewritten with \?, which BSD sed (macOS) does not take:

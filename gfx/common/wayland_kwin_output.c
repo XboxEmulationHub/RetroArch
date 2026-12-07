@@ -50,10 +50,8 @@ static void kwin_output_device_mode_size(void *data,
 {
    kwin_output_mode_t *m = kwin_mode_of((kwin_output_device_t*)data, obj);
    if (m)
-   {
-      m->width  = width;
-      m->height = height;
-   }
+      m->dims = (width > 0 && height > 0)
+         ? VIDEO_SCALE_PACK(width, height) : 0;
 }
 
 static void kwin_output_device_mode_refresh(void *data,
@@ -86,6 +84,8 @@ static void kwin_output_device_mode_removed(void *data,
       }
    if (dev->current == obj)
       dev->current = NULL;
+   if (dev->requested == obj)
+      dev->requested = NULL;
    kde_output_device_mode_v2_destroy(obj);
 }
 
@@ -189,7 +189,12 @@ static void kwin_output_device_registry_finished(void *data,
 static void kwin_output_configuration_applied(void *data,
       struct kde_output_configuration_v2 *obj)
 {
-   (void)data;
+   kwin_output_device_t *dev = (kwin_output_device_t*)data;
+   if (dev->latest_config == obj)
+   {
+      dev->latest_config = NULL;
+      dev->requested     = NULL;
+   }
    RARCH_LOG("[Wayland] KWin applied the mode switch.\n");
    kde_output_configuration_v2_destroy(obj);
 }
@@ -197,7 +202,12 @@ static void kwin_output_configuration_applied(void *data,
 static void kwin_output_configuration_failed(void *data,
       struct kde_output_configuration_v2 *obj)
 {
-   (void)data;
+   kwin_output_device_t *dev = (kwin_output_device_t*)data;
+   if (dev->latest_config == obj)
+   {
+      dev->latest_config = NULL;
+      dev->requested     = NULL;
+   }
    RARCH_WARN("[Wayland] KWin refused the mode switch.\n");
    kde_output_configuration_v2_destroy(obj);
 }
@@ -483,9 +493,9 @@ static bool kwin_mode_desc(void *ctx, unsigned index,
 {
    const kwin_output_device_t *dev = (const kwin_output_device_t*)ctx;
    const kwin_output_mode_t *m     = &dev->modes[index];
-   if (m->width <= 0 || m->height <= 0 || m->refresh_mhz <= 0)
+   if (!m->dims || m->refresh_mhz <= 0)
       return false;
-   out->dims       = VIDEO_SCALE_PACK(m->width, m->height);
+   out->dims       = m->dims;
    out->refresh    = (float)m->refresh_mhz / 1000.0f;
    out->interlaced = false;
    out->current    = (m->mode == dev->current);
@@ -509,9 +519,9 @@ video_display_config_t *kwin_outputs_resolution_list(kwin_outputs_t *kw,
    for (i = 0; i < dev->nmodes; i++)
    {
       const kwin_output_mode_t *m = &dev->modes[i];
-      if (m->width <= 0 || m->height <= 0 || m->refresh_mhz <= 0)
+      if (!m->dims || m->refresh_mhz <= 0)
          continue;
-      list[n].dims              = VIDEO_SCALE_PACK(m->width, m->height);
+      list[n].dims              = m->dims;
       list[n].bpp               = 32;
       list[n].refreshrate_float = (float)m->refresh_mhz / 1000.0f;
       list[n].refreshrate       = (unsigned)((m->refresh_mhz + 500) / 1000);
@@ -523,48 +533,75 @@ video_display_config_t *kwin_outputs_resolution_list(kwin_outputs_t *kw,
    return list;
 }
 
+bool kwin_outputs_has_rate(kwin_outputs_t *kw, const char *connector,
+      unsigned dims, float hz)
+{
+   unsigned i;
+   const kwin_output_device_t *dev;
+
+   if (!kw || !kw->management || !(dev = kwin_pick(kw, connector)))
+      return false;
+   for (i = 0; i < dev->nmodes; i++)
+   {
+      const kwin_output_mode_t *m = &dev->modes[i];
+      if (!m->dims || m->refresh_mhz <= 0)
+         continue;
+      if (     m->dims == dims
+            && VIDEO_MODE_RATE_MATCHES((m->refresh_mhz + 500) / 1000,
+                  (float)m->refresh_mhz / 1000.0f, hz))
+         return true;
+   }
+   return false;
+}
+
 bool kwin_outputs_set_mode(kwin_outputs_t *kw, const char *connector,
       unsigned width, unsigned height, int int_hz, float hz)
 {
    int pick;
+   uint32_t dims;
    struct kde_output_configuration_v2 *config;
+   struct kde_output_device_mode_v2 *target;
    const kwin_output_mode_t *best = NULL;
    kwin_output_device_t *dev      = NULL;
 
    if (!kw || !kw->management || !(dev = kwin_pick(kw, connector)))
       return false;
+   /* What the output will be once pending requests land */
+   target = dev->requested ? dev->requested : dev->current;
+   dims   = VIDEO_SCALE_PACK(width, height);
    if (!width || !height)
    {
       unsigned i;
       for (i = 0; i < dev->nmodes; i++)
-         if (dev->modes[i].mode == dev->current)
-         {
-            if (!width)
-               width  = (unsigned)dev->modes[i].width;
-            if (!height)
-               height = (unsigned)dev->modes[i].height;
-         }
+         if (dev->modes[i].mode == target)
+            dims = VIDEO_SCALE_PACK(
+                  width  ? width  : VIDEO_SCALE_W(dev->modes[i].dims),
+                  height ? height : VIDEO_SCALE_H(dev->modes[i].dims));
    }
    if ((pick = video_mode_find_nearest(dev, kwin_mode_desc, dev->nmodes,
-               VIDEO_SCALE_PACK(width, height), int_hz, hz)) < 0)
+               dims, int_hz, hz)) < 0)
    {
       RARCH_WARN("[Wayland] KWin lists no %ux%u mode on %s.\n",
-            width, height, dev->name[0] ? dev->name : "its output");
+            VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims),
+            dev->name[0] ? dev->name : "its output");
       return false;
    }
    best = &dev->modes[pick];
-   if (best->mode == dev->current)
+   if (best->mode == target)
       return true;
 
    if (!(config = kde_output_management_v2_create_configuration(
                kw->management)))
       return false;
    kde_output_configuration_v2_add_listener(config,
-         &kwin_output_configuration_listener, NULL);
+         &kwin_output_configuration_listener, dev);
    kde_output_configuration_v2_mode(config, dev->device, best->mode);
    kde_output_configuration_v2_apply(config);
-   RARCH_LOG("[Wayland] Asked KWin for %dx%d at %.3f Hz on %s.\n",
-         best->width, best->height, (float)best->refresh_mhz / 1000.0f,
+   dev->requested     = best->mode;
+   dev->latest_config = config;
+   RARCH_LOG("[Wayland] Asked KWin for %ux%u at %.3f Hz on %s.\n",
+         VIDEO_SCALE_W(best->dims), VIDEO_SCALE_H(best->dims),
+         (float)best->refresh_mhz / 1000.0f,
          dev->name[0] ? dev->name : "its output");
    return true;
 }

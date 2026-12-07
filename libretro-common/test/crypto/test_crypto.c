@@ -673,6 +673,70 @@ START_TEST (test_p256)
 }
 END_TEST
 
+struct p256_ecdsa_vector
+{
+   unsigned id;
+   uint8_t  key;        /* index into the file's key table */
+   uint8_t  valid;
+   uint8_t  digest_len;
+   uint8_t  digest[64];
+   uint8_t  sig[64];    /* r || s */
+};
+
+struct p256_ecdsa_der_vector
+{
+   unsigned id;
+   uint8_t  key;
+   uint8_t  valid;
+   uint8_t  sig_len;
+   uint8_t  digest[32];
+   uint8_t  sig[80];    /* ECDSA-Sig-Value */
+};
+
+#include "test_p256_edge_vectors.h"
+
+static void p256_check_vectors(const char *name, const uint8_t (*keys)[65],
+      const struct p256_ecdsa_vector *v, size_t n)
+{
+   size_t i;
+   for (i = 0; i < n; i++, v++)
+   {
+      int r = p256_ecdsa_verify(keys[v->key], v->digest, v->digest_len,
+            v->sig, v->sig + 32);
+      if (r != (v->valid ? 0 : -1))
+         fprintf(stderr, "%s vector %u: got %d\n", name, v->id, r);
+      ck_assert_int_eq(r, v->valid ? 0 : -1);
+   }
+}
+
+START_TEST (test_p256_vectors)
+{
+   p256_check_vectors("P-256 edge", p256_edge_keys, p256_edge_vectors,
+         sizeof(p256_edge_vectors) / sizeof(p256_edge_vectors[0]));
+   p256_check_vectors("P-256 generated", p256_gen_keys, p256_gen_vectors,
+         sizeof(p256_gen_vectors) / sizeof(p256_gen_vectors[0]));
+}
+END_TEST
+
+START_TEST (test_p256_der)
+{
+   struct x509_cert key;
+   size_t i;
+   memset(&key, 0, sizeof(key));
+   key.key_type = X509_KEY_P256;
+   for (i = 0; i < sizeof(p256_gen_der) / sizeof(p256_gen_der[0]); i++)
+   {
+      const struct p256_ecdsa_der_vector *v = &p256_gen_der[i];
+      int r;
+      key.ec_point = p256_gen_keys[v->key];
+      r = x509_verify_ecdsa_digest(&key, v->digest, 32, v->sig, v->sig_len);
+      if (r != (v->valid ? 0 : -1))
+         fprintf(stderr, "P-256 DER vector %u: got %d\n", v->id, r);
+      ck_assert_int_eq(r, v->valid ? 0 : -1);
+   }
+}
+END_TEST
+
 START_TEST (test_p384)
 {
    uint8_t pub[97], shared[48], bad[97], sig[48];
@@ -696,6 +760,241 @@ START_TEST (test_p384)
    /* the P-256 vectors still hold after the curve-generic rewrite */
    ck_assert_int_eq(p256_ecdsa_verify(ecdsa_pub, ecdsa_sha256_digest, 32,
          ecdsa_sha256_r, ecdsa_sha256_s), 0);
+}
+END_TEST
+
+/* RFC 6979 A.2.14, NIST B-233 with SHA-256 */
+static const uint8_t b233_rfc_x[30] = {
+   0x00,0x7a,0xdc,0x13,0xdd,0x5b,0xf3,0x4d,0x1d,0xde,0xeb,0x50,0xb2,0xce,0x23,0xb5,
+   0xf5,0xe6,0xd1,0x80,0x67,0x30,0x6d,0x60,0xc5,0xf6,0xff,0x11,0xe5,0xd3
+};
+static const uint8_t b233_rfc_pub[61] = {
+   0x04,0x00,0xfb,0x34,0x8b,0x32,0x46,0xb4,0x73,0xaa,0x7f,0xbb,0x2a,0x01,0xb7,0x8d,
+   0x61,0xb6,0x2c,0x42,0x21,0xd0,0xf9,0xab,0x55,0xfc,0x72,0xdb,0x3d,0xf4,0x78,0x01,
+   0x16,0x2f,0xa1,0xf6,0xc6,0xac,0xf7,0xfd,0x8d,0x19,0xfc,0x7d,0x74,0xbd,0xd9,0x10,
+   0x40,0x76,0xe8,0x33,0x89,0x8b,0xc4,0xc0,0x42,0xa6,0xe6,0xbe,0xbf
+};
+static const uint8_t b233_rfc_sample_r[30] = {
+   0x00,0xa7,0x97,0xf3,0xb8,0xae,0xfc,0xe7,0x45,0x62,0x02,0xdf,0x1e,0x46,0xcc,0xc2,
+   0x91,0xea,0x5a,0x49,0xda,0x3d,0x4b,0xdd,0xa9,0xa4,0xb6,0x2d,0x5e,0x0d
+};
+static const uint8_t b233_rfc_sample_s[30] = {
+   0x00,0x1f,0x6f,0x81,0xda,0x55,0xc2,0x2d,0xa4,0x15,0x21,0x34,0xc6,0x61,0x58,0x8f,
+   0x4b,0xd6,0xf8,0x2f,0xdb,0xaf,0x0c,0x58,0x77,0x09,0x6b,0x07,0x0d,0xc2
+};
+static const uint8_t b233_rfc_test_r[30] = {
+   0x00,0x35,0xc3,0xd6,0xdf,0xee,0xa1,0xcf,0xb2,0x9b,0x93,0xbe,0x3f,0xdb,0x91,0xa7,
+   0xb1,0x30,0x95,0x17,0x70,0xc2,0x69,0x0c,0x16,0x83,0x3a,0x15,0x96,0x77
+};
+static const uint8_t b233_rfc_test_s[30] = {
+   0x00,0x60,0x0f,0x73,0x01,0xd1,0x2a,0xb3,0x76,0xb5,0x6d,0x44,0x59,0x77,0x41,0x59,
+   0xad,0xb5,0x1f,0x97,0xe2,0x82,0xff,0x38,0x44,0x06,0xaf,0xd5,0x3a,0x02
+};
+/* ECDH from OpenSSL; the first key is above n. The last point is the
+ * second public key plus the point of order 2: on the curve, order 2n. */
+static const uint8_t b233_ecdh_a_priv[30] = {
+   0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,
+   0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0x01,0x23,0x45,0x67,0x89,0xab
+};
+static const uint8_t b233_ecdh_a_pub[61] = {
+   0x04,0x01,0x18,0x67,0x33,0xb7,0x09,0x65,0xf7,0xbb,0x77,0x5c,0xcb,0x68,0x70,0x61,
+   0xd7,0x87,0xca,0xd0,0x5e,0x80,0x91,0xea,0xcc,0x7d,0x26,0x16,0xf6,0x53,0x63,0x01,
+   0xdc,0xd5,0x7c,0x2e,0x8d,0x9a,0x5b,0x77,0x7e,0x50,0x54,0x25,0x1f,0xea,0x21,0xac,
+   0x65,0xc6,0xfc,0xa4,0x27,0x60,0x4a,0x95,0x29,0x6c,0x7e,0xdb,0x20
+};
+static const uint8_t b233_ecdh_b_priv[30] = {
+   0x00,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,
+   0x10,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10,0xfe,0xdc,0xba,0x98,0x76
+};
+static const uint8_t b233_ecdh_b_pub[61] = {
+   0x04,0x00,0x26,0x8a,0xc5,0xcb,0xc8,0x24,0xc5,0x3d,0x31,0xca,0xa5,0xc4,0x08,0x33,
+   0x10,0xda,0xbd,0x50,0x3e,0xd4,0xbc,0xb5,0xa2,0x83,0x26,0xb3,0x6a,0x54,0x8e,0x01,
+   0xba,0xb7,0xb5,0x52,0x89,0xb2,0xbb,0x26,0x18,0x01,0xf8,0x9c,0x6e,0x36,0xd7,0x78,
+   0x80,0xd3,0x5d,0x5a,0xcb,0x19,0x7e,0x3c,0x8d,0x2c,0x00,0xe6,0x0f
+};
+static const uint8_t b233_ecdh_shared[30] = {
+   0x00,0xfb,0xee,0x4e,0x8f,0x12,0x5c,0xc6,0x48,0x43,0x36,0xdd,0x0f,0xab,0x5d,0x34,
+   0x7c,0x0e,0x93,0x85,0x8f,0x2b,0x75,0xa2,0x52,0x3d,0xeb,0xa3,0x2f,0xed
+};
+static const uint8_t b233_order_2n[61] = {
+   0x04,0x00,0x5c,0xc7,0xcc,0x8e,0xe5,0xa8,0x05,0x92,0x1c,0xc7,0x40,0x2b,0x1e,0x7a,
+   0x62,0x29,0x52,0x1e,0x87,0x9a,0x3a,0x6f,0x8b,0xc0,0xe4,0xd4,0x20,0x0c,0xdb,0x01,
+   0x94,0xfc,0x26,0xd0,0xda,0xf0,0x2a,0x10,0xed,0x36,0xc4,0x2e,0xa0,0x1a,0x5a,0x39,
+   0xe8,0x48,0x00,0xc5,0x32,0x71,0xff,0x19,0x98,0xc1,0x75,0x19,0x48
+};
+
+/* RSA-1024 RSAPrivateKey and its PKCS#1 v1.5 signatures of "sample",
+ * from OpenSSL. */
+static const uint8_t rsa1024_key[607] = {
+   0x30,0x82,0x02,0x5b,0x02,0x01,0x00,0x02,0x81,0x81,0x00,0xe8,0x22,0x03,0xe9,0x63,
+   0xa2,0xf6,0x88,0xd6,0xa6,0x06,0xa5,0x1c,0x62,0x2b,0xe4,0x02,0x8b,0x6a,0x60,0xb1,
+   0x14,0xc8,0x16,0xfe,0xdd,0xc6,0xfd,0xc3,0x4c,0x5e,0x16,0x55,0x2b,0x5c,0x0e,0x2b,
+   0xa0,0xef,0xac,0x59,0x02,0xbe,0xec,0xf8,0xe0,0xb7,0x1d,0xb1,0x80,0x82,0x08,0x4e,
+   0x12,0xfa,0xc9,0xb9,0xf0,0xc3,0xa4,0x6d,0x85,0x1b,0x09,0x7f,0x2f,0x57,0xae,0x8b,
+   0xe4,0x95,0x21,0x1c,0xa3,0x9d,0x7c,0xd5,0x12,0x85,0xb9,0x32,0x22,0x9f,0xf0,0xa3,
+   0xc7,0xc2,0x20,0x24,0xe2,0xfe,0xb2,0x46,0x12,0x0a,0x8a,0xce,0x62,0x0d,0x53,0x33,
+   0xdd,0x3b,0x2c,0xe6,0x32,0x47,0x8e,0x97,0x90,0x5a,0x9b,0x84,0xc6,0x36,0x48,0x51,
+   0xdf,0x86,0x7b,0x30,0x8a,0xa8,0xa6,0xf1,0x93,0x26,0x05,0x02,0x03,0x01,0x00,0x01,
+   0x02,0x81,0x80,0x6a,0x74,0x87,0x04,0xb6,0x6b,0xda,0xd1,0xe0,0x56,0x5d,0x7f,0xc4,
+   0xe7,0x84,0xa7,0x59,0x3f,0x64,0x76,0x99,0x5f,0x25,0x6f,0xde,0x4c,0x08,0xe1,0x01,
+   0x7a,0x79,0x3f,0x96,0xa9,0x7e,0xdb,0x04,0xc9,0x16,0x81,0x1c,0x84,0xf4,0xd8,0x2a,
+   0x3e,0xab,0xdb,0x93,0x36,0x92,0xeb,0x8a,0x1a,0x8c,0x26,0x8c,0xfe,0x4c,0x4a,0x90,
+   0xeb,0x54,0xfd,0x03,0x50,0xef,0x0b,0xd2,0x95,0x57,0x94,0x53,0x49,0x79,0xb2,0x1a,
+   0x01,0x6f,0x2c,0x3e,0xa9,0x09,0x6e,0xc9,0x1d,0xa8,0x0d,0x77,0x69,0x32,0x4f,0xdc,
+   0x23,0xe2,0x0c,0x37,0xe1,0x29,0x4e,0x2c,0x0d,0x31,0xa9,0xea,0x44,0x0e,0x9e,0x0b,
+   0xad,0x4a,0xa9,0xda,0xe8,0x1f,0xf0,0x70,0xad,0xbe,0x87,0x41,0x73,0x85,0x3d,0x7b,
+   0xe6,0xa5,0x95,0x02,0x41,0x00,0xf9,0x1e,0x8f,0x4e,0x5d,0x65,0x52,0x0d,0x3a,0x1f,
+   0xdb,0x83,0xfa,0x1d,0x6d,0xb7,0x61,0xdd,0xee,0x3a,0x91,0x93,0xd8,0x01,0x68,0x84,
+   0xf7,0x7e,0xcd,0x0c,0xcd,0xfe,0x12,0xde,0x62,0xe3,0x49,0x24,0xb4,0xbf,0xac,0xf2,
+   0xb6,0xc7,0x31,0x08,0xdd,0x08,0x08,0xef,0x3a,0x2f,0xb0,0xf3,0x6c,0xf4,0x99,0x07,
+   0x91,0x26,0x56,0xc1,0x81,0xab,0x02,0x41,0x00,0xee,0x8b,0x59,0x7e,0x7f,0xd4,0xd6,
+   0x90,0x95,0xd9,0x30,0xc8,0x5d,0xd1,0xac,0xf3,0x5c,0x43,0x5d,0x58,0x40,0x96,0x25,
+   0xde,0xec,0xf6,0xb8,0x16,0x88,0xc1,0x3f,0x1a,0xac,0x1e,0x9c,0x28,0x9c,0xad,0xa8,
+   0xaf,0x19,0xaa,0x33,0x28,0xe8,0xa8,0xfa,0xb3,0x3b,0xa2,0x26,0x91,0xba,0x6e,0x66,
+   0xe8,0xc2,0x3a,0xf7,0x66,0x27,0xf2,0xa7,0x0f,0x02,0x40,0x05,0xe8,0x35,0x99,0xb4,
+   0x19,0x3c,0xf2,0xd7,0x57,0xfe,0x0a,0x89,0x19,0xbd,0x8a,0x45,0xa5,0xcf,0x8a,0x4f,
+   0xfd,0x63,0x77,0xd5,0x14,0xa2,0x11,0xbd,0xa6,0xfa,0x13,0x76,0x3b,0x13,0xb9,0x33,
+   0xf8,0xcc,0xd8,0x66,0xaf,0x72,0xaa,0x12,0x7d,0x95,0x50,0x25,0x76,0x16,0xb9,0x1e,
+   0xc7,0x06,0xe4,0x5d,0xe4,0x92,0x0a,0x88,0xb0,0x19,0xf5,0x02,0x40,0x53,0x96,0xc7,
+   0x0c,0x79,0xd4,0xe6,0x3f,0x12,0x13,0x62,0x71,0xc3,0xd6,0x76,0x89,0x6c,0x9a,0x3a,
+   0x7a,0x73,0x5f,0x69,0xf3,0xdd,0x0b,0x73,0x64,0x8a,0x15,0x55,0x7c,0x8e,0x35,0xc7,
+   0xb8,0xbf,0x76,0x66,0xf6,0xbc,0xc2,0x94,0x5c,0xd0,0x72,0x6e,0x2f,0x22,0x45,0x66,
+   0xc8,0x88,0x10,0xa9,0xc5,0x04,0x52,0xcf,0x60,0x9f,0xbc,0xfa,0xe7,0x02,0x40,0x2f,
+   0x7c,0x46,0x81,0x38,0xac,0xce,0x9f,0xb7,0x8f,0xb3,0x51,0x54,0x90,0x83,0x31,0x07,
+   0xcc,0xcf,0xb1,0xff,0xc7,0x70,0x94,0xeb,0x56,0x4b,0x1d,0xc8,0xac,0x2c,0x02,0xa2,
+   0xbb,0xbc,0x6b,0x71,0x03,0xcd,0x12,0x3a,0x5b,0xda,0x34,0xda,0x3b,0xa1,0x86,0x6f,
+   0x0f,0xdf,0x00,0x19,0x7e,0x60,0x05,0xe2,0x78,0x35,0xf5,0x4d,0xd5,0x74,0x43
+};
+static const uint8_t rsa1024_sig_sha256[128] = {
+   0x55,0x13,0xc3,0x15,0xeb,0x5f,0x52,0x98,0x73,0xcd,0x76,0x87,0x0e,0x52,0xab,0x78,
+   0x5a,0x07,0x57,0x9e,0xc5,0x76,0x1b,0xc8,0x5d,0x4b,0x95,0x83,0xf1,0x04,0xaa,0xf9,
+   0x73,0x7f,0x10,0x7b,0x42,0x8c,0x49,0x78,0x41,0xfe,0x99,0x04,0xd2,0x68,0xb7,0x2d,
+   0xba,0xca,0x16,0xe1,0x3f,0x06,0x83,0xd1,0xc8,0xa2,0xeb,0x3a,0x16,0x50,0x3c,0xc9,
+   0x35,0x39,0x3c,0x8b,0x32,0x18,0x4c,0xd4,0xe1,0xc7,0xa8,0xcf,0xa4,0xff,0xd0,0x16,
+   0x6c,0xb2,0xff,0xc7,0x58,0x22,0x01,0x4f,0x76,0x73,0x18,0x59,0x60,0xbc,0x09,0x8a,
+   0xe8,0x78,0x17,0x27,0xb8,0x9b,0x91,0xeb,0x08,0x4a,0xc9,0xfb,0x74,0x09,0xcc,0xb9,
+   0x22,0x72,0x2b,0x8f,0x6c,0xc0,0x57,0x6a,0x1b,0x4e,0xee,0xb1,0x1e,0xcf,0x6e,0x13
+};
+static const uint8_t rsa1024_sig_sha1[128] = {
+   0x55,0x58,0x9d,0x11,0x6b,0x74,0x4a,0x2f,0xd2,0x6f,0xc0,0x55,0xc1,0xfd,0x65,0xa1,
+   0x0d,0x59,0xd9,0xe0,0xe4,0x73,0xa7,0x68,0x3e,0x8d,0x8e,0x9c,0xc6,0x51,0x8c,0x05,
+   0x87,0x83,0x3b,0x1e,0x9c,0x91,0x60,0xbc,0xb4,0x4d,0x82,0x17,0xae,0xd3,0x2a,0x44,
+   0xdb,0xfc,0xa4,0x16,0x21,0x4b,0xae,0xe2,0xae,0xa2,0xf3,0x14,0xb8,0xab,0x88,0x98,
+   0x76,0x00,0x82,0x7d,0xf4,0x38,0x74,0x63,0xa0,0x73,0x77,0x7f,0x91,0x51,0xff,0x64,
+   0xf4,0x07,0x04,0xe9,0xdf,0x52,0x52,0xbf,0x3b,0xcb,0x47,0xa7,0x0a,0x78,0x57,0xc7,
+   0x5f,0xa2,0xd7,0xa2,0xbb,0x72,0x98,0x38,0xac,0xc9,0x0a,0x54,0x91,0xc2,0xfd,0x40,
+   0x83,0x47,0xc3,0x6b,0x3c,0x7a,0x78,0x1d,0x56,0x8f,0x05,0x0d,0x45,0x86,0xd1,0xf8
+};
+static const uint8_t rsa1024_sig_md5sha1[128] = {
+   0x0c,0x1e,0xc3,0x4a,0x62,0xca,0xd7,0x46,0xd8,0xb1,0xc3,0xf0,0xe2,0x53,0xfb,0x66,
+   0xc6,0x55,0xeb,0x05,0x7e,0x69,0xe8,0x3a,0x9a,0xb5,0x69,0xb5,0x22,0x13,0xc8,0xce,
+   0xda,0x80,0x44,0x53,0xba,0xae,0xdc,0x97,0x03,0x05,0x3c,0xa8,0xd7,0x9a,0x92,0xfd,
+   0x3b,0x9c,0x45,0xd9,0x51,0x96,0x06,0x5b,0x66,0x34,0x70,0x8f,0xc7,0x28,0xbc,0x6e,
+   0x66,0x43,0xc3,0x67,0x22,0x8e,0xe0,0xbc,0xcd,0x60,0x8e,0x6b,0x8f,0x81,0xca,0x34,
+   0xf7,0x9f,0xaf,0x06,0xce,0xef,0x2e,0x3a,0x23,0x95,0xe8,0x5e,0x6f,0xc2,0xb9,0x28,
+   0x5e,0xe6,0xa9,0xef,0xde,0xee,0x66,0x78,0xb6,0xac,0x6c,0xf5,0x12,0x8c,0x6c,0x4c,
+   0x54,0x20,0x7a,0x21,0x6f,0x8d,0xec,0x48,0xe0,0xd1,0x74,0x46,0xb1,0x9e,0x1e,0x52
+};
+static const uint8_t rsa1024_pkcs8_head[26] = {
+   0x30,0x82,0x02,0x75,0x02,0x01,0x00,0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,
+   0x0d,0x01,0x01,0x01,0x05,0x00,0x04,0x82,0x02,0x5f
+};
+
+static void sha256_of(const char *msg, uint8_t *out)
+{
+   struct sha256_state st;
+   sha256_stream_init(&st, 0);
+   sha256_stream_update(&st, (const uint8_t*)msg, strlen(msg));
+   sha256_stream_final(&st, out);
+}
+
+START_TEST (test_b233)
+{
+   uint8_t pub[61], shared[30], r[30], s[30], d[32], bad[61], key[30];
+
+   ck_assert_int_eq(b233_keygen(b233_rfc_x, pub), 0);
+   ck_assert(memcmp(pub, b233_rfc_pub, 61) == 0);
+
+   sha256_of("sample", d);
+   ck_assert_int_eq(b233_ecdsa_sign(b233_rfc_x, d, 32, r, s), 0);
+   ck_assert(memcmp(r, b233_rfc_sample_r, 30) == 0);
+   ck_assert(memcmp(s, b233_rfc_sample_s, 30) == 0);
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 32, r, s), 0);
+   s[29] ^= 1;
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 32, r, s), -1);
+   sha256_of("test", d);
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 32,
+         b233_rfc_sample_r, b233_rfc_sample_s), -1);
+   ck_assert_int_eq(b233_ecdsa_sign(b233_rfc_x, d, 32, r, s), 0);
+   ck_assert(memcmp(r, b233_rfc_test_r, 30) == 0);
+   ck_assert(memcmp(s, b233_rfc_test_s, 30) == 0);
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 32, r, s), 0);
+   /* a 20-octet digest is used whole */
+   ck_assert_int_eq(b233_ecdsa_sign(b233_rfc_x, d, 20, r, s), 0);
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 20, r, s), 0);
+   ck_assert_int_eq(b233_ecdsa_verify(b233_rfc_pub, d, 32, r, s), -1);
+
+   ck_assert_int_eq(b233_keygen(b233_ecdh_a_priv, pub), 0);
+   ck_assert(memcmp(pub, b233_ecdh_a_pub, 61) == 0);
+   ck_assert_int_eq(b233_ecdh(b233_ecdh_a_priv, b233_ecdh_b_pub, shared), 0);
+   ck_assert(memcmp(shared, b233_ecdh_shared, 30) == 0);
+   ck_assert_int_eq(b233_ecdh(b233_ecdh_b_priv, b233_ecdh_a_pub, shared), 0);
+   ck_assert(memcmp(shared, b233_ecdh_shared, 30) == 0);
+
+   ck_assert_int_eq(b233_ecdh(b233_ecdh_a_priv, b233_order_2n, shared), -1);
+   memcpy(bad, b233_ecdh_b_pub, 61);
+   bad[60] ^= 1;
+   ck_assert_int_eq(b233_ecdh(b233_ecdh_a_priv, bad, shared), -1);
+   memcpy(bad, b233_ecdh_b_pub, 61);
+   bad[1] |= 2;   /* x past 2^233 */
+   ck_assert_int_eq(b233_ecdh(b233_ecdh_a_priv, bad, shared), -1);
+   memset(key, 0, sizeof(key));
+   ck_assert_int_eq(b233_keygen(key, pub), -1);
+}
+END_TEST
+
+START_TEST (test_rsa_sign)
+{
+   struct rsa_private_key key;
+   uint8_t p8[sizeof(rsa1024_pkcs8_head) + sizeof(rsa1024_key)];
+   uint8_t d[36], sig[128], k[sizeof(rsa1024_key)];
+   MD5_CTX md5;
+
+   ck_assert_int_eq(x509_rsa_private_key_parse(&key, rsa1024_key,
+         sizeof(rsa1024_key)), 0);
+   sha256_of("sample", d);
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_SHA256, d, 32, sig, 128), 0);
+   ck_assert(memcmp(sig, rsa1024_sig_sha256, 128) == 0);
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_SHA256, d, 32, sig, 127), -1);
+   ck_assert_int_eq(rsa_pkcs1_verify(key.n, key.n_len, key.e, key.e_len,
+         RSA_HASH_SHA256, d, 32, rsa1024_sig_sha256, 128), 0);
+
+   MD5_Init(&md5);
+   MD5_Update(&md5, "sample", 6);
+   MD5_Final(d, &md5);
+   SHA1Digest((const uint8_t*)"sample", 6, d + 16);
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_SHA1, d + 16, 20, sig, 128), 0);
+   ck_assert(memcmp(sig, rsa1024_sig_sha1, 128) == 0);
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_MD5_SHA1, d, 36, sig, 128), 0);
+   ck_assert(memcmp(sig, rsa1024_sig_md5sha1, 128) == 0);
+   ck_assert_int_eq(rsa_pkcs1_verify(key.n, key.n_len, key.e, key.e_len,
+         RSA_HASH_MD5_SHA1, d, 36, sig, 128), 0);
+
+   /* PKCS#8 wrapping */
+   memcpy(p8, rsa1024_pkcs8_head, sizeof(rsa1024_pkcs8_head));
+   memcpy(p8 + sizeof(rsa1024_pkcs8_head), rsa1024_key, sizeof(rsa1024_key));
+   ck_assert_int_eq(x509_rsa_private_key_parse(&key, p8, sizeof(p8)), 0);
+   sha256_of("sample", d);
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_SHA256, d, 32, sig, 128), 0);
+   ck_assert(memcmp(sig, rsa1024_sig_sha256, 128) == 0);
+   ck_assert_int_eq(x509_rsa_private_key_parse(&key, p8, sizeof(p8) - 1), -1);
+
+   /* a wrong q^-1 mod p is refused rather than producing a signature
+    * that would give away the factors */
+   memcpy(k, rsa1024_key, sizeof(k));
+   ck_assert_int_eq(x509_rsa_private_key_parse(&key, k, sizeof(k)), 0);
+   k[sizeof(k) - 1] ^= 1;
+   ck_assert_int_eq(rsa_pkcs1_sign(&key, RSA_HASH_SHA256, d, 32, sig, 128), -1);
 }
 END_TEST
 
@@ -829,14 +1128,53 @@ START_TEST (test_x509)
    chain[2] = x509_inter; lens[2] = sizeof(x509_inter);
    ck_assert_int_eq(x509_verify_chain(chain, lens, 3, "example.com", X509_TEST_NOW, info, sizeof(info)), 0);
 
-   /* the shipped bundle: every anchor with an RSA or P-256 key parses */
+   /* the shipped bundle: every anchor with an RSA or P-256 key parses,
+    * read in place from its DER parts */
    {
-      int n = x509_trust_load_pem_parts(cacert_pem_parts, cacert_pem_sizes,
-            CACERT_PEM_PARTS);
+      int n = x509_trust_load_der_parts(cacert_der_parts, cacert_der_sizes,
+            CACERT_DER_PARTS);
       ck_assert_int_eq(n, 155);   /* every certificate in the bundle, all parts */
-      ck_assert_int_eq(x509_trust_load_pem_parts(cacert_pem_parts, cacert_pem_sizes,
-            CACERT_PEM_PARTS), n);
+      ck_assert_int_eq(x509_trust_load_der_parts(cacert_der_parts, cacert_der_sizes,
+            CACERT_DER_PARTS), n);
       ck_assert_int_eq(x509_verify_chain(chain, lens, 3, "example.com", X509_TEST_NOW, info, sizeof(info)), -1);
+   }
+   x509_trust_free();
+   /* a part cut inside a certificate is refused, not read past */
+   {
+      const unsigned char *part = cacert_der_parts[0];
+      size_t len = cacert_der_sizes[0] - 1;
+      ck_assert_int_eq(x509_trust_load_der_parts(&part, &len, 1), -1);
+   }
+   x509_trust_free();
+   /* CRLF line breaks decode as LF ones */
+   {
+      char   crlf[sizeof(x509_root_pem) * 2];
+      size_t i, n = 0;
+      for (i = 0; i < sizeof(x509_root_pem) - 1; i++)
+      {
+         if (x509_root_pem[i] == '\n')
+            crlf[n++] = '\r';
+         crlf[n++] = x509_root_pem[i];
+      }
+      ck_assert_int_eq(x509_trust_load_pem(crlf, n), 1);
+   }
+   x509_trust_free();
+   /* an adopted bundle is decoded where it lies and trusted as a copied
+    * one; one with nothing usable is freed, the published store kept */
+   {
+      char *pem = (char*)malloc(sizeof(x509_root_pem));
+      ck_assert(pem != NULL);
+      memcpy(pem, x509_root_pem, sizeof(x509_root_pem));
+      chain[0] = x509_leaf;  lens[0] = sizeof(x509_leaf);
+      chain[1] = x509_inter; lens[1] = sizeof(x509_inter);
+      ck_assert_int_eq(x509_trust_adopt_pem(pem, sizeof(x509_root_pem) - 1), 1);
+      ck_assert_int_eq(x509_verify_chain(chain, lens, 2, "example.com", X509_TEST_NOW, info, sizeof(info)), 0);
+      pem = (char*)malloc(sizeof(x509_root_pem));
+      ck_assert(pem != NULL);
+      memcpy(pem, x509_root_pem, sizeof(x509_root_pem));
+      memset(strstr(pem, "-----BEGIN"), '-', 11);   /* no certificate begins */
+      ck_assert_int_eq(x509_trust_adopt_pem(pem, sizeof(x509_root_pem) - 1), 0);
+      ck_assert_int_eq(x509_verify_chain(chain, lens, 2, "example.com", X509_TEST_NOW, info, sizeof(info)), 0);
    }
    x509_trust_free();
 }
@@ -971,6 +1309,105 @@ static uint32_t bulk_rand(void)
    bulk_rng ^= bulk_rng << 13; bulk_rng ^= bulk_rng >> 17; bulk_rng ^= bulk_rng << 5;
    return bulk_rng;
 }
+
+/* aes_ctr128_crypt: the counter is one 128-bit big-endian number, as
+ * SP 800-38A's standard incrementing function. Against the F.5.1
+ * vector, then a block at a time from counters whose low 32 bits are
+ * about to wrap (the carry into octets 0..11), up to the whole block
+ * wrapping to zero, in one call and in pieces on block boundaries. */
+static void ctr128_inc(uint8_t *c)
+{
+   int i;
+   for (i = 15; i >= 0; i--)
+      if (++c[i])
+         break;
+}
+
+START_TEST(test_aes_ctr128)
+{
+   static const uint8_t key[16] = {
+      0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+      0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c };
+   static const uint8_t ctr0[16] = {
+      0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,
+      0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff };
+   static const uint8_t pt[64] = {
+      0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+      0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+      0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11,0xe5,0xfb,0xc1,0x19,0x1a,0x0a,0x52,0xef,
+      0xf6,0x9f,0x24,0x45,0xdf,0x4f,0x9b,0x17,0xad,0x2b,0x41,0x7b,0xe6,0x6c,0x37,0x10 };
+   static const uint8_t ct[64] = {
+      0x87,0x4d,0x61,0x91,0xb6,0x20,0xe3,0x26,0x1b,0xef,0x68,0x64,0x99,0x0d,0xb6,0xce,
+      0x98,0x06,0xf6,0x6b,0x79,0x70,0xfd,0xff,0x86,0x17,0x18,0x7b,0xb9,0xff,0xfd,0xff,
+      0x5a,0xe4,0xdf,0x3e,0xdb,0xd5,0xd3,0x5e,0x5b,0x4f,0x09,0x02,0x0d,0xb0,0x3e,0xab,
+      0x1e,0x03,0x1d,0xda,0x2f,0xbe,0x03,0xd1,0x79,0x21,0x70,0xa0,0xf3,0x00,0x9c,0xee };
+   static uint8_t in[2100], out[2100], ref[2100];
+   uint8_t c[16], iv[16], blk[16], k[32];
+   struct aes_ctx a;
+   unsigned it, i;
+
+   ck_assert_int_eq(aes_init(&a, key, 16), 0);
+   memcpy(c, ctr0, 16);
+   aes_ctr128_crypt(&a, c, pt, out, 64);
+   ck_assert_int_eq(memcmp(out, ct, 64), 0);
+
+   for (i = 0; i < sizeof(in); i++)
+      in[i] = (uint8_t)bulk_rand();
+   for (it = 0; it < 200; it++)
+   {
+      size_t len = bulk_rand() % 2049;
+      for (i = 0; i < 32; i++)
+         k[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, k, (it & 1) ? 32 : 16), 0);
+      for (i = 0; i < 16; i++)
+         iv[i] = (uint8_t)bulk_rand();
+      /* The low word within 64 blocks of wrapping; every fourth run
+       * with the octets above it all ones too, so the carry runs out
+       * of the whole block */
+      iv[12] = iv[13] = iv[14] = 0xff;
+      iv[15] = (uint8_t)(0xc0 + (bulk_rand() % 64));
+      if (!(it & 3))
+         for (i = 0; i < 12; i++)
+            iv[i] = 0xff;
+      else if (it & 2)
+         for (i = 4; i < 12; i++)
+            iv[i] = 0xff;
+
+      memcpy(c, iv, 16);
+      for (i = 0; i < len; i++)
+      {
+         if (!(i % 16))
+         {
+            aes_encrypt_block(&a, c, blk);
+            ctr128_inc(c);
+         }
+         ref[i] = in[i] ^ blk[i % 16];
+      }
+      memcpy(blk, c, 16); /* the counter the reference ends on */
+
+      memcpy(c, iv, 16);
+      aes_ctr128_crypt(&a, c, in, out, len);
+      ck_assert_int_eq(memcmp(out, ref, len), 0);
+      ck_assert_int_eq(memcmp(c, blk, 16), 0);
+
+      /* In pieces of whole blocks, then the rest */
+      memcpy(c, iv, 16);
+      {
+         size_t p = 0;
+         while (p < len)
+         {
+            size_t n = 16 * (1 + bulk_rand() % 12);
+            if (n > len - p)
+               n = len - p;
+            aes_ctr128_crypt(&a, c, in + p, out + p, n);
+            p += n;
+         }
+      }
+      ck_assert_int_eq(memcmp(out, ref, len), 0);
+      ck_assert_int_eq(memcmp(c, blk, 16), 0);
+   }
+}
+END_TEST
 
 START_TEST(test_bulk_paths)
 {
@@ -1109,11 +1546,417 @@ START_TEST (test_x509_ip_literals)
 }
 END_TEST
 
+/* The pieces of a message: up to three, cut at random points. */
+static unsigned stream_cuts(size_t len, size_t *cut)
+{
+   unsigned n = bulk_rand() % 3, i;
+   cut[0] = 0;
+   for (i = 1; i <= n; i++)
+      cut[i] = len ? bulk_rand() % (len + 1) : 0;
+   cut[n + 1] = len;
+   /* sorted, so pieces are in order (empty ones included) */
+   for (i = 1; i <= n; i++)
+   {
+      unsigned j;
+      for (j = i + 1; j <= n; j++)
+         if (cut[j] < cut[i])
+         {
+            size_t t = cut[i]; cut[i] = cut[j]; cut[j] = t;
+         }
+   }
+   return n + 1;
+}
+
+/* The streaming CMAC, GCM and CCM against their one-shot forms, the
+ * message in pieces cut anywhere, including inside a block and empty
+ * ones; and the GCM counter mode at any offset. */
+START_TEST(test_streams)
+{
+   static uint8_t in[2100], out[2100], ref[2100], aad[100];
+   uint8_t key[32], nonce[12], tag1[16], tag2[16];
+   size_t  cut[4];
+   unsigned it, i, k;
+
+   for (i = 0; i < sizeof(in); i++)
+      in[i] = (uint8_t)bulk_rand();
+   for (i = 0; i < sizeof(aad); i++)
+      aad[i] = (uint8_t)bulk_rand();
+   for (it = 0; it < 400; it++)
+   {
+      size_t   len     = bulk_rand() % 2049;
+      size_t   aad_len = bulk_rand() % 70;
+      unsigned pieces;
+      struct aes_ctx        a;
+      struct aes_gcm_ctx    g;
+      struct aes_cmac_ctx   m;
+      struct aes_ccm_stream c;
+      struct aes_gcm_stream gs;
+      for (i = 0; i < 32; i++)
+         key[i] = (uint8_t)bulk_rand();
+      for (i = 0; i < 12; i++)
+         nonce[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, key, 16), 0);
+      ck_assert_int_eq(aes_gcm_init(&g, key, (it & 1) ? 32 : 16), 0);
+
+      /* CMAC */
+      aes_cmac(&a, in, len, tag1);
+      pieces = stream_cuts(len, cut);
+      aes_cmac_init(&m, &a);
+      for (k = 0; k < pieces; k++)
+         aes_cmac_update(&m, in + cut[k], cut[k + 1] - cut[k]);
+      aes_cmac_final(&m, tag2);
+      ck_assert_int_eq(memcmp(tag1, tag2, 16), 0);
+
+      /* GCM: the tag over AAD and ciphertext in pieces, the counter
+       * mode piece by piece at their offsets */
+      aes_gcm_encrypt(&g, nonce, 12, aad, aad_len, in, len, ref, tag1);
+      aes_gcm_stream_init(&gs, &g, nonce, 12);
+      pieces = stream_cuts(aad_len, cut);
+      for (k = 0; k < pieces; k++)
+         aes_gcm_stream_aad(&gs, aad + cut[k], cut[k + 1] - cut[k]);
+      pieces = stream_cuts(len, cut);
+      for (k = 0; k < pieces; k++)
+      {
+         aes_gcm_stream_crypt(&gs, cut[k], in + cut[k], out + cut[k],
+               cut[k + 1] - cut[k]);
+         aes_gcm_stream_hash_ct(&gs, out + cut[k], cut[k + 1] - cut[k]);
+      }
+      aes_gcm_stream_tag(&gs, tag2);
+      ck_assert_int_eq(memcmp(out, ref, len), 0);
+      ck_assert_int_eq(memcmp(tag1, tag2, 16), 0);
+      /* back again, last piece first, in place */
+      for (k = pieces; k-- > 0; )
+         aes_gcm_stream_crypt(&gs, cut[k], out + cut[k], out + cut[k],
+               cut[k + 1] - cut[k]);
+      ck_assert_int_eq(memcmp(out, in, len), 0);
+      /* GMAC: the AAD alone */
+      aes_gcm_encrypt(&g, nonce, 12, aad, aad_len, NULL, 0, NULL, tag1);
+      aes_gcm_stream_init(&gs, &g, nonce, 12);
+      pieces = stream_cuts(aad_len, cut);
+      for (k = 0; k < pieces; k++)
+         aes_gcm_stream_aad(&gs, aad + cut[k], cut[k + 1] - cut[k]);
+      aes_gcm_stream_tag(&gs, tag2);
+      ck_assert_int_eq(memcmp(tag1, tag2, 16), 0);
+
+      /* CCM, the SMB3 shape: encrypt in pieces, decrypt in other
+       * pieces in place */
+      ck_assert_int_eq(aes_ccm_encrypt(&a, nonce, 11, aad, aad_len,
+               in, len, ref, tag1, 16), 0);
+      ck_assert_int_eq(aes_ccm_stream_init(&c, &a, nonce, 11, aad, aad_len,
+               len, 16), 0);
+      pieces = stream_cuts(len, cut);
+      for (k = 0; k < pieces; k++)
+         aes_ccm_stream_encrypt(&c, in + cut[k], out + cut[k],
+               cut[k + 1] - cut[k]);
+      aes_ccm_stream_tag(&c, tag2);
+      ck_assert_int_eq(memcmp(out, ref, len), 0);
+      ck_assert_int_eq(memcmp(tag1, tag2, 16), 0);
+      ck_assert_int_eq(aes_ccm_stream_init(&c, &a, nonce, 11, aad, aad_len,
+               len, 16), 0);
+      pieces = stream_cuts(len, cut);
+      for (k = 0; k < pieces; k++)
+         aes_ccm_stream_decrypt(&c, out + cut[k], out + cut[k],
+               cut[k + 1] - cut[k]);
+      aes_ccm_stream_tag(&c, tag2);
+      ck_assert_int_eq(memcmp(out, in, len), 0);
+      ck_assert_int_eq(memcmp(tag1, tag2, 16), 0);
+   }
+}
+END_TEST
+
+/* CFB128: SP 800-38A F.3.13 and F.3.17 (128- and 256-bit keys), then
+ * random streams split at random points against one call, decrypted
+ * back, in place and not. */
+START_TEST(test_aes_cfb128)
+{
+   static uint8_t in[600], out[600], ref[600], back[600];
+   uint8_t  key[32], iv[16], v[16], pt[64], ct[64];
+   unsigned it, num;
+   size_t   i;
+   struct aes_ctx a;
+
+   unhex(pt, 64, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+         "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+   unhex(key, 16, "2b7e151628aed2a6abf7158809cf4f3c");
+   unhex(v, 16, "000102030405060708090a0b0c0d0e0f");
+   ck_assert_int_eq(aes_init(&a, key, 16), 0);
+   num = 0;
+   aes_cfb128_encrypt(&a, v, &num, pt, ct, 64);
+   ck_hex(ct, 64, "3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b"
+         "26751f67a3cbb140b1808cf187a4f4dfc04b05357c5d1c0eeac4c66f9ff7f2e6");
+   unhex(key, 32, "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+   unhex(v, 16, "000102030405060708090a0b0c0d0e0f");
+   ck_assert_int_eq(aes_init(&a, key, 32), 0);
+   num = 0;
+   aes_cfb128_encrypt(&a, v, &num, pt, ct, 64);
+   ck_hex(ct, 64, "dc7e84bfda79164b7ecd8486985d386039ffed143b28b1c832113c6331e5407b"
+         "df10132415e54b92a13ed0a8267ae2f975a385741ab9cef82031623d55b1e471");
+
+   for (it = 0; it < 200; it++)
+   {
+      size_t len = bulk_rand() % sizeof(in), at;
+      for (i = 0; i < 32; i++)
+         key[i] = (uint8_t)bulk_rand();
+      for (i = 0; i < 16; i++)
+         iv[i] = (uint8_t)bulk_rand();
+      for (i = 0; i < len; i++)
+         in[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, key, (it & 1) ? 32 : 16), 0);
+      memcpy(v, iv, 16);
+      num = 0;
+      aes_cfb128_encrypt(&a, v, &num, in, ref, len);
+      ck_assert_uint_eq(num, (unsigned)(len & 15));
+      /* the same stream in random pieces */
+      memcpy(v, iv, 16);
+      num = 0;
+      for (at = 0; at < len; )
+      {
+         size_t n = 1 + bulk_rand() % 40;
+         if (n > len - at)
+            n = len - at;
+         aes_cfb128_encrypt(&a, v, &num, in + at, out + at, n);
+         at += n;
+      }
+      ck_assert_int_eq(memcmp(out, ref, len), 0);
+      /* and back, in place */
+      memcpy(back, ref, len);
+      memcpy(v, iv, 16);
+      num = 0;
+      for (at = 0; at < len; )
+      {
+         size_t n = 1 + bulk_rand() % 40;
+         if (n > len - at)
+            n = len - at;
+         aes_cfb128_decrypt(&a, v, &num, back + at, back + at, n);
+         at += n;
+      }
+      ck_assert_int_eq(memcmp(back, in, len), 0);
+   }
+}
+END_TEST
+
+/* CBC: SP 800-38A F.2.1, then interleaved chains - in place and not,
+ * 128- and 256-bit keys - against one block at a time through
+ * aes_encrypt_block(). */
+START_TEST(test_aes_cbc)
+{
+   static uint8_t in[13][1024], out[13][1024], ref[13][1024];
+   uint8_t key[32], iv[13][16], rv[16], ct[64], pt[64], v[16];
+   unsigned it, l, i;
+   struct aes_ctx a;
+
+   unhex(key, 16, "2b7e151628aed2a6abf7158809cf4f3c");
+   unhex(v, 16, "000102030405060708090a0b0c0d0e0f");
+   unhex(pt, 64, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+         "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+   ck_assert_int_eq(aes_init(&a, key, 16), 0);
+   aes_cbc_encrypt(&a, v, pt, ct, 64);
+   ck_hex(ct, 64, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"
+         "73bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7");
+   ck_assert_int_eq(memcmp(v, ct + 48, 16), 0);
+
+   for (it = 0; it < 200; it++)
+   {
+      unsigned       n       = 1 + bulk_rand() % 13;
+      size_t         len     = 16 * (bulk_rand() % 65);
+      int            inplace = (it & 2) != 0;
+      uint8_t       *ivp[13], *outp[13];
+      const uint8_t *inp[13];
+      for (i = 0; i < 32; i++)
+         key[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, key, (it & 1) ? 32 : 16), 0);
+      for (l = 0; l < n; l++)
+      {
+         size_t off;
+         for (i = 0; i < 16; i++)
+            iv[l][i] = (uint8_t)bulk_rand();
+         for (i = 0; i < len; i++)
+            in[l][i] = (uint8_t)bulk_rand();
+         memcpy(rv, iv[l], 16);
+         for (off = 0; off < len; off += 16)
+         {
+            for (i = 0; i < 16; i++)
+               rv[i] ^= in[l][off + i];
+            aes_encrypt_block(&a, rv, rv);
+            memcpy(ref[l] + off, rv, 16);
+         }
+         ivp[l]  = iv[l];
+         inp[l]  = in[l];
+         outp[l] = inplace ? in[l] : out[l];
+      }
+      aes_cbc_encrypt_lanes(&a, n, ivp, inp, outp, len);
+      for (l = 0; l < n; l++)
+      {
+         ck_assert_int_eq(memcmp(outp[l], ref[l], len), 0);
+         if (len)
+            ck_assert_int_eq(memcmp(iv[l], ref[l] + len - 16, 16), 0);
+      }
+   }
+}
+END_TEST
+
+/* CBC decryption: SP 800-38A F.2.2, then random runs - in place and
+ * not, every key size, lengths through the eight-block and the single
+ * block loops - against one block at a time through aes_decrypt_block(),
+ * continued across two calls. */
+START_TEST(test_aes_cbc_decrypt)
+{
+   static uint8_t in[1040], out[1040], ref[1040];
+   uint8_t key[32], iv[16], rv[16], prev[16], pt[64], ct[64], v[16];
+   unsigned it, i;
+   struct aes_ctx a;
+
+   unhex(key, 16, "2b7e151628aed2a6abf7158809cf4f3c");
+   unhex(v, 16, "000102030405060708090a0b0c0d0e0f");
+   unhex(ct, 64, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"
+         "73bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7");
+   ck_assert_int_eq(aes_init(&a, key, 16), 0);
+   aes_cbc_decrypt(&a, v, ct, pt, 64);
+   ck_hex(pt, 64, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+         "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+   ck_assert_int_eq(memcmp(v, ct + 48, 16), 0);
+
+   for (it = 0; it < 300; it++)
+   {
+      size_t   len     = 16 * (bulk_rand() % 66);
+      size_t   cut     = len ? 16 * (bulk_rand() % (len / 16 + 1)) : 0;
+      int      inplace = (it & 4) != 0;
+      uint8_t *dst     = inplace ? in : out;
+      size_t   off;
+      for (i = 0; i < 32; i++)
+         key[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, key, 16 + 8 * (it % 3)), 0);
+      for (i = 0; i < 16; i++)
+         iv[i] = (uint8_t)bulk_rand();
+      for (i = 0; i < len; i++)
+         in[i] = (uint8_t)bulk_rand();
+      memcpy(prev, iv, 16);
+      for (off = 0; off < len; off += 16)
+      {
+         aes_decrypt_block(&a, in + off, rv);
+         for (i = 0; i < 16; i++)
+            ref[off + i] = rv[i] ^ prev[i];
+         memcpy(prev, in + off, 16);
+      }
+      aes_cbc_decrypt(&a, iv, in, dst, cut);
+      aes_cbc_decrypt(&a, iv, in + cut, dst + cut, len - cut);
+      ck_assert_int_eq(memcmp(dst, ref, len), 0);
+      ck_assert_int_eq(memcmp(iv, prev, 16), 0);
+   }
+}
+END_TEST
+
+/* XTS-AES-128: IEEE 1619 vectors 1 and 2, then random data units -
+ * in place and not, both key sizes, lengths through the eight-block and
+ * the single-block loops - against one block at a time through
+ * aes_encrypt_block()/aes_decrypt_block(), and back. */
+START_TEST(test_aes_xts)
+{
+   static uint8_t in[1040], out[1040], ref[1040], back[1040];
+   uint8_t k1[32], k2[32], tw[16], t[16], b[16], pt[32];
+   unsigned it, i;
+   size_t off;
+   struct aes_ctx a, c;
+
+   memset(k1, 0, 16);
+   memset(k2, 0, 16);
+   memset(tw, 0, 16);
+   memset(pt, 0, 32);
+   ck_assert_int_eq(aes_init(&a, k1, 16), 0);
+   ck_assert_int_eq(aes_init(&c, k2, 16), 0);
+   aes_xts_encrypt(&a, &c, tw, pt, out, 32);
+   ck_hex(out, 32, "917cf69ebd68b2ec9b9fe9a3eadda692cd43d2f59598ed858c02c2652fbf922e");
+   aes_xts_decrypt(&a, &c, tw, out, out, 32);
+   ck_assert_int_eq(memcmp(out, pt, 32), 0);
+
+   memset(k1, 0x11, 16);
+   memset(k2, 0x22, 16);
+   memset(tw, 0, 16);
+   memset(tw, 0x33, 5);
+   memset(pt, 0x44, 32);
+   ck_assert_int_eq(aes_init(&a, k1, 16), 0);
+   ck_assert_int_eq(aes_init(&c, k2, 16), 0);
+   aes_xts_encrypt(&a, &c, tw, pt, out, 32);
+   ck_hex(out, 32, "c454185e6a16936e39334038acef838bfb186fff7480adc4289382ecd6d394f0");
+
+   for (it = 0; it < 300; it++)
+   {
+      size_t   len     = 16 * (bulk_rand() % 66);
+      int      inplace = (it & 4) != 0;
+      unsigned ks      = (it & 1) ? 32 : 16;
+      for (i = 0; i < 32; i++)
+      {
+         k1[i] = (uint8_t)bulk_rand();
+         k2[i] = (uint8_t)bulk_rand();
+      }
+      for (i = 0; i < 16; i++)
+         tw[i] = (uint8_t)bulk_rand();
+      for (i = 0; i < len; i++)
+         in[i] = (uint8_t)bulk_rand();
+      ck_assert_int_eq(aes_init(&a, k1, ks), 0);
+      ck_assert_int_eq(aes_init(&c, k2, ks), 0);
+      aes_encrypt_block(&c, tw, t);
+      for (off = 0; off < len; off += 16)
+      {
+         uint8_t carry = 0;
+         for (i = 0; i < 16; i++)
+            b[i] = in[off + i] ^ t[i];
+         aes_encrypt_block(&a, b, b);
+         for (i = 0; i < 16; i++)
+            ref[off + i] = b[i] ^ t[i];
+         for (i = 0; i < 16; i++)
+         {
+            uint8_t next = t[i] >> 7;
+            t[i]  = (uint8_t)((t[i] << 1) | carry);
+            carry = next;
+         }
+         t[0] ^= (uint8_t)(0x87 & (0 - carry));
+      }
+      memcpy(back, in, len);
+      aes_xts_encrypt(&a, &c, tw, in, inplace ? in : out, len);
+      ck_assert_int_eq(memcmp(inplace ? in : out, ref, len), 0);
+      aes_xts_decrypt(&a, &c, tw, inplace ? in : out, inplace ? in : out, len);
+      ck_assert_int_eq(memcmp(inplace ? in : out, back, len), 0);
+   }
+}
+END_TEST
+
+START_TEST(test_md5_unaligned)
+{
+   static const uint8_t expected[16] = {
+      0xef,0xc4,0x04,0xfa,0x60,0x9a,0x79,0x9c,
+      0x78,0x01,0x27,0x3d,0xe6,0xd6,0x5e,0x84
+   };
+   uint8_t *input = (uint8_t*)malloc(4098);
+   uint8_t digest[16];
+   MD5_CTX ctx;
+   unsigned i;
+   ck_assert(input != NULL);
+   input[0] = input[4097] = 0xa7;
+   for (i = 0; i < 4096; i++)
+      input[i + 1] = (uint8_t)(i * 37 + 11);
+   MD5_Init(&ctx);
+   MD5_Update(&ctx, input + 1, 4096);
+   MD5_Final(digest, &ctx);
+   ck_assert(!memcmp(digest, expected, sizeof(expected)));
+   MD5_Init(&ctx);
+   for (i = 0; i < 4096; i++)
+      MD5_Update(&ctx, input + 1 + i, 1);
+   MD5_Final(digest, &ctx);
+   ck_assert(!memcmp(digest, expected, sizeof(expected)));
+   ck_assert(input[0] == 0xa7 && input[4097] == 0xa7);
+   for (i = 0; i < 4096; i++)
+      ck_assert(input[i + 1] == (uint8_t)(i * 37 + 11));
+   free(input);
+}
+END_TEST
 Suite *create_suite(void)
 {
    Suite *s = suite_create(SUITE_NAME);
    TCase *tc_core = tcase_create("Core");
    tcase_set_timeout(tc_core, 60);
+   tcase_add_test(tc_core, test_md5_unaligned);
+   tcase_add_test(tc_core, test_aes_xts);
    tcase_add_test(tc_core, test_aes_block);
    tcase_add_test(tc_core, test_aes_cmac);
    tcase_add_test(tc_core, test_aes_gcm);
@@ -1130,13 +1973,22 @@ Suite *create_suite(void)
    tcase_add_test(tc_core, test_x25519);
    tcase_add_test(tc_core, test_x509_policy);
    tcase_add_test(tc_core, test_p256);
+   tcase_add_test(tc_core, test_p256_vectors);
+   tcase_add_test(tc_core, test_p256_der);
    tcase_add_test(tc_core, test_p384);
+   tcase_add_test(tc_core, test_b233);
+   tcase_add_test(tc_core, test_rsa_sign);
    tcase_add_test(tc_core, test_smb_prereqs);
    tcase_add_test(tc_core, test_x509);
    tcase_add_test(tc_core, test_x509_ip_literals);
    tcase_add_test(tc_core, test_aes_decrypt_hmac_sha1);
    tcase_add_test(tc_core, test_krb5_enctypes);
    tcase_add_test(tc_core, test_bulk_paths);
+   tcase_add_test(tc_core, test_aes_ctr128);
+   tcase_add_test(tc_core, test_streams);
+   tcase_add_test(tc_core, test_aes_cfb128);
+   tcase_add_test(tc_core, test_aes_cbc);
+   tcase_add_test(tc_core, test_aes_cbc_decrypt);
    suite_add_tcase(s, tc_core);
    return s;
 }

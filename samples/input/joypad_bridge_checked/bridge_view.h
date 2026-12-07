@@ -172,4 +172,59 @@ static unsigned bv_compare(const input_device_driver_t *drv, unsigned pad)
    return bad;
 }
 
+/* A driver that lends the bridge its state: what it lends is what its
+ * reads say - every button, the four hats' directions and the axes the
+ * view holds. Returns the number of disagreements. */
+static unsigned bv_compare_view(const input_device_driver_t *drv,
+      unsigned pad)
+{
+   static const uint16_t dirs[4] = {
+      HAT_UP_MASK, HAT_DOWN_MASK, HAT_LEFT_MASK, HAT_RIGHT_MASK };
+   const input_pad_view_t *view = drv->view ? drv->view(pad) : NULL;
+   unsigned bad = 0, i, t;
+
+   if (!view)
+      return 1;
+   for (i = 0; i < 256; i++)
+      if ((BIT256_GET(view->buttons, i) != 0) != (drv->button(pad, (uint16_t)i) != 0))
+         bad++;
+   for (i = 0; i < BV_HATS; i++)
+      for (t = 0; t < 4; t++)
+         if (     ((view->hats >> (i * 4 + t)) & 1)
+               != (drv->button(pad, (uint16_t)HAT_MAP(i, dirs[t])) != 0))
+            bad++;
+   for (i = 0; i < BV_AXES; i++)
+      if (view->axes[i] != (int16_t)(drv->axis(pad, AXIS_POS(i))
+               + drv->axis(pad, AXIS_NEG(i))))
+         bad++;
+   return bad;
+}
+
+/* A random axis value, the ends and centre often */
+static int16_t bv_rand_axis(void)
+{
+   unsigned r = bv_rand() % 8;
+   return (r == 0) ? 0
+      : (r == 1) ? 0x7fff
+      : (r == 2) ? -0x7fff
+      : (r == 3) ? -0x8000
+      : (int16_t)bv_rand();
+}
+
+/* @v filled as a poll would fill it: @nbits buttons (at most 64) and
+ * @naxes axes random, the rest clear */
+static void bv_fill_view(input_pad_view_t *v, unsigned nbits,
+      unsigned naxes)
+{
+   unsigned i;
+   uint64_t bits = ((uint64_t)bv_rand() << 32) | bv_rand();
+   if (nbits < 64)
+      bits &= (UINT64_C(1) << nbits) - 1;
+   memset(v, 0, sizeof(*v));
+   v->buttons.data[0] = (uint32_t)bits;
+   v->buttons.data[1] = (uint32_t)(bits >> 32);
+   for (i = 0; i < naxes; i++)
+      v->axes[i] = bv_rand_axis();
+}
+
 #endif

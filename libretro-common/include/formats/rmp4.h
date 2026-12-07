@@ -46,6 +46,13 @@ enum rmp4_track_type
    RMP4_TRACK_OTHER
 };
 
+enum rmp4_language_kind
+{
+   RMP4_LANGUAGE_NONE = 0,
+   RMP4_LANGUAGE_MDHD,
+   RMP4_LANGUAGE_BCP47
+};
+
 enum rmp4_codec
 {
    RMP4_CODEC_UNKNOWN = 0,
@@ -56,7 +63,8 @@ enum rmp4_codec
    RMP4_CODEC_OPUS,
    RMP4_CODEC_AAC,
    RMP4_CODEC_H265,
-   RMP4_CODEC_AV1
+   RMP4_CODEC_AV1,
+   RMP4_CODEC_AC3
 };
 
 typedef struct
@@ -80,15 +88,28 @@ typedef struct
    unsigned               channels;
    /* Media-timescale units the track's edit list trims from the
     * start (the usual encoder-delay edit; sample count for audio).
-    * Zero when absent. Only the common single-entry shape is read. */
+    * Zero when absent. A leading empty edit may precede this trim;
+    * arbitrary multi-entry or non-unity-rate edits remain unsupported. */
    uint64_t               media_skip;
    /* Decoder setup data, owned by the demuxer until rmp4_close.
     * Opus: repacked OpusHead; Vorbis: xiph-laced headers from esds;
-    * H.264/HEVC/AV1: avcC/hvcC/av1C. VP8/VP9: usually empty. */
+    * H.264/HEVC/AV1: avcC/hvcC/av1C. VP8/VP9: complete vpcC payload. */
    const uint8_t         *codec_private;
    size_t                 codec_private_size;
    /* Sample-entry fourcc, NUL-terminated (e.g. "vp09", "avc1"). */
    char                   codec_id[24];
+   /* Leading empty edit in movie time, converted to nanoseconds. */
+   int64_t                presentation_delay_ns;
+   /* Duration of the supported nonempty unity-rate edit, excluding the
+    * leading delay. -1 when no such edit declares a play length. */
+   int64_t                presentation_duration_ns;
+   /* An mp4v or mp4a entry's esds objectTypeIndication: what the
+    * fourcc does not say (mp4v carries MPEG-4 Visual 0x20, MPEG-2
+    * video 0x60..0x65, MPEG-1 video 0x6A or JPEG 0x6C; mp4a MPEG-4
+    * Audio 0x40, MPEG-2 AAC 0x66..0x68 or MP3 0x69/0x6B). 0 for other
+    * entries, or without an esds. An mp4v's DecoderSpecificInfo (the
+    * MPEG-4 VOS/VOL headers) is its codec_private. */
+   unsigned               object_type;
 } rmp4_track;
 
 typedef struct
@@ -113,6 +134,9 @@ rmp4_t *rmp4_open_memory(const uint8_t *data, size_t size);
 
 void rmp4_close(rmp4_t *mp4);
 
+/* False while later fragment sample tables have not been indexed. */
+int rmp4_index_complete(const rmp4_t *mp4);
+
 /* Track enumeration. */
 int               rmp4_num_tracks(const rmp4_t *mp4);
 
@@ -123,6 +147,11 @@ int               rmp4_num_tracks(const rmp4_t *mp4);
 size_t            rmp4_media_floor(const rmp4_t *m);
 size_t            rmp4_consumed(const rmp4_t *m);
 const rmp4_track *rmp4_get_track(const rmp4_t *mp4, int index);
+/* Raw mdhd two-byte field or elng bytes (including terminator/padding).
+ * Borrowed with the input; supported elng takes precedence. No language
+ * validation or conversion, including Macintosh versus packed ISO639 mdhd codes. */
+const uint8_t *rmp4_get_track_language(const rmp4_t *mp4, int index,
+      size_t *length, enum rmp4_language_kind *kind);
 
 /* Total duration in nanoseconds (from mvhd), or 0 if the file does not
  * declare one. */
@@ -139,12 +168,15 @@ int64_t rmp4_duration_ns(const rmp4_t *mp4);
 
 int rmp4_read_packet(rmp4_t *mp4, rmp4_packet *pkt);
 
+/* Next packet byte range from sample tables; reads no media bytes. */
+void rmp4_read_span(rmp4_t *mp4, size_t *lo, size_t *hi);
+
 /* Open against a partially-read buffer: only the first 'avail' bytes
  * are valid (the rest may be uninitialised) and are never read.  Box
  * bodies are hopped arithmetically, so a trailing moov (a file muxed
  * without faststart) is found as soon as its own bytes arrive; a
- * fragmented movie needs the whole file (its sample tables live in
- * moof boxes interleaved to the end).  On failure, *need_more (when
+ * fragmented movie indexes resident headers and requests later headers
+ * through rmp4_read_span as its samples are consumed.  On failure, *need_more (when
  * non-NULL) is set when the failure was running out of available
  * bytes rather than malformed data - retry with a larger avail.
  * rmp4_open_memory is this with avail == size. */
@@ -166,6 +198,30 @@ void rmp4_set_avail(rmp4_t *mp4, size_t avail);
  * track; the array lives until rmp4_close. */
 const int64_t *rmp4_track_pts(const rmp4_t *mp4, int track,
       uint32_t *count);
+
+/* Metadata-only key flag for a track sample: 0/1, -1 if invalid.
+ * Does not read sample bytes or change any packet cursor. */
+int rmp4_track_sample_key(const rmp4_t *mp4, int track, uint32_t sample);
+
+/* Metadata-only half-open file span. Does not read sample bytes or
+ * change cursors. Invalid input leaves the outputs unchanged. */
+int rmp4_track_sample_span(const rmp4_t *mp4, int track, uint32_t sample,
+      size_t *begin, size_t *end);
+
+/* Exact text/other sample duration in nanoseconds, -1 if unavailable.
+ * Video/audio tracks do not retain an extra duration table. */
+int64_t rmp4_track_text_duration(const rmp4_t *mp4, int track, uint32_t sample);
+
+/* Text interval in movie nanoseconds, clipped to the supported edit.
+ * Equal endpoints mean the sample is outside that edit. No media reads. */
+int rmp4_track_text_time(const rmp4_t *mp4, int track, uint32_t sample,
+      int64_t *start, int64_t *end);
+
+/* Read only this track from sample onward until rewind. Other tracks
+ * are parked at their ends. No sample bytes are read; the next read
+ * still obeys the current availability bound. Invalid input leaves
+ * all cursors unchanged. Returns 1 on success, 0 on failure. */
+int rmp4_select_track_sample(rmp4_t *mp4, int track, uint32_t sample);
 
 /* Restart packet reading from the first sample. */
 void rmp4_rewind(rmp4_t *mp4);

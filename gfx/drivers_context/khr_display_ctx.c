@@ -41,10 +41,6 @@ static void gfx_ctx_khr_display_destroy(void *data)
       return;
 
    vulkan_context_destroy(&khr->vk, true);
-#ifdef HAVE_THREADS
-   if (khr->vk.context.queue_lock)
-      slock_free(khr->vk.context.queue_lock);
-#endif
    free(khr);
 }
 
@@ -218,7 +214,7 @@ static uint32_t gfx_ctx_khr_display_get_flags(void *data)
 {
    uint32_t flags = 0;
 
-#if defined(HAVE_SLANG) && defined(HAVE_SPIRV_CROSS)
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
    BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_SLANG);
 #endif
 

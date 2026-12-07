@@ -27,13 +27,26 @@
  * checksums, string-to-key and the PRF. The protocol itself (AS/TGS
  * exchanges, AP-REQ, GSS wrapping) sits on top in this file. */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <net/net_krb5.h>
+#include <net/net_compat.h>
+#include <net/net_socket.h>
+#include <compat/strl.h>
+#include <time/rtime.h>
 #include <crypto/crypto.h>
 #include <crypto/kdf.h>
 #include <lrc_hash.h>
+
+/* Hidden, so callers of MIT krb5's same-named functions can't bind here. */
+#if defined(__GNUC__) && __GNUC__ >= 4 && !defined(__DJGPP__) \
+   && (defined(__ELF__) || defined(__APPLE__))
+#pragma GCC visibility push(hidden)
+#define KRB5_VISIBILITY_PUSHED
+#endif
 
 #define KRB5_BLOCK 16
 
@@ -417,12 +430,6 @@ void krb5_prf(const struct krb5_key *key, const uint8_t *data, size_t len,
  * The protocol: DER, the KDC exchanges and the AP exchange
  * ====================================================================== */
 
-#include <stdio.h>
-#include <time.h>
-#include <net/net_compat.h>
-#include <net/net_socket.h>
-#include <compat/strl.h>
-
 /* ---- DER writer ------------------------------------------------ */
 
 /* Content is written forward into a flat buffer; a constructed value
@@ -555,26 +562,9 @@ static void krb5_der_ctx(struct krb5_der_w *w, size_t start, unsigned n)
 }
 
 /* KerberosTime "YYYYMMDDHHMMSSZ" from a UTC time_t. */
-static void krb5_civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d)
-{
-   int64_t era, doe, yoe, mp;
-   z  += 719468;
-   era = (z >= 0 ? z : z - 146096) / 146097;
-   doe = z - era * 146097;
-   yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-   *y  = (int)(yoe + era * 400);
-   {
-      int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-      mp  = (5 * doy + 2) / 153;
-      *d  = (unsigned)(doy - (153 * mp + 2) / 5 + 1);
-      *m  = (unsigned)(mp < 10 ? mp + 3 : mp - 9);
-   }
-   if (*m <= 2)
-      (*y)++;
-}
-
 static void krb5_time_string(int64_t t, char *out)
 {
+   int64_t y64;
    int y; unsigned m, d;
    int64_t days = t / 86400, secs = t % 86400;
    if (secs < 0)
@@ -582,7 +572,8 @@ static void krb5_time_string(int64_t t, char *out)
       secs += 86400;
       days--;
    }
-   krb5_civil_from_days(days, &y, &m, &d);
+   rtime_civil_from_days(days, &y64, &m, &d);
+   y = (int)y64;
    out[0]  = (char)('0' + (y / 1000) % 10); out[1] = (char)('0' + (y / 100) % 10);
    out[2]  = (char)('0' + (y / 10) % 10);   out[3] = (char)('0' + y % 10);
    out[4]  = (char)('0' + m / 10);          out[5] = (char)('0' + m % 10);
@@ -1613,3 +1604,8 @@ const char *krb5_realm(const struct krb5_ctx *c)
 {
    return c->realm;
 }
+
+#ifdef KRB5_VISIBILITY_PUSHED
+#pragma GCC visibility pop
+#undef KRB5_VISIBILITY_PUSHED
+#endif

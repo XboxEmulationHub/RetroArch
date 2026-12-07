@@ -14,8 +14,11 @@ REPO_ROOT := ../../..
 # to run it -- only the headers.  Nothing links against -lXrandr or
 # -lX11 on purpose: a working display is precisely the environment
 # that cannot produce the failing queries under test.
+# The display piece of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_DISPLAY
 SOURCES := display_servers_test.c \
-           $(REPO_ROOT)/gfx/display_servers/dispserv_x11.c
+           $(REPO_ROOT)/gfx/display_servers/dispserv_x11.c \
+           $(REPO_ROOT)/gfx/gfx_media.c
 
 CFLAGS  += -Wall -std=gnu99 -g1 -O0 \
            -DHAVE_XRANDR \
@@ -29,7 +32,24 @@ ifneq ($(SANITIZER),)
    LDFLAGS := -fsanitize=$(SANITIZER) $(LDFLAGS)
 endif
 
-all: $(TARGET)
+PYTHON ?= python3
+ifeq ($(OS),Windows_NT)
+all: error-scope-check output-info-check resolution-result-check x11-refresh-check
+else
+all: $(TARGET) error-scope-check output-info-check resolution-result-check x11-refresh-check
+endif
+
+error-scope-check:
+	$(PYTHON) error_scope_test.py --cc "$(CC)"
+
+output-info-check:
+	$(PYTHON) output_info_test.py --cc "$(CC)" $(if $(SANITIZER),--sanitizer "$(SANITIZER)")
+
+x11-refresh-check:
+	$(PYTHON) x11_refresh_lease_test.py --cc "$(CC)" $(if $(SANITIZER),--sanitizer "$(SANITIZER)")
+
+resolution-result-check:
+	$(PYTHON) resolution_result_test.py --cc "$(CC)" $(if $(SANITIZER),--sanitizer "$(SANITIZER)")
 
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS)
@@ -45,4 +65,4 @@ clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(TARGET) $(OBJS)
 
-.PHONY: clean
+.PHONY: all clean error-scope-check output-info-check resolution-result-check x11-refresh-check

@@ -156,16 +156,14 @@ enum content_state_flags
    CONTENT_ST_FLAG_DEFERRED_LOAD_PENDING      = (1 << 4)
 };
 
-typedef struct rarch_memory_descriptor
-{
-   struct retro_memory_descriptor core;        /* uint64_t alignment */
-   /* Retroarch can have additional context here */
-} rarch_memory_descriptor_t;
-
 typedef struct rarch_memory_map
 {
-   rarch_memory_descriptor_t *descriptors;
+   struct retro_memory_descriptor *descriptors;
    unsigned num_descriptors;
+   /* Changes whenever the map is set or freed: a pointer resolved
+    * through it holds while this is the value it was resolved at.
+    * Never 0 once a map has been set. */
+   unsigned generation;
 } rarch_memory_map_t;
 
 typedef struct rarch_system_info

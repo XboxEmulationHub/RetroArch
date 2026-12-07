@@ -11,6 +11,7 @@
 # jumps out of a signal handler by design - TSan reports what runs after
 # it as still inside the handler.
 libretro-common/samples/formats/h264 rh264_lossless_test
+libretro-common/samples/formats/h264 rh264_state_test
 libretro-common/samples/formats/h265 rh265_lossless_test
 libretro-common/samples/formats/image_blit_bands_test image_blit_bands_test
 libretro-common/samples/queues/retro_waitable_spsc_test retro_waitable_spsc_test
@@ -73,6 +74,8 @@ samples/gfx/window_title_mailbox window_title_mailbox_test
 samples/input/android_kbd_mailbox android_kbd_mailbox_test
 samples/input/overlay_textures overlay_textures_test
 samples/runahead runahead_copy_test
+samples/runloop/core_instance core_instance_test
+samples/runloop/core_instance core_instance_test_noshadow
 samples/runloop/core_status_defer core_status_defer_test
 samples/state_rewind state_rewind_test
 samples/tasks/bsv_replay_init bsv_replay_init_test
@@ -86,3 +89,5 @@ samples/midi/fmsynth_queue fmsynth_queue_test
 samples/input/joypad_slots joypad_slots_test
 samples/audio/rsound_thread rsound_thread_test
 samples/runloop/log_ring log_ring_test
+libretro-common/samples/formats/image_hdr_blit image_hdr_blit_test
+libretro-common/samples/formats/image_hdr_blit image_hdr_blit_thread_test

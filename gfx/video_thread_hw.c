@@ -25,6 +25,9 @@
 #include "video_thread_hw.h"
 #include "video_thread_hw_fence.h"
 #include "gfx_instrument.h"
+#ifdef HAVE_TEMPORAL_UPSCALER
+#include "video_upscaler.h"
+#endif
 #include "../configuration.h"
 #include "../verbosity.h"
 
@@ -47,8 +50,12 @@
 #include <libretro_d3d9.h>
 #endif
 
+#ifdef HAVE_DEKO3D
+#include <libretro_deko3d.h>
+#endif
+
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D12) || defined(HAVE_D3D11) \
-   || defined(VIDEO_THREAD_HW_D3D9) \
+   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D) \
    || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 #define VIDEO_THREAD_HW_ANY 1
 #endif
@@ -100,11 +107,29 @@ typedef struct
     * is device work, which only the device's holder may do. */
    IDirect3DTexture9 *d3d9_texture;
 #endif
+#ifdef HAVE_DEKO3D
+   /* deko3d: the core's image for the slot and the fence it is complete
+    * behind, copies. The image is the core's own and read where it is;
+    * dk_desc.image points at dk_image. */
+   struct retro_deko3d_image dk_desc;
+   DkImage          dk_image;
+   DkFence          dk_acquire;
+   bool             dk_has_image;
+   bool             dk_has_acquire;
+#endif
    /* Armed by the video thread after every frame it drives the driver
     * with from this slot, and by the core's thread behind a frame it
     * took back; the next user of the slot waits it first. Handed
     * between the two threads lock-free: video_thread_hw_fence.h. */
    hw_fence_t       fence;
+#ifdef HAVE_TEMPORAL_UPSCALER
+   /* The temporal upscaler's inputs the core set for this frame, a
+    * copy: the core rewrites its own for its next frame while the
+    * video thread is still presenting this one, and the driver takes
+    * them inside its frame call, on that thread. */
+   struct retro_hw_upscaler_inputs upscaler;
+   bool             has_upscaler;
+#endif
 } hw_slot_t;
 
 enum hw_api
@@ -114,6 +139,7 @@ enum hw_api
    HW_API_D3D12,
    HW_API_D3D11,
    HW_API_D3D9,
+   HW_API_DEKO3D,
    HW_API_GL
 };
 
@@ -132,6 +158,9 @@ typedef struct
 #endif
 #ifdef VIDEO_THREAD_HW_D3D9
       struct retro_hw_render_interface_d3d9   d3d9;
+#endif
+#ifdef HAVE_DEKO3D
+      struct retro_hw_render_interface_deko3d dk3d;
 #endif
       /* OpenGL interposes nothing; this keeps the union non-empty on
        * a build with only OpenGL. */
@@ -173,23 +202,64 @@ typedef struct
    /* For waiting a dropped frame's semaphores, see video_thread_hw_drop. */
    PFN_vkQueueSubmit queue_submit;
 #endif
+   /* OpenGL on a context that cannot share (one GL context per process):
+    * the driver's one context is handed between the threads. The owner
+    * word, moved only by compare-and-swap, holds who has it
+    * (HW_CTX_HOLDER: FREE, MAIN or VIDEO), HW_CTX_GRANT while a release
+    * has handed it to a holder that has not bound it yet, and the
+    * HW_CTX_WANT bit of a thread parked on ctx_free waiting for it. A
+    * release goes to the thread that asked, never back to the free
+    * pool, so a waiter has it after the other thread's current hold
+    * and no later. The main thread holds it around the core's work,
+    * the video thread around a pass of its loop. */
+   retro_atomic_int_t  ctx_owner;
+   retro_eventcount_t  ctx_free;
+   bool                handoff;
 } hw_ring_t;
 
+#define HW_CTX_FREE      0
+#define HW_CTX_MAIN      1
+#define HW_CTX_VIDEO     2
+#define HW_CTX_HOLDER    3
+#define HW_CTX_GRANT     4
+#define HW_CTX_WANT(who) (4 << (who))
+
+static hw_ring_t *hw_handoff_ring(thread_video_t *thr);
+
+/* Give the context up on the calling thread `me`, if it holds it:
+ * unbound here first, since a context current on this thread cannot be
+ * made current on the other. It goes to the other thread when that
+ * thread asked for it, or when `give` says it will take it - only for
+ * a thread certain to call video_thread_hw_ctx_take(), since nothing
+ * else ends a grant. True when it was held. */
+static bool hw_ctx_hand(hw_ring_t *ring, int me, bool give)
+{
+   int other = HW_CTX_MAIN + HW_CTX_VIDEO - me;
+   int v     = retro_atomic_load_acquire_int(&ring->ctx_owner);
+   if ((v & (HW_CTX_HOLDER | HW_CTX_GRANT)) != me)
+      return false;
+   video_context_driver_release_current();
+   /* Only the other thread moves the word meanwhile, and only to ask */
+   while (!retro_atomic_cas_int(&ring->ctx_owner, v,
+            (give || (v & HW_CTX_WANT(other)))
+            ? (other | HW_CTX_GRANT) : HW_CTX_FREE))
+      v = retro_atomic_load_acquire_int(&ring->ctx_owner);
+   retro_eventcount_notify(&ring->ctx_free);
+   return true;
+}
+
 #ifdef HAVE_VULKAN
-/* The Vulkan interface a core is handed under the wrapper. It is kept
- * here, not in the ring it describes, for the reason the driver keeps
- * its own in static storage (vulkan_hw_iface in drivers/vulkan.c): a
- * core that asked the frontend to keep its context (cache_context) is
- * not told when the video is restarted, and goes on with the pointer it
- * was given. The ring is freed with the wrapper; this is not.
- *
- * The handle is the wrapper. video_thread_hw_free() clears it, so that
- * a call landing between one wrapper and the next finds no ring and
- * does nothing, and video_thread_get_hw_render_interface() fills the
- * whole of it in again for the next wrapper - which the frontend asks
- * for after a restart that did not reset the core
- * (video_driver_hw_render_interface_kept()). */
+/* The Vulkan interface a core is handed under the wrapper, and the
+ * handle in it, are static for the reason the driver's are
+ * (vulkan_hw_iface in drivers/vulkan.c): a core that asked to keep its
+ * context (cache_context) is not told when the video is restarted, and
+ * goes on with both. The handle points at the wrapper in front, NULL
+ * between one wrapper and the next, when the entries a core calls from
+ * retro_run() do nothing. lock_queue and unlock_queue go to the
+ * driver's interface instead, which outlives every wrapper. */
 static struct retro_hw_render_interface_vulkan hw_vk_core_iface;
+static thread_video_t *hw_vk_thr;
+static const struct retro_hw_render_interface_vulkan *hw_vk_real;
 #endif
 
 static hw_ring_t *hw_ring_of(void *handle)
@@ -225,9 +295,14 @@ static void hw_wait_slot(hw_ring_t *ring, unsigned i)
 /* --- Vulkan: the core's side, main thread ----------------------------- */
 #ifdef HAVE_VULKAN
 
+static hw_ring_t *hw_vk_ring(void *handle)
+{
+   return handle ? hw_ring_of(*(thread_video_t**)handle) : NULL;
+}
+
 static uint32_t hw_get_sync_index(void *handle)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
+   hw_ring_t *ring = hw_vk_ring(handle);
    return ring ? ring->index : 0;
 }
 
@@ -239,7 +314,7 @@ static uint32_t hw_get_sync_index_mask(void *handle)
 
 static void hw_wait_sync_index(void *handle)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
+   hw_ring_t *ring = hw_vk_ring(handle);
    if (ring)
       hw_wait_slot(ring, ring->index);
 }
@@ -249,7 +324,7 @@ static void hw_set_image(void *handle,
       uint32_t num_semaphores, const VkSemaphore *semaphores,
       uint32_t src_queue_family)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
+   hw_ring_t *ring = hw_vk_ring(handle);
    hw_slot_t *s;
    uint32_t i;
    if (!ring)
@@ -288,14 +363,14 @@ static void hw_set_image(void *handle,
          s->num_semaphores = 0;
          return;
       }
+      /* Only a dropped frame's wait reads the stages, and only ever
+       * these: they are written once, as the room for them is made. */
+      for (i = s->cap_semaphores; i < num_semaphores; i++)
+         s->wait_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
       s->cap_semaphores = num_semaphores;
    }
    if (num_semaphores)
-   {
       memcpy(s->semaphores, semaphores, sizeof(*semaphores) * num_semaphores);
-      for (i = 0; i < num_semaphores; i++)
-         s->wait_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-   }
    s->num_semaphores   = num_semaphores;
    s->src_queue_family = src_queue_family;
 }
@@ -303,7 +378,7 @@ static void hw_set_image(void *handle,
 static void hw_set_command_buffers(void *handle, uint32_t num_cmd,
       const VkCommandBuffer *cmd)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
+   hw_ring_t *ring = hw_vk_ring(handle);
    hw_slot_t *s;
    if (!ring)
       return;
@@ -329,29 +404,23 @@ static void hw_set_command_buffers(void *handle, uint32_t num_cmd,
  * other threads, which is exactly the situation here. */
 static void hw_lock_queue(void *handle)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
-   const struct retro_hw_render_interface_vulkan *real;
-   if (!ring)
-      return;
-   real = (const struct retro_hw_render_interface_vulkan*)ring->real;
-   if (real->lock_queue)
+   const struct retro_hw_render_interface_vulkan *real = hw_vk_real;
+   (void)handle;
+   if (real && real->lock_queue)
       real->lock_queue(real->handle);
 }
 
 static void hw_unlock_queue(void *handle)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
-   const struct retro_hw_render_interface_vulkan *real;
-   if (!ring)
-      return;
-   real = (const struct retro_hw_render_interface_vulkan*)ring->real;
-   if (real->unlock_queue)
+   const struct retro_hw_render_interface_vulkan *real = hw_vk_real;
+   (void)handle;
+   if (real && real->unlock_queue)
       real->unlock_queue(real->handle);
 }
 
 static void hw_set_signal_semaphore(void *handle, VkSemaphore semaphore)
 {
-   hw_ring_t *ring = hw_ring_of(handle);
+   hw_ring_t *ring = hw_vk_ring(handle);
    const struct retro_hw_render_interface_vulkan *real;
    if (!ring)
       return;
@@ -362,7 +431,8 @@ static void hw_set_signal_semaphore(void *handle, VkSemaphore semaphore)
 #endif /* HAVE_VULKAN */
 
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
-   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D) \
+   || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 /* --- slots that are the core's own texture -----------------------------
  * Vulkan, libretro_d3d12.h version 2 and libretro_d3d11.h version 3:
  * nothing is copied into the slot, the driver reads the core's image or
@@ -395,7 +465,7 @@ static bool hw_slot_queued(const thread_video_t *thr, unsigned i, int st)
 }
 
 #if defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(VIDEO_THREAD_HW_D3D9) \
-   || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   || defined(HAVE_DEKO3D) || defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 /* The wait itself, for any slot that is the core's own texture: parks
  * on the ring until the word has moved and the slot is no longer
  * named. */
@@ -705,6 +775,63 @@ static void hw_d3d9_wait_sync_index(void *handle)
 }
 #endif /* VIDEO_THREAD_HW_D3D9 */
 
+#ifdef HAVE_DEKO3D
+/* --- deko3d ------------------------------------------------------------
+ * The core renders into an image per sync index on its own queue; the
+ * slot remembers which, and the fence it is complete behind. */
+
+static uint32_t hw_dk3d_get_sync_index(void *handle)
+{
+   hw_ring_t *ring = hw_ring_of(handle);
+   return ring ? ring->index : 0;
+}
+
+static uint32_t hw_dk3d_get_sync_index_mask(void *handle)
+{
+   (void)handle;
+   return (1u << VIDEO_THREAD_HW_RING) - 1;
+}
+
+/* Until no queued frame names the slot and the GPU is done with the
+ * frame that did */
+static void hw_dk3d_wait_sync_index(void *handle)
+{
+   hw_ring_t *ring = hw_ring_of(handle);
+   if (!ring)
+      return;
+   hw_wait_queued(ring, ring->index);
+   hw_wait_slot(ring, ring->index);
+}
+
+/* The slot's copies are what the video thread installs from: not
+ * rewritten while a queued frame still names it */
+static void hw_dk3d_set_image(void *handle,
+      const struct retro_deko3d_image *image, const DkFence *acquire)
+{
+   hw_ring_t *ring = hw_ring_of(handle);
+   hw_slot_t *s;
+   if (!ring)
+      return;
+   s = &ring->slot[ring->index];
+   hw_wait_queued(ring, ring->index);
+   if (!image || !image->image)
+   {
+      s->dk_has_image   = false;
+      s->dk_has_acquire = false;
+      /* Every frame after this one, dupes included: see hw_set_image */
+      video_thread_invalidate_hw_render_cache(ring->thr);
+      return;
+   }
+   s->dk_image       = *image->image;
+   s->dk_desc        = *image;
+   s->dk_desc.image  = &s->dk_image;
+   s->dk_has_image   = true;
+   s->dk_has_acquire = acquire != NULL;
+   if (acquire)
+      s->dk_acquire  = *acquire;
+}
+#endif /* HAVE_DEKO3D */
+
 /* --- the wrapper's side ---------------------------------------------- */
 
 static bool hw_ring_setup(thread_video_t *thr, hw_ring_t **out)
@@ -720,6 +847,8 @@ static bool hw_ring_setup(thread_video_t *thr, hw_ring_t **out)
       return false;
    ring->thr            = thr;
    retro_atomic_int_init(&ring->last_presented, -1);
+   retro_atomic_int_init(&ring->ctx_owner, HW_CTX_FREE);
+   retro_eventcount_init(&ring->ctx_free);
    for (i = 0; i < VIDEO_THREAD_HW_RING; i++)
       hw_fence_init(&ring->slot[i].fence);
    for (i = 0; i < VIDEO_THREAD_HW_RING * HW_FENCE_CELLS; i++)
@@ -748,7 +877,7 @@ bool video_thread_get_hw_render_interface(void *data,
    thread_video_t *thr = (thread_video_t*)data;
    const struct retro_hw_render_interface *real = NULL;
 #if defined(HAVE_VULKAN) || defined(HAVE_D3D12) || defined(HAVE_D3D11) \
-   || defined(VIDEO_THREAD_HW_D3D9)
+   || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D)
    hw_ring_t *ring;
 #endif
 
@@ -773,9 +902,9 @@ bool video_thread_get_hw_render_interface(void *data,
          ring->api                           = HW_API_VULKAN;
          ring->real                          = real;
          /* The driver's interface, with the bookkeeping redirected
-          * here. The handle the core sees is the wrapper. */
-         ring->iface.vk                      = *(const struct retro_hw_render_interface_vulkan*)real;
-         ring->iface.vk.handle               = thr;
+          * here. */
+         memcpy(&ring->iface.vk, real, sizeof(ring->iface.vk));
+         ring->iface.vk.handle               = &hw_vk_thr;
          ring->iface.vk.set_image            = hw_set_image;
          ring->iface.vk.get_sync_index       = hw_get_sync_index;
          ring->iface.vk.get_sync_index_mask  = hw_get_sync_index_mask;
@@ -788,8 +917,14 @@ bool video_thread_get_hw_render_interface(void *data,
             ring->queue_submit = (PFN_vkQueueSubmit)
                ring->iface.vk.get_device_proc_addr(ring->iface.vk.device,
                      "vkQueueSubmit");
-         /* What the core holds: see hw_vk_core_iface. */
-         hw_vk_core_iface = ring->iface.vk;
+         /* What the core holds: see hw_vk_core_iface. Its threads may
+          * be reading it, so what has not changed is not written; the
+          * copy above keeps the padding the same for the compare. */
+         hw_vk_thr = thr;
+         if (hw_vk_real != (const struct retro_hw_render_interface_vulkan*)real)
+            hw_vk_real = (const struct retro_hw_render_interface_vulkan*)real;
+         if (memcmp(&hw_vk_core_iface, &ring->iface.vk, sizeof(hw_vk_core_iface)))
+            memcpy(&hw_vk_core_iface, &ring->iface.vk, sizeof(hw_vk_core_iface));
          *iface = (const struct retro_hw_render_interface*)&hw_vk_core_iface;
          return true;
 #endif
@@ -919,6 +1054,24 @@ bool video_thread_get_hw_render_interface(void *data,
          *iface = (const struct retro_hw_render_interface*)&ring->iface.d3d9;
          return true;
 #endif
+#ifdef HAVE_DEKO3D
+      case RETRO_HW_RENDER_INTERFACE_DEKO3D:
+         if (!thr->poke->hw_ring_install)
+            return false;
+         if (!hw_ring_setup(thr, &ring))
+            return false;
+         ring->api                            = HW_API_DEKO3D;
+         ring->real                           = real;
+         /* The device passes through; the core's queue is its own */
+         ring->iface.dk3d                     = *(const struct retro_hw_render_interface_deko3d*)real;
+         ring->iface.dk3d.handle              = thr;
+         ring->iface.dk3d.set_image           = hw_dk3d_set_image;
+         ring->iface.dk3d.get_sync_index      = hw_dk3d_get_sync_index;
+         ring->iface.dk3d.get_sync_index_mask = hw_dk3d_get_sync_index_mask;
+         ring->iface.dk3d.wait_sync_index     = hw_dk3d_wait_sync_index;
+         *iface = (const struct retro_hw_render_interface*)&ring->iface.dk3d;
+         return true;
+#endif
       default:
          return false;
    }
@@ -926,8 +1079,45 @@ bool video_thread_get_hw_render_interface(void *data,
 
 /* OpenGL: there is no interface to interpose - the core renders into a
  * framebuffer the driver hands it, on the context that is current. The
- * ring is set up when the main thread takes the core's context, which
- * must happen before the core's context_reset runs there. */
+ * single-context ring is prepared on the video thread; shared rings
+ * are set up when the main thread takes the core's context, before
+ * the core's context_reset runs there. */
+/* Video thread, before the poke-install command replies. Establish the
+ * token for init's current context. The normal end-of-pass release gives
+ * it up after any remaining uploads or frame work on this pass. */
+void video_thread_hw_prepare_context(thread_video_t *thr)
+{
+   gfx_ctx_flags_t flags;
+   hw_ring_t *ring;
+   video_driver_state_t *video_st = video_state_get_ptr();
+
+   if (!thr || !thr->driver_data || !thr->poke)
+      return;
+   switch (video_st->hw_render.context_type)
+   {
+      case RETRO_HW_CONTEXT_OPENGL:
+      case RETRO_HW_CONTEXT_OPENGL_CORE:
+      case RETRO_HW_CONTEXT_OPENGLES2:
+      case RETRO_HW_CONTEXT_OPENGLES3:
+      case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+         break;
+      default:
+         return;
+   }
+   flags.flags = 0;
+   if (!thr->poke->hw_ring_context_new || !thr->poke->hw_ring_framebuffer
+         || !thr->poke->hw_ring_capture || !thr->poke->hw_ring_present_slot
+         || !thr->poke->hw_ring_fence_new
+         || !video_context_driver_get_flags(&flags)
+         || !BIT32_GET(flags.flags, GFX_CTX_FLAGS_NO_SHARED_CONTEXT))
+      return;
+   if (!hw_ring_setup(thr, &ring) || ring->handoff)
+      return;
+   ring->handoff = true;
+   retro_atomic_store_release_int(&ring->ctx_owner, HW_CTX_VIDEO);
+   retro_atomic_store_release_int(&thr->frame.hw_handoff, 1);
+}
+
 bool video_thread_hw_bind_core_context(void *data)
 {
    thread_video_t *thr = (thread_video_t*)data;
@@ -953,12 +1143,29 @@ bool video_thread_hw_bind_core_context(void *data)
       return false;
    if (!hw_ring_setup(thr, &ring))
       return false;
-   if (!ring->core_ctx
-         && !thr->poke->hw_ring_context_new(thr->driver_data, &ring->core_ctx))
+   if (!ring->core_ctx)
    {
-      RARCH_ERR("[Video] Threaded video: the core's GL context could not be "
-            "taken on the main thread; the core will have no context.\n");
-      return false;
+      gfx_ctx_flags_t flags;
+      flags.flags = 0;
+      /* The poke-install command prepared the single-context token
+       * before replying. Never bind a context still current on the
+       * video thread if preparation failed. */
+      if (     video_context_driver_get_flags(&flags)
+            && BIT32_GET(flags.flags, GFX_CTX_FLAGS_NO_SHARED_CONTEXT))
+      {
+         if (!ring->handoff)
+            return false;
+         RARCH_LOG("[Video] Threaded video: one GL context, handed between "
+               "the core's thread and the video thread.\n");
+      }
+      if (!thr->poke->hw_ring_context_new(thr->driver_data, &ring->core_ctx))
+      {
+         RARCH_ERR("[Video] Threaded video: the core's GL context could not be "
+               "taken on the main thread; the core will have no context.\n");
+         return false;
+      }
+      if (ring->handoff)
+         video_thread_hw_ctx_take(thr, false);
    }
    ring->api = HW_API_GL;
    return true;
@@ -1019,6 +1226,17 @@ int video_thread_hw_publish(thread_video_t *thr, unsigned *taken_back)
    *taken_back     = 0;
    if (!ring)
       return -1;
+#ifdef HAVE_TEMPORAL_UPSCALER
+   {
+      /* The push is the core's call: its inputs for this frame go with
+       * the frame, not to whichever frame the video thread draws next */
+      const struct retro_hw_upscaler_inputs *inputs = video_upscaler_take_set_inputs();
+      hw_slot_t *s   = &ring->slot[ring->index];
+      s->has_upscaler = inputs != NULL;
+      if (inputs)
+         s->upscaler = *inputs;
+   }
+#endif
    /* A core that did not ask for its framebuffer rendered into the one
     * it has: that slot is the frame, and the ring stays on it */
    stay = (ring->api == HW_API_GL && !ring->gl_queried);
@@ -1061,11 +1279,23 @@ int video_thread_hw_publish(thread_video_t *thr, unsigned *taken_back)
          return -1;
    }
 #endif
+#ifdef HAVE_DEKO3D
+   if (ring->api == HW_API_DEKO3D && !ring->slot[published].dk_has_image)
+      return -1;
+#endif
    if (ring->api == HW_API_GL)
    {
       /* Fence the core's rendering into the slot, on its context. */
       if (!thr->poke->hw_ring_capture(thr->driver_data, published, NULL, 0))
          return -1;
+      /* One context: the present needs it from here, and the waits
+       * below are for the video thread's work - which needs it too.
+       * Handed to the video thread before any of them: the push queues
+       * this frame, and a queued frame always brings a pass of its
+       * loop, which takes the grant. The push takes it back after
+       * that pass. */
+      if (ring->handoff)
+         hw_ctx_hand(ring, HW_CTX_MAIN, true);
    }
 #ifdef HAVE_D3D12
    if (ring->api == HW_API_D3D12)
@@ -1129,7 +1359,17 @@ int video_thread_hw_publish(thread_video_t *thr, unsigned *taken_back)
    if (ring->api == HW_API_D3D9)
       hw_wait_queued(ring, ring->index);
 #endif
+#ifdef HAVE_DEKO3D
+   if (ring->api == HW_API_DEKO3D)
+      hw_wait_queued(ring, ring->index);
+#endif
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   /* One context: its commands run in order, the video thread's draw
+    * of the next slot ahead of what the core puts there after its
+    * turn; and the fences are the video thread's to wait, on the
+    * context this thread no longer holds. */
+   if (ring->api == HW_API_GL && ring->handoff)
+      return (int)published;
    if (ring->api == HW_API_GL)
       hw_wait_queued(ring, ring->index);
 #endif
@@ -1143,6 +1383,12 @@ void video_thread_hw_before_frame(thread_video_t *thr, int hw_slot,
    hw_ring_t *ring = (hw_ring_t*)thr->frame.hw_ring;
    if (!ring || hw_slot < 0 || hw_slot >= VIDEO_THREAD_HW_RING)
       return;
+#ifdef HAVE_TEMPORAL_UPSCALER
+   /* (a frame reading the slot again shows the upscaler's last output
+    * as a dupe does) */
+   video_upscaler_carry_inputs(!reread && ring->slot[hw_slot].has_upscaler
+         ? &ring->slot[hw_slot].upscaler : NULL);
+#endif
    switch (ring->api)
    {
 #ifdef HAVE_VULKAN
@@ -1202,6 +1448,20 @@ void video_thread_hw_before_frame(thread_video_t *thr, int hw_slot,
          thr->poke->hw_ring_install(thr->driver_data,
                ring->slot[hw_slot].d3d9_texture, NULL, 0, 0, NULL, 0);
          break;
+#endif
+#ifdef HAVE_DEKO3D
+      case HW_API_DEKO3D:
+      {
+         /* The acquire fence is waited once: a frame that reads the slot
+          * again takes only its image */
+         hw_slot_t *s = &ring->slot[hw_slot];
+         bool fence   = !reread && s->dk_has_acquire;
+         thr->poke->hw_ring_install(thr->driver_data,
+               s->dk_has_image ? &s->dk_desc : NULL,
+               fence ? &s->dk_acquire : NULL, fence ? 1 : 0, 0, NULL, 0);
+         s->dk_has_acquire = false;
+         break;
+      }
 #endif
       case HW_API_GL:
          thr->poke->hw_ring_present_slot(thr->driver_data, (unsigned)hw_slot);
@@ -1301,7 +1561,7 @@ void video_thread_hw_drop(thread_video_t *thr, int hw_slot)
 
 bool video_thread_hw_holds_frame(thread_video_t *thr)
 {
-#if defined(HAVE_VULKAN) || defined(VIDEO_THREAD_HW_D3D9)
+#if defined(HAVE_VULKAN) || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D)
    hw_ring_t *ring = (hw_ring_t*)thr->frame.hw_ring;
    unsigned i;
    if (!ring)
@@ -1330,6 +1590,18 @@ bool video_thread_hw_holds_frame(thread_video_t *thr)
       }
    }
 #endif
+#ifdef HAVE_DEKO3D
+   if (ring->api == HW_API_DEKO3D)
+   {
+      if (retro_atomic_load_acquire_int(&ring->last_presented) >= 0)
+         return true;
+      for (i = 0; i < VIDEO_THREAD_HW_RING; i++)
+      {
+         if (ring->slot[i].dk_has_image)
+            return true;
+      }
+   }
+#endif
 #else
    (void)thr;
 #endif
@@ -1338,7 +1610,7 @@ bool video_thread_hw_holds_frame(thread_video_t *thr)
 
 void video_thread_hw_forget(thread_video_t *thr)
 {
-#if defined(HAVE_VULKAN) || defined(VIDEO_THREAD_HW_D3D9)
+#if defined(HAVE_VULKAN) || defined(VIDEO_THREAD_HW_D3D9) || defined(HAVE_DEKO3D)
    hw_ring_t *ring = (hw_ring_t*)thr->frame.hw_ring;
    unsigned i;
    if (!ring)
@@ -1367,6 +1639,16 @@ void video_thread_hw_forget(thread_video_t *thr)
          }
          break;
 #endif
+#ifdef HAVE_DEKO3D
+      case HW_API_DEKO3D:
+         for (i = 0; i < VIDEO_THREAD_HW_RING; i++)
+         {
+            hw_wait_slot(ring, i);
+            ring->slot[i].dk_has_image   = false;
+            ring->slot[i].dk_has_acquire = false;
+         }
+         break;
+#endif
       default:
          return;
    }
@@ -1392,8 +1674,8 @@ void video_thread_hw_free(thread_video_t *thr)
 #ifdef HAVE_VULKAN
    /* A core that is not told of this goes on calling: into nothing,
     * until the next wrapper takes the interface over. */
-   if (hw_vk_core_iface.handle == thr)
-      hw_vk_core_iface.handle = NULL;
+   if (hw_vk_thr == thr)
+      hw_vk_thr = NULL;
 #endif
    if (!ring)
       return;
@@ -1430,8 +1712,98 @@ void video_thread_hw_free(thread_video_t *thr)
        * free command the main thread is waiting on. */
       video_thread_call_on_waiter(hw_context_free_cb, thr);
    }
+   /* The main thread is parked in the free command this runs under;
+    * nothing reads the ring after the word says there is no handoff. */
+   retro_atomic_store_release_int(&thr->frame.hw_handoff, 0);
+   retro_eventcount_free(&ring->ctx_free);
+#ifdef HAVE_TEMPORAL_UPSCALER
+   /* (a carry still pending points into the ring) */
+   video_upscaler_drop_carry();
+#endif
    free(ring);
    thr->frame.hw_ring = NULL;
+}
+
+/* --- the single-context handoff --------------------------------------- */
+
+bool video_thread_hw_handoff(thread_video_t *thr)
+{
+   return hw_handoff_ring(thr) != NULL;
+}
+
+/* The ring, for the handoff entries: the video thread goes by the
+ * published word, since the ring is the main thread's to set up. */
+static hw_ring_t *hw_handoff_ring(thread_video_t *thr)
+{
+   hw_ring_t *ring;
+   if (!thr || !retro_atomic_load_acquire_int(&thr->frame.hw_handoff))
+      return NULL;
+   ring = (hw_ring_t*)thr->frame.hw_ring;
+   return (ring && ring->handoff) ? ring : NULL;
+}
+
+/* Take the one context on the calling thread and bind it - the core's
+ * thread off the window surface, the video thread with it. A thread
+ * that holds it already keeps it. Held by the other thread, the wait
+ * asks for it and ends at that thread's next release, which hands it
+ * over: the wait is one hold of the other thread long. */
+void video_thread_hw_ctx_take(thread_video_t *thr, bool video_thread)
+{
+   hw_ring_t *ring = hw_handoff_ring(thr);
+   int me;
+   if (!ring)
+      return;
+   me = video_thread ? HW_CTX_VIDEO : HW_CTX_MAIN;
+   for (;;)
+   {
+      int key;
+      int v = retro_atomic_load_acquire_int(&ring->ctx_owner);
+      if ((v & HW_CTX_HOLDER) == me)
+      {
+         if (!(v & HW_CTX_GRANT))
+            return;
+         /* Handed over: unbound by the releasing thread. The other
+          * thread's ask, if it made one since, stays on the word. */
+         if (retro_atomic_cas_int(&ring->ctx_owner, v, v & ~HW_CTX_GRANT))
+            break;
+         continue;
+      }
+      if ((v & HW_CTX_HOLDER) == HW_CTX_FREE)
+      {
+         if (retro_atomic_cas_int(&ring->ctx_owner, v, me))
+            break;
+         continue;
+      }
+      if (     !(v & HW_CTX_WANT(me))
+            && !retro_atomic_cas_int(&ring->ctx_owner, v, v | HW_CTX_WANT(me)))
+         continue;
+      key = retro_eventcount_prepare_wait(&ring->ctx_free);
+      if (retro_atomic_load_acquire_int(&ring->ctx_owner) != (v | HW_CTX_WANT(me)))
+      {
+         retro_eventcount_cancel_wait(&ring->ctx_free);
+         continue;
+      }
+      retro_eventcount_commit_wait(&ring->ctx_free, key);
+   }
+   video_context_driver_bind_hw_render(!video_thread);
+}
+
+/* Whether the main thread holds the context. */
+bool video_thread_hw_ctx_held(thread_video_t *thr)
+{
+   hw_ring_t *ring = hw_handoff_ring(thr);
+   return ring && (retro_atomic_load_acquire_int(&ring->ctx_owner)
+         & (HW_CTX_HOLDER | HW_CTX_GRANT)) == HW_CTX_MAIN;
+}
+
+/* Give the context up on the calling thread, if it holds it; to the
+ * other thread if that one is waiting for it. True when it was held. */
+bool video_thread_hw_ctx_release(thread_video_t *thr, bool video_thread)
+{
+   hw_ring_t *ring = hw_handoff_ring(thr);
+   if (!ring)
+      return false;
+   return hw_ctx_hand(ring, video_thread ? HW_CTX_VIDEO : HW_CTX_MAIN, false);
 }
 
 /* Hardware cores run under the wrapper whenever the wrapper runs, where
@@ -1483,6 +1855,10 @@ bool video_thread_hw_allowed(void)
       case RETRO_HW_CONTEXT_D3D9:
          return string_is_equal(settings->arrays.video_driver, "d3d9_hlsl");
 #endif
+#ifdef HAVE_DEKO3D
+      case RETRO_HW_CONTEXT_DEKO3D:
+         return string_is_equal(settings->arrays.video_driver, "deko3d");
+#endif
       default:
          return false;
    }
@@ -1504,7 +1880,12 @@ void video_thread_hw_after_frame(thread_video_t *thr, int hw_slot)  { (void)thr;
 void video_thread_hw_drop(thread_video_t *thr, int hw_slot) { (void)thr; (void)hw_slot; }
 void video_thread_hw_free(thread_video_t *thr) { (void)thr; }
 bool video_thread_hw_allowed(void) { return false; }
+void video_thread_hw_prepare_context(thread_video_t *thr) { (void)thr; }
 bool video_thread_hw_bind_core_context(void *data) { (void)data; return false; }
+bool video_thread_hw_handoff(thread_video_t *thr) { (void)thr; return false; }
+void video_thread_hw_ctx_take(thread_video_t *thr, bool video_thread) { (void)thr; (void)video_thread; }
+bool video_thread_hw_ctx_held(thread_video_t *thr) { (void)thr; return false; }
+bool video_thread_hw_ctx_release(thread_video_t *thr, bool video_thread) { (void)thr; (void)video_thread; return false; }
 uintptr_t video_thread_hw_get_current_framebuffer(void *data) { (void)data; return 0; }
 bool video_thread_hw_holds_frame(thread_video_t *thr) { (void)thr; return false; }
 void video_thread_hw_forget(thread_video_t *thr) { (void)thr; }

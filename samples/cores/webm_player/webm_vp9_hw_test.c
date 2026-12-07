@@ -5,6 +5,7 @@
 static unsigned failures, opens, closes, lives, submitted, exported, retired;
 static unsigned taken, cpu_frames, gpu_ticks, sink_busy, ready = 1, refuse;
 static unsigned stopped;
+static unsigned immediate, output_stall;
 static uint64_t pcm_frames, pcm_nonzero;
 static video_hw_frame_t held;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); failures++; } } while (0)
@@ -38,12 +39,13 @@ static int decode(void *owner, const uint8_t *packet, size_t size,
 {
    mock_t *m = (mock_t*)owner;
    CHECK(picture->slot >= 0 && size > 0);
-   if (!m->packet)
+   if (!immediate && !m->packet)
    {
       m->packet = packet; m->size = size; m->first = packet[0];
       return 1;
    }
-   CHECK(packet == m->packet && size == m->size && packet[0] == m->first);
+   if (!immediate)
+      CHECK(packet == m->packet && size == m->size && packet[0] == m->first);
    m->packet = NULL;
    submitted++;
    return 0;
@@ -52,7 +54,9 @@ static int decode(void *owner, const uint8_t *packet, size_t size,
 static int output(void *owner, unsigned slot, video_hw_frame_t *out)
 {
    mock_t *m = (mock_t*)owner;
-   if (!m->output_busy)
+   if (output_stall)
+      return 1;
+   if (!immediate && !m->output_busy)
    {
       m->output_busy = 1;
       return 1;
@@ -88,7 +92,7 @@ static void close_backend(rvp9_hw_ops_t *ops)
    closes++;
    release((mock_t*)ops->decoder);
 }
-static const rvp9_hw_backend_t backend = {NULL, open_backend, close_backend};
+static const rvp9_hw_backend_t backend = {NULL, open_backend, close_backend, false, NULL, NULL, NULL, NULL};
 
 static bool sink(void *user, const video_hw_frame_t *frame)
 {
@@ -122,14 +126,14 @@ static bool env(unsigned cmd, void *data)
 static void video(const void *data, unsigned w, unsigned h, size_t pitch)
 {
    CHECK(w == 64 && h == 48);
-   if (media_player.webmvs)
+   if (!data)
    {
-      CHECK(!data && !pitch);
+      CHECK(media_player.webmvs && !pitch);
       gpu_ticks++;
    }
    else
    {
-      CHECK(data && pitch == w * 4);
+      CHECK(data == media_player.fb && pitch == w * 4);
       cpu_frames++;
    }
 }
@@ -249,10 +253,143 @@ static void check_hidden_timeline(void)
    rwebm_close(p.wgather); free(p.vts);
 }
 
+static void check_private_prefetch(void)
+{
+   uint8_t before[40], after[40];
+   unsigned decoded, delivered;
+   immediate = 1;
+   if (!load()) return;
+   media_video_hw_ready();
+   retro_run();
+   CHECK(media_player.vshown == 1 && media_player.webm_hw_shown == 2);
+   CHECK(media_player.webm_prefetched && media_player.hw_frame.image);
+   CHECK(retro_serialize(before, sizeof(before)));
+   media_prefetch_webm(&media_player);
+   CHECK(retro_serialize(after, sizeof(after)));
+   CHECK(!memcmp(before, after, sizeof(before)));
+   sink_busy = 2;
+   decoded = submitted;
+   delivered = taken;
+   retro_run();
+   CHECK(submitted == decoded && taken == delivered);
+   retro_run();
+   CHECK(submitted == decoded && taken == delivered);
+   retro_run();
+   CHECK(submitted > decoded && taken > delivered);
+   unload();
+   ready = 0;
+   if (!load()) return;
+   retro_run();
+   CHECK(!media_player.webmvs && media_player.vshown == 1);
+   CHECK(retro_serialize(before, sizeof(before)));
+   media_suspend_video_hw();
+   ready = 1;
+   media_video_hw_ready();
+   CHECK(media_player.webm_prefetched && media_player.webm_hw_shown == 2);
+   CHECK(retro_serialize(after, sizeof(after)));
+   CHECK(!memcmp(before, after, sizeof(before)));
+   decoded = cpu_frames;
+   media_player.vts[1] += 4 * media_player.frame_ns;
+   retro_run();
+   CHECK(cpu_frames == decoded + 1 && media_player.vshown == 1);
+   CHECK(media_player.webm_prefetched && media_player.hw_frame.image);
+   unload();
+   ready = 0;
+   if (!load()) return;
+   retro_run();
+   media_suspend_video_hw();
+   ready = 1;
+   output_stall = 1;
+   media_video_hw_ready();
+   retro_run();
+   CHECK(media_player.vshown == 2 && media_player.webm_hw_shown == 1);
+   CHECK(retro_serialize(before, sizeof(before)));
+   output_stall = 0;
+   media_prefetch_webm(&media_player);
+   CHECK(media_player.webm_prefetched && media_player.webm_hw_shown == 3);
+   CHECK(retro_serialize(after, sizeof(after)));
+   CHECK(!memcmp(before, after, sizeof(before)));
+   unload();
+   immediate = 0;
+   pcm_frames = pcm_nonzero = 0;
+   taken = cpu_frames = gpu_ticks = 0;
+   submitted = 0;
+}
+
+static void check_range_conversion(void)
+{
+   static const unsigned matrix[3] = {6, 1, 9};
+   static const double kr[3] = {0.299, 0.2126, 0.2627};
+   static const double kb[3] = {0.114, 0.0722, 0.0593};
+   static const uint8_t y[12] = {0, 16, 64, 128, 235, 255,
+      255, 235, 128, 64, 16, 0};
+   static const uint8_t u[3] = {128, 96, 176};
+   static const uint8_t v[3] = {128, 180, 64};
+   uint32_t pixels[12];
+   unsigned m, full, i, c;
+   for (m = 0; m < 3; m++)
+      for (full = 0; full < 2; full++)
+      {
+         media_blit_i420(pixels, 6, 6, 2, y, 6, u, v, 3, matrix[m], full);
+         for (i = 0; i < 12; i++)
+         {
+            double luma = full ? y[i] : ((double)y[i] - 16) * 255 / 219;
+            double cb = ((double)u[(i % 6) / 2] - 128) * (full ? 1 : 255.0 / 224);
+            double cr = ((double)v[(i % 6) / 2] - 128) * (full ? 1 : 255.0 / 224);
+            double rgb[3];
+            rgb[0] = luma + 2 * (1 - kr[m]) * cr;
+            rgb[2] = luma + 2 * (1 - kb[m]) * cb;
+            rgb[1] = (luma - kr[m] * rgb[0] - kb[m] * rgb[2]) / (1 - kr[m] - kb[m]);
+            for (c = 0; c < 3; c++)
+            {
+               int actual = (pixels[i] >> (16 - c * 8)) & 255;
+               int expected = rgb[c] < 0 ? 0 : (rgb[c] > 255 ? 255 : (int)(rgb[c] + 0.5));
+               CHECK(abs(actual - expected) <= 1);
+            }
+         }
+      }
+}
+
+/* A picture narrower than the frame buffer: its rows land the buffer's
+ * stride apart, as the frame is presented, and the columns past it
+ * are left alone - for the shared converter (BT.601, 4:2:0) and the
+ * core's own rows (BT.2020, and 4:4:4 chroma). */
+static void check_blit_stride(void)
+{
+   static const unsigned matrix[2] = {6, 9};
+   static const uint8_t y[12] = {0, 16, 64, 128, 235, 255,
+      255, 235, 128, 64, 16, 0};
+   static const uint8_t u[12] = {128, 96, 176, 128, 96, 176,
+      100, 120, 140, 160, 180, 200};
+   static const uint8_t v[12] = {128, 180, 64, 128, 180, 64,
+      200, 180, 160, 140, 120, 100};
+   uint32_t packed[12], padded[2 * 9];
+   unsigned m, cvsh, i, x;
+   for (m = 0; m < 2; m++)
+      for (cvsh = 0; cvsh < 2; cvsh++)
+      {
+         unsigned uvs = cvsh ? 3 : 6;
+         for (i = 0; i < 2 * 9; i++)
+            padded[i] = 0xa5a5a5a5u;
+         media_blit_yuv(packed, 6, 6, 2, y, 6, u, v, (int)uvs,
+               matrix[m], (int)cvsh, 0);
+         media_blit_yuv(padded, 9, 6, 2, y, 6, u, v, (int)uvs,
+               matrix[m], (int)cvsh, 0);
+         for (i = 0; i < 2; i++)
+         {
+            CHECK(!memcmp(padded + i * 9, packed + i * 6, 6 * sizeof(uint32_t)));
+            for (x = 6; x < 9; x++)
+               CHECK(padded[i * 9 + x] == 0xa5a5a5a5u);
+         }
+      }
+}
+
 int main(void)
 {
-   unsigned i, before, decoded;
-   uint8_t state[40];
+   unsigned i, before, decoded, delivered;
+   uint8_t state[40], after[40];
+   check_range_conversion();
+   check_blit_stride();
    check_software_skip("fixtures/vp9-vorbis.webm");
    check_software_skip("fixtures/vp8-opus.webm");
    check_hidden_timeline();
@@ -261,12 +398,16 @@ int main(void)
    retro_set_environment(env); retro_set_video_refresh(video);
    retro_set_input_poll(poll); retro_set_input_state(input);
    retro_set_audio_sample_batch(audio);
+   check_private_prefetch();
    if (!load()) return 1;
    media_video_hw_ready();
    CHECK(media_player.webmvs && media_player.hw_video && !submitted);
    rwebm_video_stream_set_avail(media_player.webmvs,
          rwebm_video_stream_media_floor(media_player.webmvs));
+   CHECK(retro_serialize(state, sizeof(state)));
    retro_run();
+   CHECK(retro_serialize(after, sizeof(after)));
+   CHECK(!memcmp(state + 16, after + 16, 16));
    CHECK(!media_player.eof && !submitted
          && rwebm_video_stream_waiting(media_player.webmvs));
    rwebm_video_stream_set_avail(media_player.webmvs,
@@ -275,9 +416,10 @@ int main(void)
    for (i = 0; i < 512 && !stopped; i++)
    {
       decoded = submitted;
-      before = media_player.hw_frame.image != 0;
+      delivered = taken;
+      before = media_player.hw_frame.image != 0 && !media_player.webm_prefetched;
       retro_run();
-      if (before) CHECK(decoded == submitted);
+      if (before && delivered == taken) CHECK(decoded == submitted);
    }
    CHECK(stopped && gpu_ticks && taken && !cpu_frames);
 #ifdef MEDIA_HAVE_AUDIO
@@ -316,6 +458,23 @@ int main(void)
    CHECK(media_player.webmvs && media_player.webm_hw_shown > 0);
    before = closes;
    ready = 0;
+   {
+      int64_t clock = media_player.play_ns;
+      int64_t shown = media_player.vshown;
+      int64_t pts = media_player.vpts_ns;
+      uint64_t audio_before = pcm_frames;
+      unsigned cpu_before = cpu_frames;
+#ifdef MEDIA_HAVE_AUDIO
+      int64_t position = media_player.apos;
+#endif
+      media_video_hw_ready();
+      CHECK(media_player.play_ns == clock && media_player.vshown == shown
+            && media_player.vpts_ns == pts);
+      CHECK(cpu_frames == cpu_before && pcm_frames == audio_before);
+#ifdef MEDIA_HAVE_AUDIO
+      CHECK(media_player.apos == position);
+#endif
+   }
    retro_run();
    CHECK(!media_player.webmvs && !media_player.hw_frame.image && closes > before);
    CHECK(cpu_frames && !media_player.webmvs && !media_player.hw_restart);
@@ -327,7 +486,10 @@ int main(void)
    media_player.discarded = 1;
    retro_run();
    CHECK(!media_player.discarded);
-   CHECK(media_player.webmvs && media_player.hw_video && cpu_frames == before);
+   CHECK(media_player.webmvs && media_player.hw_video && cpu_frames == before + 1);
+   CHECK(media_player.webm_cpu_resume);
+   media_seek(&media_player, 750000000);
+   CHECK(!media_player.webm_cpu_resume && media_player.webm_seek_slot >= 0);
    finish_seek();
    rvp9_set_hw_backend(NULL);
    for (i = 0; i < 5; i++) retro_run();

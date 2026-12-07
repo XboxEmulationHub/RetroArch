@@ -1,0 +1,369 @@
+name: UWP
+
+on:
+  workflow_dispatch:
+
+env:
+  CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+  MUPEN64PLUS_NX_REF: 8623e490a8773fcb6c10f424cebbdb0ac44e88ea
+
+jobs:
+  SyncUpstream:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.WORKFLOW_PAT }}
+
+      - name: Sync with Upstream
+        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.1
+        with:
+          target_sync_branch: master
+          target_repo_token: ${{ secrets.WORKFLOW_PAT }}
+          upstream_sync_branch: master
+          upstream_sync_repo: libretro/RetroArch
+          test_mode: false
+
+  Build:
+    needs: SyncUpstream
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: XboxOne
+            name: "RetroArch-XboxOne"
+            config: "ReleaseANGLE"
+            folder: "ReleaseANGLE"
+            appx_pattern: "*ReleaseANGLE.appx"
+            all_cores: false
+          - id: SeriesConsoles
+            name: "RetroArch-SeriesConsoles"
+            config: "Release"
+            folder: "Release"
+            appx_pattern: "*x64.appx"
+            all_cores: false
+          - id: XboxOneAllCores
+            name: "RetroArch-XboxOne-AllCores"
+            config: "ReleaseANGLE"
+            folder: "ReleaseANGLE"
+            appx_pattern: "*ReleaseANGLE.appx"
+            all_cores: true
+          - id: SeriesConsolesAllCores
+            name: "RetroArch-SeriesConsoles-AllCores"
+            config: "Release"
+            folder: "Release"
+            appx_pattern: "*x64.appx"
+            all_cores: true
+    steps:
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Download Dependency Files
+        shell: pwsh
+        run: |
+          if ("${{ matrix.all_cores }}" -eq "true") {
+              $baseUrl = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/"
+              $coresDir = "pkg\msvc\msvc-uwp\cores\x64\cores\"
+              
+              # Scrape the directory listing for all .zip links
+              $page = Invoke-WebRequest -Uri $baseUrl -UseBasicParsing
+              $zipFiles = $page.Links |
+                  Where-Object { $_.href -match '\.zip$' } |
+                  Select-Object -ExpandProperty href
+              foreach ($zip in $zipFiles) {
+                  # hrefs are relative filenames on this server
+                  $fileName = [System.IO.Path]::GetFileName($zip)
+                  $url = $baseUrl + $fileName
+                  Write-Host "Downloading $fileName..."
+                  curl.exe -L $url --output $fileName --retry 3 --retry-delay 2
+                  7z e $fileName -o"$coresDir" -y
+                  Remove-Item $fileName
+              }
+          }
+
+          # Clean up unneeded files securely
+          $empty1 = "pkg\msvc\msvc-uwp\cores\x64\.empty"
+          $empty2 = "pkg\msvc\msvc-uwp\cores\x64\cores\.empty"
+          $citra1 = "pkg\msvc\msvc-uwp\cores\x64\cores\citra2018_libretro.dll"
+          $citra2 = "pkg\msvc\msvc-uwp\cores\x64\cores\citra_libretro.dll"
+          Remove-Item -Path $empty1, $empty2, $citra1, $citra2 -ErrorAction SilentlyContinue
+
+      - name: Install MSYS2
+        if: matrix.all_cores || matrix.config == 'ReleaseANGLE'
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc-libs
+            ${{ matrix.config == 'ReleaseANGLE' && 'make mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm' || '' }}
+
+      # Some nightly cores import the MSVC or GCC runtime; the package
+      # root is on their DLL search path.
+      - name: Copy core runtimes
+        if: matrix.all_cores
+        shell: pwsh
+        run: |
+          $dest = "pkg\msvc\msvc-uwp\cores\x64"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+              Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+              Sort-Object { [version]$_.Name } -Descending |
+              Select-Object -First 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+          if (-not $crt) { throw "Visual C++ runtime not found under $vs" }
+          Copy-Item "$($crt.FullName)\*.dll" $dest
+
+          $msys2 = "${{ steps.msys2.outputs.msys2-location }}"
+          $gcc = "libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"
+          Copy-Item ($gcc | ForEach-Object { "$msys2\mingw64\bin\$_" }) $dest
+          $pkgs = & "$msys2\usr\bin\pacman.exe" -Qqo ($gcc | ForEach-Object { "/mingw64/bin/$_" }) | Sort-Object -Unique
+          $versions = & "$msys2\usr\bin\pacman.exe" -Q $pkgs
+          Get-ChildItem $dest -Filter *.dll | ForEach-Object { $_.Name }
+
+          New-Item -ItemType Directory -Force -Path "pkg\msvc\x64" | Out-Null
+          Set-Content "pkg\msvc\x64\runtimes.md" @(
+              "## Bundled Components"
+              "* Microsoft Visual C++ runtime $($redist.Name), redistributed with Visual Studio"
+              "* GCC runtime from MSYS2: $($versions -join ', '). Licenses: https://packages.msys2.org, source: https://repo.msys2.org/mingw/sources/"
+          )
+
+      # The nightly Mupen64Plus-Next imports opengl32.dll, which the
+      # ANGLE build does not have.
+      - name: Checkout Mupen64Plus-Next
+        if: matrix.config == 'ReleaseANGLE'
+        uses: actions/checkout@v4
+        with:
+          repository: libretro/mupen64plus-libretro-nx
+          ref: ${{ env.MUPEN64PLUS_NX_REF }}
+          path: mupen64plus-libretro-nx
+
+      - name: Build Mupen64Plus-Next for ANGLE
+        if: matrix.config == 'ReleaseANGLE'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ws="$(cygpath -u "$GITHUB_WORKSPACE")"
+          angle="$ws/pkg/msvc/msvc-uwp/ANGLE/x64"
+          cores="$ws/pkg/msvc/msvc-uwp/cores/x64"
+
+          # Stock Khronos headers, as on Android: ANGLE's gl2ext.h claims
+          # GL_EXT_direct_state_access and hides GLideN64's glext.h types.
+          gl=https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/6af574a14089ccfee87efe230ebcdd8742859813/api
+          egl=https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/aa39a34729e6d20b0b982e279c351976a5c91075/api
+          for f in GLES2/gl2.h GLES2/gl2ext.h GLES2/gl2platform.h GLES3/gl3.h GLES3/gl31.h GLES3/gl32.h GLES3/gl3platform.h; do
+            curl -fsSL --create-dirs -o "/mingw64/include/$f" "$gl/$f"
+          done
+          for f in EGL/egl.h EGL/eglext.h EGL/eglplatform.h KHR/khrplatform.h; do
+            curl -fsSL --create-dirs -o "/mingw64/include/$f" "$egl/$f"
+          done
+
+          make -C mupen64plus-libretro-nx -j"$(nproc)" GLES3=1 GL_LIB="-L$angle -lGLESv2" EGL_LIB="-L$angle -lEGL"
+          core=mupen64plus-libretro-nx/mupen64plus_next_libretro.dll
+          cp "$core" "$cores/cores/"
+          for dll in $(objdump -p "$core" | awk '/DLL Name:/ {print $3}' | tr -d '\r'); do
+            if [ -f "/mingw64/bin/$dll" ]; then
+              cp "/mingw64/bin/$dll" "$cores/"
+              echo "Packaged $dll"
+            fi
+          done
+
+          notes="$ws/pkg/msvc/x64/runtimes.md"
+          mkdir -p "$(dirname "$notes")"
+          [ -f "$notes" ] || echo "## Bundled Components" > "$notes"
+          echo "* Mupen64Plus-Next for ANGLE, GPL-2.0, source: https://github.com/libretro/mupen64plus-libretro-nx/tree/$MUPEN64PLUS_NX_REF" >> "$notes"
+      - name: Write uwp_assets_init source files
+        shell: pwsh
+        run: |
+          $header = @'
+          #pragma once
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void uwp_init_assets(void);
+          void uwp_check_asset_updates(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          '@
+          $source = @'
+          #include "uwp_assets_init.h"
+          #include <winrt/Windows.Storage.h>
+          #include <winrt/Windows.ApplicationModel.h>
+          #include <winrt/Windows.Foundation.Collections.h>
+          #include <string.h>
+          
+          using namespace winrt::Windows::Storage;
+          using namespace winrt::Windows::ApplicationModel;
+          
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          #if defined(HAVE_ONLINE_UPDATER) && defined(HAVE_NETWORKING)
+          extern void menu_trigger_all_online_updates(void);
+          #endif
+          #ifdef __cplusplus
+          }
+          #endif
+          
+          static bool g_needs_update  = false;
+          static int  g_frame_counter = 0;
+          #define ASSET_UPDATE_DELAY 180
+          
+          void uwp_init_assets(void)
+          {
+             try {
+                auto assets = ApplicationData::Current().LocalFolder()
+                   .GetFolderAsync(L"assets").get();
+                auto items = assets.GetItemsAsync().get();
+                if (items.Size() > 0)
+                   return;
+             } catch (...) {}
+             
+             g_needs_update = true;
+          }
+          
+          void uwp_check_asset_updates(void)
+          {
+             if (!g_needs_update)
+                return;
+                
+             g_frame_counter++;
+             if (g_frame_counter < ASSET_UPDATE_DELAY)
+                return;
+                
+             g_needs_update = false;
+             
+          #if defined(HAVE_ONLINE_UPDATER) && defined(HAVE_NETWORKING)
+             menu_trigger_all_online_updates();
+          #endif
+          }
+          '@
+          New-Item -ItemType Directory -Force -Path "os\uwp"
+          Set-Content -Path "os\uwp\uwp_assets_init.h" -Value $header
+          Set-Content -Path "os\uwp\uwp_assets_init.cpp" -Value $source
+      - name: Patch source files and vcxproj
+        shell: pwsh
+        run: |
+          # Append a public wrapper to menu_cbs_ok.c that calls the static updater actions
+          $wrapper = @"
+          #if defined(HAVE_ONLINE_UPDATER) && defined(HAVE_NETWORKING)
+          void menu_trigger_all_online_updates(void)
+          {
+             action_ok_update_assets(NULL, NULL, 0, 0, 0);
+             action_ok_update_core_info_files(NULL, NULL, 0, 0, 0);
+             action_ok_update_autoconfig_profiles(NULL, NULL, 0, 0, 0);
+          #ifdef HAVE_CHEATS
+             action_ok_update_cheats(NULL, NULL, 0, 0, 0);
+          #endif
+             action_ok_update_databases(NULL, NULL, 0, 0, 0);
+             action_ok_update_overlays(NULL, NULL, 0, 0, 0);
+          #if defined(HAVE_SLANG)
+             action_ok_update_shaders_slang(NULL, NULL, 0, 0, 0);
+          #endif
+          }
+          #endif
+          "@
+          Add-Content "menu\cbs\menu_cbs_ok.c" $wrapper
+          # Patch uwp_main.cpp using purely literal string replacements
+          $main = Get-Content "os\uwp\uwp_main.cpp" -Raw
+          
+          $main = $main.Replace('#include "uwp_async.h"', "#include `"uwp_async.h`"`r`n#include `"uwp_assets_init.h`"")
+          $main = $main.Replace('if ((ret = rarch_main(', "uwp_init_assets();`r`n   if ((ret = rarch_main(")
+          $main = $main.Replace('task_queue_check();', "task_queue_check();`r`n      uwp_check_asset_updates();")
+          
+          Set-Content "os\uwp\uwp_main.cpp" $main
+          # Patch vcxproj
+          $vcx = Get-Content "pkg\msvc\msvc-uwp\RetroArch-msvc2026-UWP.vcxproj" -Raw
+          $inject = '<ItemGroup><ClCompile Include="..\..\..\os\uwp\uwp_assets_init.cpp" /></ItemGroup>'
+          $vcx = $vcx.Replace('</Project>', "$inject`r`n</Project>")
+          Set-Content "pkg\msvc\msvc-uwp\RetroArch-msvc2026-UWP.vcxproj" $vcx
+      - name: Compile Application
+        shell: pwsh
+        run: |
+          msbuild pkg\msvc\RetroArch-msvc2026-UWP.sln `
+          /p:AppxBundle=Always `
+          /p:UapAppxPackageBuildMode=SideloadOnly `
+          /p:AppxBundlePlatforms="x64" `
+          /p:Configuration="${{ matrix.config }}" `
+          /p:Platform="x64"
+      - name: Grab AppX package
+        shell: pwsh
+        run: |
+          $src = Get-Item "pkg\msvc\x64\${{ matrix.folder }}\RetroArch-msvc2026-UWP\${{ matrix.appx_pattern }}" | Select-Object -First 1
+          Copy-Item $src.FullName "pkg\msvc\x64\${{ matrix.name }}.appx"
+      - name: Upload AppX package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ./pkg/msvc/x64/${{ matrix.name }}.appx
+            ./pkg/msvc/x64/runtimes.md
+
+  Publish-release:
+    needs: Build
+    name: Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get current date
+        id: date_step
+        run: echo "date_tag=$(date +'%m-%d-%Y')" >> $GITHUB_OUTPUT
+
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts/
+
+      - name: Generate Upstream Release Notes
+        run: |
+          git remote add upstream https://github.com/libretro/RetroArch.git 2>/dev/null || true
+          git fetch upstream master
+          PREV_TAG=$(git describe --tags --match="??-??-20??" --abbrev=0 2>/dev/null || echo "")
+          echo "## Upstream Changes" > release_notes.md
+          if [ -z "$PREV_TAG" ]; then
+            git log upstream/master -n 50 --no-merges \
+              --pretty=format:"* %s (%h)" \
+              -- ':!.github' >> release_notes.md
+          else
+            MERGE_COMMIT=$(git log --merges --ancestry-path $PREV_TAG..HEAD -1 --format="%H")
+            UPSTREAM_BASE=$(git log -1 $MERGE_COMMIT --format="%P" | awk '{print $2}')
+            git log $UPSTREAM_BASE..upstream/master --no-merges \
+              --pretty=format:"* %s (%h)" \
+              -- ':!.github' >> release_notes.md
+          fi
+          if ls artifacts/*/runtimes.md > /dev/null 2>&1; then
+            printf '\n\n' >> release_notes.md
+            cat artifacts/*/runtimes.md | tr -d '\r' | awk '!seen[$0]++' >> release_notes.md
+          fi
+      - name: Create a new release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ steps.date_step.outputs.date_tag }}"
+          name: "Xbox Builds [${{ steps.date_step.outputs.date_tag }}]"
+          body_path: release_notes.md
+          prerelease: false
+          files: |
+            ./artifacts/RetroArch-XboxOne/RetroArch-XboxOne.appx
+            ./artifacts/RetroArch-SeriesConsoles/RetroArch-SeriesConsoles.appx
+            ./artifacts/RetroArch-XboxOne-AllCores/RetroArch-XboxOne-AllCores.appx
+            ./artifacts/RetroArch-SeriesConsoles-AllCores/RetroArch-SeriesConsoles-AllCores.appx

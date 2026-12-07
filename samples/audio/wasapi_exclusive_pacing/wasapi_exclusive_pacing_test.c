@@ -17,6 +17,7 @@
 #include <stdlib.h>
 
 #include <math.h>
+#include <sys/resource.h>
 #include <formats/rac3.h>
 #include <formats/iec61937.h>
 #include <features/features_cpu.h>
@@ -586,6 +587,89 @@ static void scenario_case(unsigned i, const scenario_t *sc, unsigned seconds)
    }
 }
 
+/* The threaded pipeline's consumer against a small exclusive fifo,
+ * audio sync and rate control off: a quarter of the fifo a pass, as
+ * the consumer caps it, against the whole 120 Hz core frame that
+ * set_pass_bytes() lets it hand over. The writer always has audio
+ * here, so the fifo runs deeper with the pass room than without - in
+ * the pipeline priming fixes what is in flight and the room only moves
+ * where it waits. What this measures is the writer's thread: its
+ * passes, its context switches, and that the pump's gated notify
+ * neither loses a wake nor lets a period go unanswered. */
+static void pass_case(unsigned seconds)
+{
+   settings_t *settings = config_get_ptr();
+   int mode;
+   size_t passes[2] = { 0, 0 }, csw[2] = { 0, 0 }, unanswered[2] = { 0, 0 };
+   size_t short_waits[2] = { 0, 0 };
+   printf("pass size, exclusive 8 ms, audio sync off:\n");
+   for (mode = 0; mode < 2; mode++)
+   {
+      unsigned new_rate = 0;
+      size_t   fb, chunk;
+      void    *ctx, *buf;
+      struct rusage ru0, ru1;
+      fake_device_stats_t st;
+      retro_time_t end;
+      fake_device_configure_engine(0, 0);
+      settings->bools.audio_wasapi_exclusive_mode   = true;
+      settings->uints.audio_wasapi_sh_buffer_length = 0;
+      settings->uints.audio_output_sample_rate      = 48000;
+      if (!(ctx = audio_wasapi.init(NULL, 48000, 8, &new_rate)))
+      {
+         CHECK(0, "pass: init failed");
+         return;
+      }
+      fb    = audio_wasapi.use_float(ctx) ? 8 : 4;
+      chunk = audio_wasapi.buffer_size(ctx) / 4;
+      if (chunk < 32 * fb)
+         chunk = 32 * fb;
+      if (mode)
+      {
+         size_t got;
+         CHECK(audio_wasapi.set_pass_bytes != NULL, "pass: no set_pass_bytes");
+         got = audio_wasapi.set_pass_bytes(ctx, 400 * fb);
+         CHECK(got == 400 * fb, "pass: allowed %u bytes of %u", (unsigned)got, (unsigned)(400 * fb));
+         chunk = got;
+      }
+      buf = calloc(1, chunk);
+      audio_wasapi.set_nonblock_state(ctx, true);
+      audio_wasapi.start(ctx, false);
+      getrusage(RUSAGE_THREAD, &ru0);
+      end = cpu_features_get_time_usec() + (retro_time_t)seconds * 1000000;
+      while (cpu_features_get_time_usec() < end)
+      {
+         size_t room = audio_wasapi.wait_writable(ctx, chunk);
+         if (room < chunk)
+         {
+            short_waits[mode]++;
+            continue;
+         }
+         audio_wasapi.write(ctx, buf, chunk);
+         passes[mode]++;
+      }
+      getrusage(RUSAGE_THREAD, &ru1);
+      fake_device_stats(&st);
+      csw[mode]        = (size_t)(ru1.ru_nvcsw - ru0.ru_nvcsw);
+      unanswered[mode] = st.periods_unanswered;
+      if (mode)
+         audio_wasapi.set_pass_bytes(ctx, 0);
+      audio_wasapi.stop(ctx);
+      audio_wasapi.free(ctx);
+      free(buf);
+      printf("   %-13s | %4u frames a pass, %5.0f passes/s, %5.0f writer switches/s, %u short waits, %u of %u periods unanswered\n",
+            mode ? "whole pass" : "fifo quarter", (unsigned)(chunk / fb),
+            passes[mode] / (double)seconds, csw[mode] / (double)seconds,
+            (unsigned)short_waits[mode], st.periods_unanswered, st.periods);
+   }
+   CHECK(passes[1] * 3 < passes[0], "pass: %u passes against %u", (unsigned)passes[1], (unsigned)passes[0]);
+   CHECK(csw[1] * 2 < csw[0], "pass: the writer switched %u times against %u", (unsigned)csw[1], (unsigned)csw[0]);
+   CHECK(!unanswered[1] || unanswered[1] <= unanswered[0], "pass: %u periods unanswered against %u",
+         (unsigned)unanswered[1], (unsigned)unanswered[0]);
+}
+
+static void pass_case_3(void) { pass_case(3); }
+
 int main(int argc, char **argv)
 {
    /* A device like the reporter's Topping: 3 ms minimum period, 10 ms
@@ -613,7 +697,24 @@ int main(int argc, char **argv)
       { 8,  seconds, true,  0,   0,   0,   "exclusive, no start()", true },
       { 64, seconds, false, 0,   0,   0,   "shared, no start()", true },
    };
+   /* PACING_SCENARIO=<n> runs scenario n alone and PACING_SCENARIO=rest
+    * the cases after them, so a runner can take them in parallel: each
+    * runs in real time on next to no CPU. Unset, all of them run. */
+   const char *only = getenv("PACING_SCENARIO");
+   bool        rest = !only || !strcmp(only, "rest");
    unsigned i;
+   const unsigned n_sc = (unsigned)(sizeof(sc) / sizeof(sc[0]));
+   /* PACING_SCENARIO=count prints how many there are, for the runner */
+   if (only && !strcmp(only, "count"))
+   {
+      printf("%u\n", n_sc);
+      return 0;
+   }
+   if (only && !rest && (*only < '0' || *only > '9' || (unsigned)atoi(only) >= n_sc))
+   {
+      printf("PACING_SCENARIO=%s: no such scenario\n", only);
+      return 1;
+   }
    fake_device_configure(48000, 30000, 100000, false);
    /* The endpoint offers both clocks, so frames_consumed() takes the
     * device's position rather than the events the pump saw - which is
@@ -626,9 +727,11 @@ int main(int argc, char **argv)
     * to back, which nobody could answer. A scenario that misses its
     * budget runs again, and fails when three runs in a row miss: the
     * defects these catch miss on every run. */
-   for (i = 0; i < sizeof(sc) / sizeof(sc[0]); i++)
+   for (i = 0; i < n_sc; i++)
    {
       unsigned attempt;
+      if (only && (rest || (unsigned)atoi(only) != i))
+         continue;
       for (attempt = 1; attempt <= 3; attempt++)
       {
          unsigned before = failures;
@@ -650,10 +753,31 @@ int main(int argc, char **argv)
     * clock does not. The engine keeps playing here while its event
     * goes unsignalled, and frames_consumed() has to follow the
     * device rather than the events nobody received. */
-   clock_vs_events_case();
-   device_clock_case();
-
-   ac3_bitstream_case();
+   if (rest)
+   {
+      /* On the wall clock too, so the same three runs */
+      static void (*const rest_cases[])(void) =
+         { clock_vs_events_case, device_clock_case, ac3_bitstream_case,
+           pass_case_3 };
+      for (i = 0; i < sizeof(rest_cases) / sizeof(rest_cases[0]); i++)
+      {
+         unsigned attempt;
+         for (attempt = 1; attempt <= 3; attempt++)
+         {
+            unsigned before = failures;
+            fail_tag        = attempt < 3 ? "miss" : "FAIL";
+            rest_cases[i]();
+            if (failures == before)
+               break;
+            if (attempt < 3)
+            {
+               printf("   re-running (attempt %u of 3)\n", attempt + 1);
+               failures = before;
+            }
+         }
+      }
+      fail_tag = "FAIL";
+   }
 
    /* Every init took COM up on its thread and every free put it back. */
    CHECK(fake_com_refs() == 0, "COM references left after free: %d", fake_com_refs());

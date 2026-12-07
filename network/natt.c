@@ -97,7 +97,7 @@ bool natt_init(struct natt_discovery *discovery)
       goto failure;
 
    if (sendto(fd, msearch, STRLEN_CONST(msearch), 0,
-            msearch_addr->ai_addr, msearch_addr->ai_addrlen)
+            msearch_addr->ai_addr, (socklen_t)msearch_addr->ai_addrlen)
          != STRLEN_CONST(msearch))
       goto failure;
 
@@ -190,7 +190,7 @@ bool natt_device_next(struct natt_discovery *discovery,
          char *location = string_trim_whitespace_left(
             data + STRLEN_CONST("Location:"));
 
-         if (string_starts_with_case_insensitive(location, "http://"))
+         if (natt_url_matches_device(location, device))
          {
             /* Make sure the description URL isn't too long. */
             if (strlcpy(device->desc, location, sizeof(device->desc)) <
@@ -246,7 +246,9 @@ static void natt_query_device_cb(retro_task_t *task, void *task_data,
    xml[data->len] = '\0';
 
    /* Parse the device's description XML. */
-   document = rxml_load_document_string(xml);
+   /* The document takes the copy over (and frees it on failure)
+    * rather than copying it a second time. */
+   document = rxml_load_document_owned(xml, data->len);
    if (document)
    {
       rxml_node_t *root = rxml_root_node(document);
@@ -256,7 +258,6 @@ static void natt_query_device_cb(retro_task_t *task, void *task_data,
       rxml_free_document(document);
    }
 
-   free(xml);
 
 done:
    retro_atomic_store_release_int(&device->busy, 0);
@@ -270,8 +271,8 @@ bool natt_query_device(struct natt_device *device)
       return false;
 
    retro_atomic_store_release_int(&device->busy, 1);
-   if (!task_push_http_transfer(device->desc,
-      true, NULL, natt_query_device_cb, device))
+   if (!task_push_http_transfer_no_redirect(device->desc,
+      "GET", NULL, NULL, true, natt_query_device_cb, device))
    {
       retro_atomic_store_release_int(&device->busy, 0);
       return false;
@@ -345,7 +346,9 @@ static void natt_external_address_cb(retro_task_t *task, void *task_data,
    xml[data->len] = '\0';
 
    /* Parse the returned external ip address. */
-   document = rxml_load_document_string(xml);
+   /* The document takes the copy over (and frees it on failure)
+    * rather than copying it a second time. */
+   document = rxml_load_document_owned(xml, data->len);
    if (document)
    {
       rxml_node_t *root = rxml_root_node(document);
@@ -355,7 +358,6 @@ static void natt_external_address_cb(retro_task_t *task, void *task_data,
       rxml_free_document(document);
    }
 
-   free(xml);
 
 done:
    retro_atomic_store_release_int(&device->busy, 0);
@@ -433,7 +435,9 @@ static void natt_open_port_cb(retro_task_t *task, void *task_data,
    xml[data->len] = '\0';
 
    /* Parse the device's port forwarding response. */
-   document = rxml_load_document_string(xml);
+   /* The document takes the copy over (and frees it on failure)
+    * rather than copying it a second time. */
+   document = rxml_load_document_owned(xml, data->len);
    if (document)
    {
       rxml_node_t *root = rxml_root_node(document);
@@ -443,7 +447,6 @@ static void natt_open_port_cb(retro_task_t *task, void *task_data,
       rxml_free_document(document);
    }
 
-   free(xml);
 
 done:
    retro_atomic_store_release_int(&device->busy, 0);
@@ -498,8 +501,8 @@ static bool natt_action(struct natt_device *device,
    else
       obj             = device;
 
-   return task_push_http_post_transfer_with_headers(device->control,
-      data, true, NULL, headers, cb, obj) != NULL;
+   return task_push_http_transfer_no_redirect(device->control,
+      "POST", data, headers, true, cb, obj) != NULL;
 }
 
 bool natt_external_address(struct natt_device *device)

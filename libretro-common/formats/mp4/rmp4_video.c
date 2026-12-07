@@ -43,6 +43,9 @@
 #include <formats/rvp8.h>
 #ifdef HAVE_RVP9
 #include <formats/rvp9.h>
+#include <formats/rvp9_config.h>
+#include <formats/rvp9_color.h>
+#include <formats/rvp9_hw.h>
 #endif
 /* The 10-bit / HDR I420->RGB blits are shared (image_hdr_blit.c) but still
  * declared in rwebm_video.h; the implementation is demuxer-independent.
@@ -57,32 +60,68 @@
 #include <formats/video_hw_frame.h>
 #ifdef HAVE_RAV1
 #include <formats/rav1_hw_stream.h>
-#include <features/features_cpu.h>
 #endif
+#include <features/features_cpu.h>
 
-/* Per-packet timestamps are pre-scanned at open so every frame's display
- * duration is known without lookahead decoding; cap the table so a
- * pathological stream cannot balloon it. Frames past the cap reuse the
- * last stored delta. */
-#define RMP4_VIDEO_MAX_TS       8192
+/* The demuxer's bounded sample table supplies presentation timestamps
+ * without lookahead decoding or reading media bytes. */
 
 /* A VP9 superframe carries at most 8 sub-frames. */
 #define RMP4_VIDEO_MAX_SUPER    8
+
+#ifdef HAVE_RAV1
+typedef struct rmp4_av1_hdr_point
+{
+   rav1_hdr_metadata_t hdr;
+   uint32_t sample;
+} rmp4_av1_hdr_point_t;
+#endif
 
 struct rmp4_video_stream
 {
    rmp4_t      *demux;
    rmp4_packet pending_packet;
    size_t pending_floor;
+   const uint8_t *input;
+   size_t input_len, input_avail;
    int pending, waiting;
    rvp8_video  *vp8;
 #ifdef HAVE_RVP9
    rvp9_dec    *vp9;
+   rvp9_hw_session_t *vp9_hw;
+   rvp9_hw_backend_t vp9_backend;
+   rvp9_hdr vp9_probe_header, vp9_initial_header;
+   int vp9_initial_valid;
+   video_color_metadata_t vp9_native_color;
+   size_t vp9_sizes[RMP4_VIDEO_MAX_SUPER], vp9_offset;
+   uint32_t vp9_sample;
+   int vp9_active, vp9_count, vp9_index, vp9_last_show;
+   int vp9_submitted, vp9_discard, vp9_restart;
+   video_color_metadata_t vp9_color;
+   int vp9_have_config;
+   rvp9_config_t vp9_config;
 #endif
    rh264_video *h264;
    rh265_video *h265;
+   rh265_output_timing_t h265_timing;
+   int64_t h265_timestamp, h265_display_timestamp;
+   size_t h265_probe_offset, h265_probe_need, h265_need_lo, h265_need_hi;
+   uint32_t h265_decode_sample, h265_probe_sample;
+   int h265_picture_pending, h265_timing_active, h265_have_time, h265_ahead;
 #ifdef HAVE_RAV1
    rav1_hw_stream_t *av1;
+   uint8_t *av1_sequence_bytes;
+   size_t av1_sequence_size;
+   rav1_hdr_metadata_t av1_hdr_initial, av1_hdr_seed;
+   rmp4_av1_hdr_point_t *av1_hdr_points;
+   rav1_hdr_metadata_t av1_hdr_scanned;
+   size_t av1_hdr_count, av1_hdr_capacity, av1_hdr_scan_offset;
+   size_t av1_hdr_scan_need;
+   uint32_t av1_hdr_scan_sample, av1_decode_sample;
+   rav1_sequence_t av1_hdr_probe_sequence;
+   size_t av1_hdr_probe_offset;
+   uint32_t av1_hdr_probe_sample;
+   int av1_hdr_initial_set, av1_hdr_probe_started;
 #endif
    uint32_t hw_marker;
    uint32_t    *frame;      /* width * height ABGR words              */
@@ -95,6 +134,9 @@ struct rmp4_video_stream
    int          ts_count;   /* entries stored in ts                   */
    int          num_frames; /* total video packets in the stream      */
    int          disp_idx;   /* ordinal of the next displayed picture  */
+   int          seek_state, seek_target, seek_scan;
+   int64_t      seek_position_us;
+   int64_t      movie_seek_target_ns;
    /* The displayed picture most recently produced by a step.  Its
     * planes stay inside the decoder until the next decode or drain
     * call, so colour conversion into 'frame' is deferred to
@@ -103,11 +145,13 @@ struct rmp4_video_stream
     * the old seek-only 'catchup' blit suppression). */
    int          rndr_kind;     /* 0 none, 1 vp8, 2 vp9, 3 h264, 4 h265 */
    int          rndr_vp9_show; /* fbs index of the vp9 picture       */
+   int completed;
    int          wait_key;   /* a reference failed; hold out for a key */
    int          catchup;    /* dropping droppable pictures to catch up */
    int          track;      /* index of the chosen video track        */
    video_mastering_display_t mastering;
    unsigned     max_cll, max_fall;
+   rwebm_video_hdr_tone_t tone;
    unsigned     primaries;
    unsigned     matrix;     /* matrix coefficients; 0 untagged        */
    unsigned     transfer;   /* transfer characteristics              */
@@ -122,7 +166,10 @@ struct rmp4_video_stream
    int          is_fp16;    /* last decoded frame written so          */
    int          emit_argb;  /* emit ARGB words instead of the default
                                R,G,B,A memory order (8-bit paths)     */
-   int          want_hw;    /* H.264/HEVC/AV1 on the hardware backend */
+   struct texture_planar borrowed_planar; /* decoder-owned, until next step */
+   int          want_planar; /* 0: RGB, 1: I420, 2: borrow, 3: tight borrow */
+   unsigned     planar_yuv; /* IMAGE_YUV_FLAG_* of the last such frame */
+   int          want_hw;    /* H.264/HEVC/VP9/AV1 on the hardware backend */
    /* The hardware frame of the picture the last step produced
     * (rndr_kind 5), and whether the caller has yet to take it: one
     * passed over is given back to the decoder. */
@@ -531,6 +578,10 @@ whole:
 /* ------------------------------------------------------------------ */
 static bool rmp4_video_hw_color_allowed(const rmp4_video_stream_t *s)
 {
+   if (rmp4_video_stream_is_hdr(s))
+      return (s->matrix == 0 || s->matrix == 1 || s->matrix == 9)
+         && (s->primaries == 0 || s->primaries == 2
+               || s->primaries == 1 || s->primaries == 9);
    return (s->matrix == 0 || s->matrix == 1 || s->matrix == 5 || s->matrix == 6)
       && !rmp4_video_stream_is_hdr(s);
 }
@@ -563,6 +614,15 @@ static void rmp4_video_hevc_color(rmp4_video_stream_t *s, const rmp4_track *t)
 }
 
 #ifdef HAVE_RAV1
+static bool rmp4_video_av1_retain(void *user,
+      const rav1_sequence_t *sequence, const rav1_obu_t *obu)
+{
+   rmp4_video_stream_t *s = (rmp4_video_stream_t*)user;
+   (void)sequence;
+   return rav1_hw_stream_retain_config(
+         &s->av1_sequence_bytes, &s->av1_sequence_size, obu);
+}
+
 static bool rmp4_video_av1_open(rmp4_video_stream_t *s)
 {
    const rmp4_track *t = rmp4_get_track(s->demux, s->track);
@@ -571,10 +631,19 @@ static bool rmp4_video_av1_open(rmp4_video_stream_t *s)
    if (!t ||
        !rav1_config_parse(&config, t->codec_private, t->codec_private_size))
       return false;
+   if (s->av1_sequence_bytes)
+   {
+      size_t offset = 0;
+      if (rav1_obu_next(&config.sequence, s->av1_sequence_bytes,
+               s->av1_sequence_size, &offset, true) != 1)
+         return false;
+   }
    s->av1 = (rav1_hw_stream_t *)calloc(1, sizeof(*s->av1));
    if (!s->av1)
       return false;
    rav1_hw_stream_init(s->av1, NULL);
+   s->av1->retain_sequence = rmp4_video_av1_retain;
+   s->av1->sequence_user = s;
    seq = &s->av1->sequence;
    if (!rav1_config_sequence(seq, &config) || seq->max_width != s->width ||
        seq->max_height != s->height)
@@ -599,7 +668,21 @@ static bool rmp4_video_av1_open(rmp4_video_stream_t *s)
                      ? seq->transfer_characteristics
                      : t->transfer_characteristics;
    s->range = seq->color_range;
-   if (!rmp4_video_hw_color_allowed(s) || !rav1_hw_stream_open_sequence(s->av1))
+   if (!rav1_hdr_metadata_config(&s->av1->hdr, &config))
+      goto fail;
+   s->av1_hdr_seed = s->av1->hdr;
+   if (s->av1_hdr_initial_set) s->av1->hdr = s->av1_hdr_initial;
+   s->av1->sequence_obu = config.sequence;
+   s->av1->color.primaries = s->primaries;
+   s->av1->color.transfer = s->transfer;
+   s->av1->color.matrix = s->matrix;
+   s->av1->color.range = s->range ? 2 : 1;
+   s->av1->color.mastering = s->mastering;
+   s->av1->color.max_cll = s->max_cll;
+   s->av1->color.max_fall = s->max_fall;
+   if (!rav1_hdr_metadata_merge(&s->av1->color, &s->av1->hdr)
+         || !rmp4_video_hw_color_allowed(s)
+         || !rav1_hw_stream_open_sequence(s->av1))
       goto fail;
    return true;
 fail:
@@ -607,6 +690,132 @@ fail:
    free(s->av1);
    s->av1 = NULL;
    return false;
+}
+#endif
+
+#ifdef HAVE_RVP9
+static bool rmp4_video_vp9_configure(rmp4_video_stream_t *s,
+      const rmp4_track *track)
+{
+   video_color_metadata_t color;
+   memset(&color, 0, sizeof(color));
+   color.primaries = track->color_primaries;
+   color.transfer = track->transfer_characteristics;
+   color.matrix = track->matrix_coefficients;
+   color.range = track->range_present ? (track->full_range ? 2 : 1) : 0;
+   color.mastering = track->mastering;
+   color.max_cll = track->max_cll;
+   color.max_fall = track->max_fall;
+   if (track->codec_private_size)
+   {
+      if (!rvp9_config_parse(track->codec_private, track->codec_private_size,
+               &s->vp9_config)
+            || !rvp9_config_apply_color(&s->vp9_config, &color, &color))
+         return false;
+      s->vp9_have_config = 1;
+   }
+   if (s->vp9_have_config && s->vp9_config.bit_depth != 10
+         && (color.transfer == 16 || color.transfer == 18))
+      return false;
+   s->vp9_color = color;
+   s->primaries = color.primaries;
+   s->transfer = color.transfer;
+   s->matrix = color.matrix;
+   s->range = color.range == 2;
+   return true;
+}
+
+static bool rmp4_video_vp9_header_color(const rmp4_video_stream_t *s,
+      const rvp9_hdr *header, video_color_metadata_t *color)
+{
+   const rvp9_config_t *config = &s->vp9_config;
+   if (s->vp9_have_config
+         && (config->profile != header->profile
+               || config->bit_depth != header->bit_depth
+               || config->full_range != header->color_range
+               || header->subsampling_x != (config->chroma != 3)
+               || header->subsampling_y != (config->chroma < 2)))
+      return false;
+   return rvp9_color_resolve(header, &s->vp9_color, color);
+}
+
+static bool rmp4_video_vp9_color(rmp4_video_stream_t *s)
+{
+   video_color_metadata_t color;
+   if (!rmp4_video_vp9_header_color(s, &s->vp9->hd, &color))
+      return false;
+   s->primaries = color.primaries;
+   s->transfer = color.transfer;
+   s->matrix = color.matrix;
+   s->range = color.range == 2;
+   return true;
+}
+#endif
+
+#ifdef HAVE_RVP9
+static bool rmp4_video_vp9_open_hw(rmp4_video_stream_t *s)
+{
+   rvp9_hw_session_t *candidate;
+   rvp9_hw_backend_t backend;
+   rvp9_hw_ops_t ops;
+   video_color_metadata_t color;
+   rmp4_packet packet;
+   size_t sizes[RMP4_VIDEO_MAX_SUPER];
+   int found;
+   if (!rmp4_video_hw_color_allowed(s))
+      return false;
+   candidate = (rvp9_hw_session_t *)calloc(1, sizeof(*candidate));
+   if (!candidate)
+      return false;
+   found = s->vp9_initial_valid;
+   if (found)
+      candidate->pending.header = s->vp9_initial_header;
+   else
+   {
+      found = rmp4_select_track_sample(s->demux, s->track, 0)
+         && rmp4_read_packet(s->demux, &packet) == 1;
+      rmp4_rewind(s->demux);
+      if (found)
+      {
+         rmp4_video_vp9_superframe(packet.data, packet.size,
+               sizes, RMP4_VIDEO_MAX_SUPER);
+         found = sizes[0] && !rvp9_parse_frame_header(packet.data, sizes[0],
+               NULL, NULL, &candidate->pending.header);
+      }
+      if (found)
+      {
+         s->vp9_initial_header = candidate->pending.header;
+         s->vp9_initial_valid = 1;
+      }
+   }
+   if (!found || candidate->pending.header.frame_type
+         || candidate->pending.header.w != (int)s->width
+         || candidate->pending.header.h != (int)s->height
+         || !rmp4_video_vp9_header_color(s,
+               &candidate->pending.header, &color)
+         || ((color.transfer == 16 || color.transfer == 18)
+               && candidate->pending.header.bit_depth != 10)
+         || !rvp9_hw_backend_open_config(&candidate->pending.header,
+               &color, s->vp9_have_config ? &s->vp9_config : NULL,
+               10, &ops, &backend))
+   {
+      free(candidate);
+      return false;
+   }
+   if (!rvp9_hw_session_init_mode(candidate, &ops, 10, backend.packet_decoder))
+   {
+      backend.close(&ops);
+      free(candidate);
+      return false;
+   }
+   s->vp9_hw = candidate;
+   s->vp9_backend = backend;
+   s->vp9_native_color = color;
+   s->primaries = color.primaries;
+   s->transfer = color.transfer;
+   s->matrix = color.matrix;
+   s->range = color.range == 2;
+   return true;
 }
 #endif
 
@@ -624,6 +833,8 @@ static bool rmp4_video_stream_open_decoder(rmp4_video_stream_t *s)
          return true;
 #ifdef HAVE_RVP9
       case RMP4_CODEC_VP9:
+         if (s->want_hw && rmp4_video_vp9_open_hw(s))
+            return true;
          if (!(s->vp9 = (rvp9_dec*)calloc(1, sizeof(*s->vp9))))
             return false;
          rvp9_set_tile_pool(s->vp9, s->blit_pool, s->blit_bands);
@@ -712,6 +923,15 @@ static int rmp4_video_hwf_take(rmp4_video_stream_t *s)
    return 0;
 }
 
+static int rmp4_video_h265_output(rmp4_video_stream_t *s, int discard)
+{
+   if (!discard)
+      return rmp4_video_hwf_take(s);
+   rmp4_video_hwf_drop(s);
+   s->rndr_kind = 0;
+   return 0;
+}
+
 static void rmp4_video_stream_close_decoder(rmp4_video_stream_t *s)
 {
    rmp4_video_hwf_drop(s);
@@ -729,6 +949,16 @@ static void rmp4_video_stream_close_decoder(rmp4_video_stream_t *s)
       s->vp8 = NULL;
    }
 #ifdef HAVE_RVP9
+   s->vp9_active = 0;
+   s->vp9_sample = 0;
+   s->vp9_restart = 0;
+   if (s->vp9_hw)
+   {
+      rvp9_hw_session_cancel(s->vp9_hw);
+      s->vp9_backend.close(&s->vp9_hw->ops);
+      free(s->vp9_hw);
+      s->vp9_hw = NULL;
+   }
    if (s->vp9)
    {
       rvp9_free(s->vp9);
@@ -782,6 +1012,17 @@ static rmp4_video_stream_t *rmp4_video_stream_open_begin(
          need_lo, need_hi)))
       goto fail;
 
+   /* The video timeline and seek table are immutable after open. */
+   if (!rmp4_index_complete(s->demux))
+   {
+      if (need_more) *need_more = 1;
+      goto fail;
+   }
+
+   s->input = buf;
+   s->input_len = len;
+   s->input_avail = avail > len ? len : avail;
+
    /* Pick the first video track whose codec we can decode. */
    s->track   = -1;
    num_tracks = rmp4_num_tracks(s->demux);
@@ -817,12 +1058,22 @@ static rmp4_video_stream_t *rmp4_video_stream_open_begin(
    }
    if (s->track < 0)
       goto fail;
+#ifdef HAVE_RVP9
+   if (s->codec == RMP4_CODEC_VP9 && !rmp4_video_vp9_configure(s, trk))
+      goto fail;
+#endif
 
    s->width  = trk->width;
    s->height = trk->height;
 
-   if (!(s->ts = (int64_t*)malloc(RMP4_VIDEO_MAX_TS * sizeof(int64_t))))
-      goto fail;
+   {
+      uint32_t count = 0;
+      if (!rmp4_track_pts(s->demux, s->track, &count) || !count
+            || sizeof(*s->ts) > SIZE_MAX / (size_t)count)
+         goto fail;
+      if (!(s->ts = (int64_t*)malloc((size_t)count * sizeof(*s->ts))))
+         goto fail;
+   }
 
    return s;
 
@@ -831,19 +1082,9 @@ fail:
    return NULL;
 }
 
-/* Pre-scan: count the track's packets and record their timestamps so
- * frame durations come straight from the container. This walks the
- * sample table only (no decode).  Stop at the table's capacity,
- * mirroring the WebM glue: frames past the cap reuse the last stored
- * delta, and num_frames saturates (its only external consumer is the
- * >= 2 animation admission).  For a plain MP4 the walk is cheap
- * (moov-resident sample tables), but a fragmented file interleaves
- * moof boxes with the media data, so an unbounded walk swept the
- * whole buffer there too.
- *
- * Walks at most max_packets container packets (any track; <= 0 means
- * no limit) and returns 1 when the scan is complete, 0 when there is
- * more to walk. */
+/* Copy the demuxer's bounded sample table without reading media.
+ * At most max_packets timestamps per call (<= 0 means no limit).
+ * Returns 1 when complete, 0 when another slice is needed. */
 static int rmp4_video_stream_scan_step(rmp4_video_stream_t *s,
       int max_packets)
 {
@@ -860,8 +1101,7 @@ static int rmp4_video_stream_scan_step(rmp4_video_stream_t *s,
 
    if (!pts)
       return 1;
-   while (s->num_frames < RMP4_VIDEO_MAX_TS
-         && (uint32_t)s->ts_count < count)
+   while ((uint32_t)s->ts_count < count)
    {
       if (max_packets > 0 && walked >= max_packets)
          return 0;
@@ -950,6 +1190,46 @@ rmp4_video_stream_t *rmp4_video_stream_open_hw_avail(const uint8_t *buf,
                                                 need_lo, need_hi, 1);
 }
 
+bool rmp4_video_stream_audio_track(const rmp4_video_stream_t *s,
+      unsigned ordinal, video_audio_track_t *out)
+{
+   int i;
+   enum rmp4_language_kind kind;
+   if (!out) return false;
+   memset(out, 0, sizeof(*out));
+   if (!s) return false;
+   for (i = 0; i < rmp4_num_tracks(s->demux); i++)
+   {
+      const rmp4_track *track = rmp4_get_track(s->demux, i);
+      if (!track || track->type != RMP4_TRACK_AUDIO) continue;
+      if (ordinal)
+      {
+         ordinal--;
+         continue;
+      }
+      out->index = i;
+      out->sample_rate = track->sample_rate;
+      out->channels = track->channels;
+      out->codec_id = track->codec_id;
+      out->language = rmp4_get_track_language(s->demux, i,
+            &out->language_size, &kind);
+      if (kind == RMP4_LANGUAGE_MDHD)
+         out->language_kind = VIDEO_AUDIO_LANGUAGE_MP4_PACKED;
+      else if (kind == RMP4_LANGUAGE_BCP47)
+         out->language_kind = VIDEO_AUDIO_LANGUAGE_TEXT;
+      switch (track->codec)
+      {
+         case RMP4_CODEC_AAC: out->codec = VIDEO_AUDIO_AAC; break;
+         case RMP4_CODEC_AC3: out->codec = VIDEO_AUDIO_AC3; break;
+         case RMP4_CODEC_OPUS: out->codec = VIDEO_AUDIO_OPUS; break;
+         case RMP4_CODEC_VORBIS: out->codec = VIDEO_AUDIO_VORBIS; break;
+         default: break;
+      }
+      return true;
+   }
+   return false;
+}
+
 void rmp4_video_stream_close(rmp4_video_stream_t *s)
 {
    if (!s)
@@ -957,6 +1237,10 @@ void rmp4_video_stream_close(rmp4_video_stream_t *s)
    rmp4_video_stream_close_decoder(s);
    if (s->demux)
       rmp4_close(s->demux);
+#ifdef HAVE_RAV1
+   free(s->av1_hdr_points);
+   free(s->av1_sequence_bytes);
+#endif
    free(s->ts);
    free(s->frame);
    free(s);
@@ -1005,37 +1289,174 @@ static int rmp4_video_duration_ms(const rmp4_video_stream_t *s, int idx)
    return (int)(t1 / 1000000 - t0 / 1000000);
 }
 
-#ifdef HAVE_RAV1
-static int rmp4_video_av1_packet(rmp4_video_stream_t *s, const rmp4_packet *pkt,
-                                 int discard)
+static int rmp4_video_timestamp_index(const rmp4_video_stream_t *s, int64_t time)
 {
-   video_hw_frame_t frame;
+   int lo = 0, hi = s->ts_count;
+   while (lo < hi)
+   {
+      int mid = lo + (hi - lo) / 2;
+      if (s->ts[mid] < time) lo = mid + 1;
+      else hi = mid;
+   }
+   return lo;
+}
+
+static int rmp4_video_h265_probe(rmp4_video_stream_t *s,
+      const int64_t *pts)
+{
+   const rmp4_track *track = rmp4_get_track(s->demux, s->track);
+   rh265_slice_info_t slice;
+   size_t begin, end, length = 0, bytes;
+   unsigned i, width, type;
    int ret;
-   if (!s->av1)
-      return -1;
-   if (!s->av1->packet && rav1_hw_stream_begin(s->av1, pkt->data, pkt->size))
-      return -1;
-   ret = rav1_hw_stream_step(s->av1, &frame, discard != 0);
+   if (!track || track->codec_private_size < 22) return -1;
+   width = 1 + (track->codec_private[21] & 3);
+   if (!rmp4_track_sample_span(s->demux, s->track, s->h265_probe_sample,
+            &begin, &end) || s->h265_probe_offset > end - begin) return -1;
+   begin += s->h265_probe_offset;
+   if (begin == end)
+   {
+      s->h265_probe_sample++;
+      s->h265_probe_offset = s->h265_probe_need = 0;
+      return 0;
+   }
+   if (end - begin < width + 2) return -1;
+   s->h265_need_lo = begin;
+   s->h265_need_hi = begin + width + 2;
+   if (s->h265_need_hi > s->input_avail) return 2;
+   for (i = 0; i < width; i++) length = (length << 8) | s->input[begin + i];
+   if (length < 2 || length > end - begin - width) return -1;
+   begin += width;
+   type = (s->input[begin] >> 1) & 63;
+   if (type > 31)
+   {
+      s->h265_probe_offset += width + length;
+      return 0;
+   }
+   bytes = s->h265_probe_need ? s->h265_probe_need : 256;
+   if (bytes > length) bytes = length;
+   s->h265_need_hi = begin + bytes;
+   if (s->h265_need_hi > s->input_avail) return 2;
+   ret = rh265_video_get_slice(s->h265, s->input + begin, bytes, &slice);
+   if (ret < 0)
+   {
+      if (bytes == length || bytes >= 65536) return -1;
+      s->h265_probe_need = bytes * 2;
+      return 0;
+   }
+   ret = rh265_video_output_timing_advance(s->h265, &s->h265_timing,
+         &slice, pts[s->h265_probe_sample], s->h265_timestamp);
+   s->h265_probe_sample++;
+   s->h265_probe_offset = s->h265_probe_need = 0;
+   return ret < 0 ? -1 : 0;
+}
+
+static int rmp4_video_h265_picture(rmp4_video_stream_t *s, int *duration_ms)
+{
+   rh265_output_timing_t *timing = &s->h265_timing;
+   uint32_t count = 0;
+   const int64_t *pts = rmp4_track_pts(s->demux, s->track, &count);
+   unsigned budget = 16;
+   if (!pts) return -1;
+   if (!s->h265_timing_active)
+   {
+      if (rh265_video_output_timing(s->h265, s->h265_timestamp, timing)) return -1;
+      s->h265_probe_sample = s->h265_decode_sample;
+      s->h265_probe_offset = s->h265_probe_need = 0;
+      s->h265_timing_active = 1;
+   }
+   while (!timing->next_valid && s->h265_probe_sample < count && budget--)
+   {
+      int ret = rmp4_video_h265_probe(s, pts);
+      if (ret < 0) return -1;
+      if (ret == 2)
+      {
+         s->waiting = RMP4_VIDEO_WAIT_INPUT;
+         return 2;
+      }
+   }
+   if (!timing->next_valid && s->h265_probe_sample < count)
+   {
+      s->waiting = RMP4_VIDEO_WAIT_DECODER;
+      return 2;
+   }
+   if (!timing->next_valid)
+   {
+      unsigned i;
+      for (i = 0; i < timing->count; i++)
+         if (timing->pending[i] > s->h265_timestamp
+               && (!timing->next_valid || timing->pending[i] < timing->next_timestamp))
+         {
+            timing->next_timestamp = timing->pending[i];
+            timing->next_valid = 1;
+         }
+   }
+   s->disp_idx = timing->next_valid
+      ? rmp4_video_timestamp_index(s, timing->next_timestamp) : s->ts_count;
+   if (duration_ms)
+   {
+      if (timing->next_valid)
+      {
+         int64_t delta = timing->next_timestamp / 1000000
+            - s->h265_timestamp / 1000000;
+         *duration_ms = delta > 0 && delta <= 2147483647 ? (int)delta : 0;
+      }
+      else *duration_ms = rmp4_video_duration_ms(s, s->ts_count - 1);
+   }
+   s->h265_have_time = 1;
+   s->h265_display_timestamp = s->h265_timestamp;
+   s->h265_picture_pending = s->h265_timing_active = 0;
+   s->h265_need_lo = s->h265_need_hi = 0;
+   return 1;
+}
+
+#ifdef HAVE_RAV1
+static int rmp4_video_av1_hdr_point(rmp4_video_stream_t *s, uint32_t sample);
+
+static int rmp4_video_av1_learn_hdr(rmp4_video_stream_t *s)
+{
+   if (s->av1_decode_sample != s->av1_hdr_scan_sample) return 1;
+   if (!s->av1_hdr_count)
+   {
+      s->av1_hdr_scanned = s->av1_hdr_seed;
+      if (!rmp4_video_av1_hdr_point(s, 0)) return 0;
+   }
+   s->av1_hdr_scanned = s->av1->hdr;
+   if (!rmp4_video_av1_hdr_point(s, s->av1_decode_sample + 1)) return 0;
+   s->av1_hdr_scan_offset = s->av1_hdr_scan_need = 0;
+   s->av1_hdr_scan_sample++;
+   return 1;
+}
+
+static int rmp4_video_av1_result(rmp4_video_stream_t *s,
+      int ret, video_hw_frame_t *frame)
+{
    if (ret == RAV1_HW_STREAM_FRAME)
    {
-      if (frame.width != s->width || frame.height != s->height)
+      if (frame->width != s->width || frame->height != s->height)
       {
-         video_hw_frame_abandon(&frame);
+         video_hw_frame_abandon(frame);
          return -1;
       }
       if (s->matrix == 1)
-         frame.yuv |= IMAGE_YUV_FLAG_BT709;
+         frame->yuv |= IMAGE_YUV_FLAG_BT709;
       else
-         frame.yuv &= ~IMAGE_YUV_FLAG_BT709;
-      frame.color.mastering = s->mastering;
-      frame.color.max_cll = s->max_cll;
-      frame.color.max_fall = s->max_fall;
-      frame.color.primaries = s->primaries;
-      frame.color.transfer = s->transfer;
-      frame.color.matrix = s->matrix;
-      frame.color.range = s->range ? 2 : 1;
+         frame->yuv &= ~IMAGE_YUV_FLAG_BT709;
+      frame->color.mastering = s->mastering;
+      frame->color.max_cll = s->max_cll;
+      frame->color.max_fall = s->max_fall;
+      frame->color.primaries = s->primaries;
+      frame->color.transfer = s->transfer;
+      frame->color.matrix = s->matrix;
+      frame->color.range = s->range ? 2 : 1;
+      if (!rav1_hdr_metadata_merge(&frame->color, &s->av1->output_hdr))
+      {
+         video_hw_frame_abandon(frame);
+         s->av1->error = -1;
+         return -1;
+      }
       rmp4_video_hwf_drop(s);
-      s->hwf = frame;
+      s->hwf = *frame;
       s->hwf_untaken = 1;
       s->rndr_kind = 5;
       return 3;
@@ -1046,30 +1467,182 @@ static int rmp4_video_av1_packet(rmp4_video_stream_t *s, const rmp4_packet *pkt,
       s->rndr_kind = 0;
       return 3;
    }
-   if (ret == RAV1_HW_STREAM_PROGRESS)
+   if (ret == RAV1_HW_STREAM_PROGRESS || ret == RAV1_HW_STREAM_PENDING)
       return 4;
    if (ret == RAV1_HW_STREAM_BUSY)
       return 2;
    return ret;
+}
+
+static int rmp4_video_av1_packet(rmp4_video_stream_t *s, const rmp4_packet *pkt,
+                                 int discard)
+{
+   video_hw_frame_t frame;
+   int ret;
+   if (!s->av1)
+      return -1;
+   if (!s->av1->packet && rav1_hw_stream_begin(s->av1, pkt->data, pkt->size))
+      return -1;
+   ret = rav1_hw_stream_step(s->av1, &frame, discard != 0);
+   if (ret == RAV1_HW_STREAM_END)
+   {
+      if (!rmp4_video_av1_learn_hdr(s))
+      {
+         s->av1->error = -1;
+         return -1;
+      }
+      s->av1_decode_sample++;
+   }
+   if (!s->av1_hdr_initial_set &&
+       (ret == RAV1_HW_STREAM_FRAME || ret == RAV1_HW_STREAM_DISCARDED
+             || ret == RAV1_HW_STREAM_PENDING))
+   {
+      s->av1_hdr_initial = s->av1->output_hdr;
+      s->av1_hdr_initial_set = 1;
+   }
+   return rmp4_video_av1_result(s, ret, &frame);
+}
+
+static int rmp4_video_av1_output(rmp4_video_stream_t *s, int discard, int terminal)
+{
+   video_hw_frame_t frame;
+   int ret = terminal ? rav1_hw_stream_finish(s->av1, &frame, discard != 0)
+                      : rav1_hw_stream_output(s->av1, &frame, discard != 0);
+   return rmp4_video_av1_result(s, ret, &frame);
 }
 #endif
 
 /* Decode one demuxed packet into s->frame. Returns 1 when a picture was
  * produced, 0 when the packet decoded but is not displayed, -1 on a
  * decode error. */
+#ifdef HAVE_RVP9
+static int rmp4_video_vp9_hw_packet(rmp4_video_stream_t *s,
+      const rmp4_packet *packet, int discard)
+{
+   int ret;
+   if (s->vp9_restart)
+   {
+      ret = s->vp9_backend.restart(s->vp9_hw->ops.decoder);
+      if (ret)
+         return ret > 0 ? 2 : -1;
+      s->vp9_restart = 0;
+   }
+   if (!s->vp9_active)
+   {
+      size_t offset = 0;
+      int i;
+      s->vp9_count = rmp4_video_vp9_superframe(packet->data,
+            packet->size, s->vp9_sizes, RMP4_VIDEO_MAX_SUPER);
+      s->vp9_last_show = -1;
+      for (i = 0; i < s->vp9_count; i++)
+      {
+         if (!s->vp9_sizes[i] || s->vp9_sizes[i] > packet->size - offset)
+            return -1;
+         if (packet->data[offset] & 0x0a)
+            s->vp9_last_show = i;
+         offset += s->vp9_sizes[i];
+      }
+      s->vp9_index = s->vp9_submitted = 0;
+      s->vp9_offset = 0;
+      s->vp9_discard = discard;
+      s->vp9_active = 1;
+   }
+   if (s->vp9_discard != discard)
+      return -1;
+   if (s->vp9_index < s->vp9_count)
+   {
+      if (!s->vp9_submitted)
+      {
+         if (!s->vp9_hw->phase)
+         {
+            video_color_metadata_t color;
+            int dims[RVP9_REF_FRAMES * 2];
+            unsigned i;
+            for (i = 0; i < RVP9_REF_FRAMES; i++)
+            {
+               dims[i * 2] = s->vp9_hw->reference_slots[i] >= 0
+                  ? s->vp9_hw->header.w : 0;
+               dims[i * 2 + 1] = s->vp9_hw->reference_slots[i] >= 0
+                  ? s->vp9_hw->header.h : 0;
+            }
+            ret = rvp9_parse_frame_header(packet->data + s->vp9_offset,
+                  s->vp9_sizes[s->vp9_index], &s->vp9_hw->header,
+                  dims, &s->vp9_probe_header);
+            if (ret < 0 || (!ret
+                  && (!rmp4_video_vp9_header_color(s, &s->vp9_probe_header, &color)
+                     || color.primaries != s->vp9_native_color.primaries
+                     || color.transfer != s->vp9_native_color.transfer
+                     || color.matrix != s->vp9_native_color.matrix
+                     || color.range != s->vp9_native_color.range)))
+               return -1;
+         }
+         ret = rvp9_hw_session_submit(s->vp9_hw,
+               packet->data + s->vp9_offset, s->vp9_sizes[s->vp9_index]);
+         if (ret > 0)
+            return 2;
+         if (ret < 0)
+            return -1;
+         s->vp9_submitted = 1;
+      }
+      if (s->vp9_hw->output_slot >= 0
+            && (discard || s->vp9_index < s->vp9_last_show))
+         rvp9_hw_session_discard_output(s->vp9_hw);
+      s->vp9_offset += s->vp9_sizes[s->vp9_index++];
+      s->vp9_submitted = 0;
+      /* Yield between coded pictures, retaining the packet's input floor. */
+      if (s->vp9_index < s->vp9_count)
+         return 4;
+   }
+   if (s->vp9_backend.drain && s->vp9_sample + 1 >= (uint32_t)s->num_frames)
+   {
+      ret = s->vp9_backend.drain(s->vp9_hw->ops.decoder, discard != 0);
+      if (ret < 0)
+         return -1;
+   }
+   if (s->vp9_hw->output_slot >= 0)
+   {
+      video_hw_frame_t frame;
+      ret = rvp9_hw_session_output(s->vp9_hw, &frame);
+      if (ret > 0)
+         return 2;
+      if (ret < 0)
+         return -1;
+      frame.color = s->vp9_native_color;
+      if (frame.color.matrix == 1)
+         frame.yuv |= IMAGE_YUV_FLAG_BT709;
+      else
+         frame.yuv &= ~IMAGE_YUV_FLAG_BT709;
+      if (frame.color.range == 2)
+         frame.yuv |= IMAGE_YUV_FLAG_FULL_RANGE;
+      else
+         frame.yuv &= ~IMAGE_YUV_FLAG_FULL_RANGE;
+      rmp4_video_hwf_drop(s);
+      s->hwf = frame;
+      s->hwf_untaken = 1;
+      s->rndr_kind = 5;
+   }
+   s->vp9_active = 0;
+   s->vp9_sample++;
+   return s->vp9_last_show >= 0 ? 1 : 0;
+}
+#endif
+
 static int rmp4_video_decode_packet(rmp4_video_stream_t *s,
       const rmp4_packet *pkt, int discard)
 {
-   /* Any decode below can invalidate the previously recorded
-    * picture's planes; re-record on display.  (The wait_key early
-    * return clears too - harmless, callers only render after a
-    * displayed step.) */
+   /* Decoder-owned planes expire on decode; an exported lease stays
+    * valid until a replacement picture arrives or the caller takes it. */
    (void)discard;
 #ifdef HAVE_RAV1
    if (s->codec == RMP4_CODEC_AV1)
       return rmp4_video_av1_packet(s, pkt, discard);
 #endif
-   s->rndr_kind = 0;
+   if (s->rndr_kind != 5)
+      s->rndr_kind = 0;
+#ifdef HAVE_RVP9
+   if (s->vp9_hw)
+      return rmp4_video_vp9_hw_packet(s, pkt, discard);
+#endif
    /* A decoder can be absent if the re-open in rewind hit OOM. */
    if (!s->vp8
 #ifdef HAVE_RVP9
@@ -1090,7 +1663,7 @@ static int rmp4_video_decode_packet(rmp4_video_stream_t *s,
       for (i = 0; i < nf; i++)
       {
          r = rvp9_decode_frame(s->vp9, frame, sizes[i], &show);
-         if (r < 0)
+         if (r < 0 || !rmp4_video_vp9_color(s))
             return -1;
          if (show >= 0)
             last_show = show;
@@ -1178,11 +1751,18 @@ static int rmp4_video_decode_packet(rmp4_video_stream_t *s,
       if (s->wait_key && !pkt->keyframe)
       {
          s->disp_idx++;  /* the sample's presentation slot is gone */
+         s->h265_decode_sample++;
          return 0;
       }
-      dec = rh265_video_decode(s->h265, pkt->data, pkt->size);
+      dec = discard
+         ? rh265_video_decode_timed_discard(s->h265, pkt->data, pkt->size,
+               pkt->timestamp, &s->h265_timestamp)
+         : (s->h265_ahead ? rh265_video_decode_timed_ahead
+               : rh265_video_decode_timed)(s->h265, pkt->data, pkt->size,
+               pkt->timestamp, &s->h265_timestamp);
       if (dec == 2) return 2;
-      if (dec == 3) return rmp4_video_hwf_take(s) == 0 ? 3 : -1;
+      if (dec == 3) return rmp4_video_h265_output(s, discard) == 0 ? 3 : -1;
+      s->h265_decode_sample++;
       if (dec < 0)
       {
          if (pkt->keyframe)
@@ -1198,7 +1778,7 @@ static int rmp4_video_decode_packet(rmp4_video_stream_t *s,
          return 0;
       }
       if (rh265_video_is_hw(s->h265))
-         return rmp4_video_hwf_take(s) == 0 ? 1 : -1;
+         return rmp4_video_h265_output(s, discard) == 0 ? 1 : -1;
       /* Planes stay valid until the next decode; defer conversion. */
       if (!rh265_video_plane(s->h265, 0, NULL, NULL, NULL))
          return -1;
@@ -1221,6 +1801,15 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
 {
    rmp4_packet pkt;
    int drained = -1;
+#ifdef HAVE_RVP9
+   int vp9_eof = 0;
+#endif
+#ifdef HAVE_RAV1
+   int av1_eof = 0;
+#endif
+
+   if (s->h265_picture_pending)
+      return rmp4_video_h265_picture(s, duration_ms);
 
    for (;;)
    {
@@ -1241,11 +1830,33 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
           * the H.264 reorder queue now would present its held
           * pictures early and out of order. */
       {
+#ifdef HAVE_RAV1
+         if (s->av1 && s->av1->backend.drain)
+         {
+            int output = rmp4_video_av1_output(s, discard, 0);
+            if (output < 0) return -1;
+            if (output == 3)
+            {
+               if (duration_ms) *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
+               s->disp_idx++;
+               return 1;
+            }
+         }
+#endif
          s->waiting = RMP4_VIDEO_WAIT_INPUT;
          return 2;
       }
       if (r != 1)
+      {
+         if (r < 0) return -1;
+#ifdef HAVE_RVP9
+         vp9_eof = r == 0;
+#endif
+#ifdef HAVE_RAV1
+         av1_eof = r == 0;
+#endif
          break;
+      }
       if (pkt.track != s->track)
          continue;
       r = rmp4_video_decode_packet(s, &pkt, discard);
@@ -1260,6 +1871,11 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
             s->waiting = RMP4_VIDEO_WAIT_DECODER;
             return 2;
          }
+         if (s->h265)
+         {
+            s->h265_picture_pending = 1;
+            return rmp4_video_h265_picture(s, duration_ms);
+         }
          if (duration_ms) *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
          s->disp_idx++;
          return 1;
@@ -1269,11 +1885,57 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
          return -1;      /* decode error: end the animation */
       if (r == 0)
          return 0;       /* non-shown frame                  */
+      if (s->h265)
+      {
+         s->h265_picture_pending = 1;
+         return rmp4_video_h265_picture(s, duration_ms);
+      }
       if (duration_ms)
          *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
       s->disp_idx++;
       return 1;
    }
+#ifdef HAVE_RAV1
+   if (s->av1)
+   {
+      int output;
+      if (!av1_eof) return -1;
+      output = rmp4_video_av1_output(s, discard, 1);
+      if (output == 2)
+      {
+         s->waiting = RMP4_VIDEO_WAIT_DECODER;
+         return 2;
+      }
+      if (output == 3)
+      {
+         if (duration_ms) *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
+         s->disp_idx++;
+         return 1;
+      }
+      s->completed = output == 0;
+      return -1;
+   }
+#endif
+#ifdef HAVE_RVP9
+   if (s->vp9_hw)
+   {
+      if (!vp9_eof)
+         return -1;
+      if (s->vp9_backend.drain)
+      {
+         int ret = s->vp9_backend.drain(s->vp9_hw->ops.decoder, discard != 0);
+         if (ret < 0)
+            return -1;
+         if (ret > 0)
+         {
+            s->waiting = RMP4_VIDEO_WAIT_DECODER;
+            return 2;
+         }
+      }
+      s->completed = 1;
+      return -1;
+   }
+#endif
    /* Out of packets. Display reordering can leave the last few pictures
     * queued inside the H.264 decoder; hand them out before ending the
     * pass, one per call, on the same presentation clock. */
@@ -1282,6 +1944,8 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
       s->waiting = RMP4_VIDEO_WAIT_DECODER;
       return 2;
    }
+   if (s->h264 && drained < -1)
+      return -1;
    if (s->h264 && drained == 0)
    {
       s->rndr_kind = 0;   /* the drain replaced the current picture */
@@ -1303,30 +1967,32 @@ static int rmp4_video_stream_step(rmp4_video_stream_t *s,
          return 1;
       }
    }
-   if (s->h265 && (drained = rh265_video_drain(s->h265)) == 2)
+   if (s->h265 && (drained = discard
+            ? rh265_video_drain_timed_discard(s->h265, &s->h265_timestamp)
+            : rh265_video_drain_timed(s->h265, &s->h265_timestamp)) == 2)
    {
       s->waiting = RMP4_VIDEO_WAIT_DECODER;
       return 2;
    }
+   if (s->h265 && drained < -1)
+      return -1;
    if (s->h265 && drained == 0)
    {
       s->rndr_kind = 0;   /* the drain replaced the current picture */
       if (rh265_video_is_hw(s->h265))
       {
-         if (rmp4_video_hwf_take(s) != 0) return -1;
-         if (duration_ms) *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
-         s->disp_idx++;
-         return 1;
+         if (rmp4_video_h265_output(s, discard) != 0) return -1;
+         s->h265_picture_pending = 1;
+         return rmp4_video_h265_picture(s, duration_ms);
       }
       if (rh265_video_plane(s->h265, 0, NULL, NULL, NULL))
       {
          s->rndr_kind = 4;
-         if (duration_ms)
-            *duration_ms = rmp4_video_duration_ms(s, s->disp_idx);
-         s->disp_idx++;
-         return 1;
+         s->h265_picture_pending = 1;
+         return rmp4_video_h265_picture(s, duration_ms);
       }
    }
+   s->completed = 1;
    return -1;             /* end of one pass */
 }
 
@@ -1334,29 +2000,31 @@ static int rmp4_video_stream_advance(rmp4_video_stream_t *s,
       int *duration_ms, int discard)
 {
    int r;
-#ifdef HAVE_RAV1
    int64_t started = 0;
-#endif
+   int bounded;
 
    if (!s)
       return -1;
+   bounded = s->h265 && rh265_video_is_hw(s->h265);
+   s->completed = 0;
    s->waiting = 0;
 #ifdef HAVE_RAV1
-   if (s->codec == RMP4_CODEC_AV1)
-      started = cpu_features_get_time_usec();
+   bounded |= s->codec == RMP4_CODEC_AV1;
 #endif
+#ifdef HAVE_RVP9
+   bounded |= s->vp9_hw != NULL;
+#endif
+   if (bounded)
+      started = cpu_features_get_time_usec();
 
    /* Retry later for input or decoder capacity, without spinning. */
    while ((r = rmp4_video_stream_step(s, duration_ms, discard)) == 0)
    {
-#ifdef HAVE_RAV1
-      if (s->codec == RMP4_CODEC_AV1 &&
-            cpu_features_get_time_usec() - started >= 4000)
+      if (bounded && cpu_features_get_time_usec() - started >= 4000)
       {
          s->waiting = RMP4_VIDEO_WAIT_DECODER;
          return 2;
       }
-#endif
    }
    if (r != 2)
       s->waiting = RMP4_VIDEO_WAIT_NONE;
@@ -1390,6 +2058,12 @@ enum rmp4_video_wait_reason rmp4_video_stream_wait_reason(
    return s ? (enum rmp4_video_wait_reason)s->waiting : RMP4_VIDEO_WAIT_NONE;
 }
 
+void rmp4_video_stream_set_decode_ahead(rmp4_video_stream_t *s, int enable)
+{
+   if (s)
+      s->h265_ahead = enable != 0;
+}
+
 int rmp4_video_stream_set_hw(rmp4_video_stream_t *s, int enable)
 {
 #ifdef HAVE_RAV1
@@ -1407,13 +2081,25 @@ int rmp4_video_stream_set_hw(rmp4_video_stream_t *s, int enable)
       return s->av1 != NULL;
    }
 #endif
+#ifdef HAVE_RVP9
+   if (s && s->codec == RMP4_CODEC_VP9)
+   {
+      if (!enable || s->vp9_hw)
+         return s->vp9_hw != NULL;
+      s->want_hw = 1;
+      rmp4_video_stream_rewind(s);
+      if (!s->vp9_hw)
+         s->want_hw = 0;
+      return s->vp9_hw != NULL;
+   }
+#endif
    if (!s || (s->codec != RMP4_CODEC_H264 && s->codec != RMP4_CODEC_H265))
       return 0;
    if (!enable)
       return s->h265 ? rh265_video_is_hw(s->h265)
          : s->h264 && rh264_video_is_hw(s->h264);
-   /* the GPU frame carries the BT.601 and BT.709 matrices only, and
-    * no transfer of its own: anything else is the blit's */
+   /* Exported frames carry the source color metadata. Importers handle
+    * PQ/HLG or refuse the image, preserving the software fallback. */
    if (!rmp4_video_hw_color_allowed(s))
       return 0;
    if (s->want_hw)
@@ -1440,7 +2126,7 @@ void rmp4_video_stream_stop_hw(rmp4_video_stream_t *s)
 int rmp4_video_stream_hw_frame(rmp4_video_stream_t *s,
       video_hw_frame_t *out)
 {
-   if (!s || s->rndr_kind != 5 || !s->hwf_untaken || !out)
+   if (!s || s->h265_picture_pending || s->rndr_kind != 5 || !s->hwf_untaken || !out)
       return 0;
    *out           = s->hwf;
    s->hwf_untaken = 0;
@@ -1481,6 +2167,98 @@ int rmp4_video_stream_is_fp16(const rmp4_video_stream_t *s)
 int rmp4_video_stream_is_hdr(const rmp4_video_stream_t *s)
 {
    return s && (s->transfer == 16 || s->transfer == 18);
+}
+
+/* 8-bit 4:2:0 by the sample entry, in a matrix the planes' consumer
+ * knows (BT.601 or BT.709; BT.2020 needs a wider format). */
+int rmp4_video_stream_can_planar(const rmp4_video_stream_t *s)
+{
+   const rmp4_track *t;
+   if (     !s || rmp4_video_stream_is_hdr(s)
+         || s->matrix == 9 || s->matrix == 10
+         || !(t = rmp4_get_track(s->demux, s->track)))
+      return 0;
+   switch (s->codec)
+   {
+      case RMP4_CODEC_VP8:
+         return 1;
+#ifdef HAVE_RVP9
+      case RMP4_CODEC_VP9:
+         return s->vp9_have_config && s->vp9_config.bit_depth == 8
+            && s->vp9_config.chroma < 2;
+#endif
+      case RMP4_CODEC_H264:
+         return rh264_avcc_is_420_8bit(t->codec_private,
+               t->codec_private_size);
+      case RMP4_CODEC_H265:
+         return rh265_hvcc_is_420_8bit(t->codec_private,
+               t->codec_private_size);
+      default:
+         break;
+   }
+   return 0;
+}
+
+int rmp4_video_stream_set_planar(rmp4_video_stream_t *s, int planar)
+{
+   if (!s || (planar && !rmp4_video_stream_can_planar(s)))
+      return 0;
+   s->want_planar = planar;
+   s->borrowed_planar.planes[0] = NULL;
+   return 1;
+}
+
+bool rmp4_video_stream_retain_planar(const rmp4_video_stream_t *s,
+      void **owner, void (**release)(void*))
+{
+   void *held;
+   if (!s || !owner || !release || !s->borrowed_planar.planes[0])
+      return false;
+   if (s->rndr_kind == 1)
+   {
+      held = rvp8_video_retain_planes(s->vp8);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp8_video_release_planes;
+      return true;
+   }
+#ifdef HAVE_RVP9
+   if (s->rndr_kind == 2)
+   {
+      held = rvp9_retain_planes(s->vp9, s->borrowed_planar.planes[0]);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp9_release_planes;
+      return true;
+   }
+#endif
+   if (s->rndr_kind == 4)
+   {
+      held = rh265_video_retain_planes(s->h265);
+      if (!held) return false;
+      *owner = held;
+      *release = rh265_video_release_planes;
+      return true;
+   }
+   if (s->rndr_kind != 3) return false;
+   held = rh264_video_retain_planes(s->h264);
+   if (!held) return false;
+   *owner = held;
+   *release = rh264_video_release_planes;
+   return true;
+}
+
+const struct texture_planar *rmp4_video_stream_borrowed_planar(
+      const rmp4_video_stream_t *s)
+{
+   return s && (s->want_planar == 2 || s->want_planar == 3)
+      && s->borrowed_planar.planes[0]
+      ? &s->borrowed_planar : NULL;
+}
+
+unsigned rmp4_video_stream_planar_yuv(const rmp4_video_stream_t *s)
+{
+   return s ? s->planar_yuv : 0;
 }
 
 void *rmp4_video_stream_h264(rmp4_video_stream_t *s)
@@ -1537,7 +2315,8 @@ typedef struct
    unsigned dst_stride, w;
    int ys, uvs;
    int chsh, cvsh, bd;
-   unsigned matrix, transfer, range;
+   unsigned matrix, transfer, range, primaries, max_cll;
+   const rwebm_video_hdr_tone_t *tone;
    int argb;
    int kind;  /* 0: 8-bit yuv (cvsh), 1: 8-bit 4:4:4, 2: hbd to 8-bit,
                  3: webm hbd to 8-bit, 4: webm 10-bit, 5: HDR to scRGB
@@ -1573,27 +2352,29 @@ static void rmp4_video_blit_rows(void *arg, unsigned row0, unsigned rows)
                c->chsh, c->cvsh, c->bd, c->matrix, c->range, c->argb);
          break;
       case 3:
-         rwebm_video_blit_i420_hbd(dst, c->dst_stride, c->w, rows,
+         rwebm_video_blit_i420_hbd_tone(dst, c->dst_stride, c->w, rows,
                (const uint16_t*)c->y + (size_t)row0 * c->ys, c->ys,
                (const uint16_t*)c->u + crow * c->uvs,
                (const uint16_t*)c->v + crow * c->uvs, c->uvs,
-               c->matrix, c->transfer, c->range ? 2 : 1, 0, c->argb);
+               c->matrix, c->transfer, c->range ? 2 : 1,
+               c->max_cll, c->primaries, c->argb, c->tone);
          break;
       case 4:
-         rwebm_video_blit_i420_10bit(dst, c->dst_stride, c->w, rows,
+         rwebm_video_blit_i420_10bit_tone(dst, c->dst_stride, c->w, rows,
                (const uint16_t*)c->y + (size_t)row0 * c->ys, c->ys,
                (const uint16_t*)c->u + crow * c->uvs,
                (const uint16_t*)c->v + crow * c->uvs, c->uvs,
-               c->matrix, c->transfer, c->range ? 2 : 1, 0);
+               c->matrix, c->transfer, c->range ? 2 : 1,
+               c->max_cll, c->primaries, c->tone);
          break;
       default:
-         rwebm_video_blit_i420_fp16(
+         rwebm_video_blit_i420_fp16_color(
                (uint16_t*)c->dst + (size_t)row0 * c->dst_stride * 4,
                c->dst_stride, c->w, rows,
                (const uint16_t*)c->y + (size_t)row0 * c->ys, c->ys,
                (const uint16_t*)c->u + crow * c->uvs,
                (const uint16_t*)c->v + crow * c->uvs, c->uvs,
-               c->matrix, c->transfer, c->range ? 2 : 1);
+               c->matrix, c->transfer, c->range ? 2 : 1, c->primaries);
          break;
    }
 }
@@ -1606,20 +2387,21 @@ static int rmp4_video_wants_fp16(const rmp4_video_stream_t *s)
       && (s->transfer == 16 || s->transfer == 18);
 }
 
-/* Run the frame's blit, in bands on the stream's pool when it has
- * one. An untagged matrix on the 8-bit and hbd paths is decided by the
- * frame's height here (rmp4_video_coefs); the shared HDR blits take
- * theirs from the transfer and lazily build their tables, so those
- * are warmed with a zero-row call before any band can race the
- * build. Bands start on chroma-row boundaries. */
+/* Run row bands against one immutable stream-owned PQ table. Metadata
+ * changes rebuild it on this thread before any worker can read it. */
 static void rmp4_video_blit_frame(rmp4_video_stream_t *s,
       rmp4_blit_ctx_t *c, unsigned h)
 {
+   c->primaries = s->primaries;
+   c->max_cll = video_color_tonemap_peak_nits(c->transfer,
+         s->max_cll, &s->mastering);
+   c->tone = &s->tone;
+   if (c->kind > 2 && c->kind < 5 && c->transfer == 16
+         && (!s->tone.ready || s->tone.peak != c->max_cll))
+      rwebm_video_hdr_tone_init(&s->tone, c->max_cll);
    if (c->kind <= 2 && !(c->matrix == 1 || c->matrix == 5
             || c->matrix == 6 || c->matrix == 9 || c->matrix == 10))
       c->matrix = h >= 720 ? 1 : 5;
-   else if (c->kind > 2 && s->blit_pool && s->blit_bands > 1)
-      rmp4_video_blit_rows(c, 0, 0);
    image_blit_bands(s->blit_pool, s->blit_bands, h, 1u << c->cvsh,
          rmp4_video_blit_rows, c);
 }
@@ -1648,7 +2430,10 @@ static void rmp4_video_blit_frame(rmp4_video_stream_t *s,
 void rmp4_video_stream_set_avail(rmp4_video_stream_t *s, size_t avail)
 {
    if (s)
+   {
+      s->input_avail = avail > s->input_len ? s->input_len : avail;
       rmp4_set_avail(s->demux, avail);
+   }
 }
 
 size_t rmp4_video_stream_media_floor(rmp4_video_stream_t *s)
@@ -1656,9 +2441,49 @@ size_t rmp4_video_stream_media_floor(rmp4_video_stream_t *s)
    return s ? rmp4_media_floor(s->demux) : 0;
 }
 
+int rmp4_video_stream_seek_span(rmp4_video_stream_t *s,
+      size_t *lo, size_t *hi)
+{
+#ifdef HAVE_RAV1
+   size_t begin, end, need;
+   if (!s || !lo || !hi || s->seek_state != 5
+         || s->av1_hdr_scan_sample >= (uint32_t)s->seek_scan
+         || !rmp4_track_sample_span(s->demux, s->track,
+            s->av1_hdr_scan_sample, &begin, &end)
+         || s->av1_hdr_scan_offset > end - begin)
+      return 0;
+   begin += s->av1_hdr_scan_offset;
+   need = s->av1_hdr_scan_need > 10 ? s->av1_hdr_scan_need : 10;
+   *lo = begin;
+   *hi = end - begin > need ? begin + need : end;
+   return 1;
+#else
+   (void)s; (void)lo; (void)hi;
+   return 0;
+#endif
+}
+
 size_t rmp4_video_stream_consumed(rmp4_video_stream_t *s)
 {
-   return s ? (s->pending ? s->pending_floor : rmp4_consumed(s->demux)) : 0;
+   size_t lo, hi, consumed;
+   if (rmp4_video_stream_seek_span(s, &lo, &hi)) return lo;
+   if (!s) return 0;
+   consumed = s->pending ? s->pending_floor : rmp4_consumed(s->demux);
+   if (s->h265_picture_pending && s->h265_need_hi
+         && s->h265_need_lo < consumed) consumed = s->h265_need_lo;
+   return consumed;
+}
+
+void rmp4_video_stream_read_span(const rmp4_video_stream_t *s,
+      size_t *lo, size_t *hi)
+{
+   if (s && s->h265_picture_pending && s->h265_need_hi > s->input_avail)
+   {
+      if (lo) *lo = s->h265_need_lo;
+      if (hi) *hi = s->h265_need_hi;
+      return;
+   }
+   rmp4_read_span(s && !s->pending ? s->demux : NULL, lo, hi);
 }
 
 int64_t rmp4_video_stream_duration_ns(rmp4_video_stream_t *s)
@@ -1666,13 +2491,132 @@ int64_t rmp4_video_stream_duration_ns(rmp4_video_stream_t *s)
    return (s && s->demux) ? rmp4_duration_ns(s->demux) : 0;
 }
 
+/* The shown picture's 8-bit 4:2:0 planes where they lie in the decoder
+ * and the IMAGE_YUV_FLAG_* of the matrix and range the RGB blit would
+ * use: 0 for a picture that is not so, or in BT.2020. */
+static int rmp4_video_shown_planes(const rmp4_video_stream_t *s,
+      const uint8_t *planes[3], unsigned strides[3],
+      unsigned *width, unsigned *height, unsigned *yuv)
+{
+   const uint8_t *y = NULL, *u = NULL, *v = NULL;
+   int ys = 0, uvs = 0, w = 0, h = 0, cw = 0, ch = 0;
+   unsigned matrix = s->matrix;
+   if (s->h265_picture_pending)
+      return 0;
+   switch (s->rndr_kind)
+   {
+      case 1:
+         y = rvp8_video_plane(s->vp8, 0, &ys,  &w,  &h);
+         u = rvp8_video_plane(s->vp8, 1, &uvs, &cw, &ch);
+         v = rvp8_video_plane(s->vp8, 2, &uvs, &cw, &ch);
+         break;
+#ifdef HAVE_RVP9
+      case 2:
+      {
+         const rvp9_fb *fb = &s->vp9->fbs[s->rndr_vp9_show];
+         if (     s->vp9->hd.bit_depth != 8
+               || !s->vp9->hd.subsampling_x || !s->vp9->hd.subsampling_y)
+            return 0;
+         y   = fb->y;
+         u   = fb->u;
+         v   = fb->v;
+         ys  = s->vp9->ys;
+         uvs = s->vp9->uvs;
+         w   = fb->w;
+         h   = fb->h;
+         cw  = (w + 1) / 2;
+         ch  = (h + 1) / 2;
+         break;
+      }
+#endif
+      case 3:
+         if (rh264_video_bit_depth(s->h264) != 8)
+            return 0;
+         y = rh264_video_plane(s->h264, 0, &ys,  &w,  &h);
+         u = rh264_video_plane(s->h264, 1, &uvs, &cw, &ch);
+         v = rh264_video_plane(s->h264, 2, &uvs, &cw, &ch);
+         break;
+      case 4:
+         if (rh265_video_bit_depth(s->h265) != 8)
+            return 0;
+         y = rh265_video_plane(s->h265, 0, &ys,  &w,  &h);
+         u = rh265_video_plane(s->h265, 1, &uvs, &cw, &ch);
+         v = rh265_video_plane(s->h265, 2, &uvs, &cw, &ch);
+         break;
+      default:
+         return 0;
+   }
+   if (     !y || !u || !v || w <= 0 || h <= 0
+         || cw != (w + 1) / 2 || ch != (h + 1) / 2)
+      return 0;
+   if ((unsigned)w > s->width)
+      w = (int)s->width;
+   if ((unsigned)h > s->height)
+      h = (int)s->height;
+   if (!(matrix == 1 || matrix == 5 || matrix == 6
+            || matrix == 9 || matrix == 10))
+      matrix = h >= 720 ? 1 : 5;
+   if (matrix == 9 || matrix == 10)
+      return 0;
+   planes[0]  = y;
+   planes[1]  = u;
+   planes[2]  = v;
+   strides[0] = (unsigned)ys;
+   strides[1] = strides[2] = (unsigned)uvs;
+   *width     = (unsigned)w;
+   *height    = (unsigned)h;
+   *yuv       = (matrix == 1 ? IMAGE_YUV_FLAG_BT709 : 0)
+      | (s->range ? IMAGE_YUV_FLAG_FULL_RANGE : 0);
+   return 1;
+}
+
+int rmp4_video_stream_planes(const rmp4_video_stream_t *s,
+      const uint8_t *planes[3], unsigned strides[3],
+      unsigned *width, unsigned *height, unsigned *yuv)
+{
+   return s && planes && strides && width && height && yuv
+      && rmp4_video_shown_planes(s, planes, strides, width, height, yuv);
+}
+
+/* The shown picture's planes copied into the caller's frame as packed
+ * I420. */
+static const uint32_t *rmp4_video_render_planar(rmp4_video_stream_t *s)
+{
+   const uint8_t *planes[3];
+   unsigned strides[3], w, h, yuv;
+   if (!rmp4_video_shown_planes(s, planes, strides, &w, &h, &yuv))
+      return NULL;
+   s->borrowed_planar.planes[0] = NULL;
+   if ((s->want_planar == 2 || s->want_planar == 3)
+         && w == s->width && h == s->height
+         && (s->want_planar == 2 || (strides[0] == w
+               && strides[1] == (w + 1) / 2)))
+   {
+      unsigned i;
+      for (i = 0; i < 3; i++)
+      {
+         s->borrowed_planar.planes[i] = planes[i];
+         s->borrowed_planar.strides[i] = strides[i];
+      }
+      s->borrowed_planar.chroma_step = 1;
+      s->borrowed_planar.yuv = yuv;
+   }
+   else
+      image_yuv_420_pack((uint8_t*)s->out, s->width, s->height,
+            planes[0], strides[0], planes[1], planes[2], strides[1], w, h);
+   s->planar_yuv = yuv;
+   return s->out;
+}
+
 const uint32_t *rmp4_video_stream_render(rmp4_video_stream_t *s)
 {
    uint32_t *dst;
-   if (!s)
+   if (!s || s->h265_picture_pending)
       return NULL;
-   dst        = s->out ? s->out : s->frame;
    s->is_fp16 = 0;
+   if (s->want_planar && s->out && s->rndr_kind != 5)
+      return rmp4_video_render_planar(s);
+   dst        = s->out ? s->out : s->frame;
    if (!dst && s->rndr_kind >= 1 && s->rndr_kind <= 4)
    {
       s->frame = (uint32_t*)malloc((size_t)s->width * s->height
@@ -1713,8 +2657,8 @@ const uint32_t *rmp4_video_stream_render(rmp4_video_stream_t *s)
          unsigned h = (unsigned)fb->h < s->height ? (unsigned)fb->h : s->height;
          if (s->vp9->hd.bit_depth == 10)
          {
-            /* Colour metadata comes from the sample entry's colr box when
-             * present; untagged files pass zeros and the shared blit picks
+            /* Colour metadata comes from the sample entry and coded header;
+             * untagged files pass zeros and the shared blit picks
              * HD-appropriate defaults (BT.2020-ncl for PQ, BT.709/601 by
              * resolution), matching untagged webm content. Without this
              * branch the 10-bit (uint16) planes were handed to the 8-bit
@@ -1873,20 +2817,128 @@ const uint32_t *rmp4_video_stream_next(rmp4_video_stream_t *s,
    return rmp4_video_stream_render(s);
 }
 
+int rmp4_video_stream_completed(const rmp4_video_stream_t *s)
+{
+   return s && s->completed;
+}
+
 void rmp4_video_stream_rewind(rmp4_video_stream_t *s)
 {
    if (!s)
       return;
-   s->pending = s->waiting = 0;
+   s->completed = 0;
+   s->pending = s->waiting = s->seek_state = 0;
+   s->h265_decode_sample = 0;
+   s->h265_picture_pending = s->h265_timing_active = s->h265_have_time = 0;
+   s->h265_need_lo = s->h265_need_hi = 0;
+#ifdef HAVE_RAV1
+   s->av1_hdr_probe_started = 0;
+   s->av1_decode_sample = 0;
+#endif
    rmp4_video_hwf_drop(s);
    s->rndr_kind = 0;   /* decoder reset invalidates the planes */
    rmp4_rewind(s->demux);
    s->disp_idx = 0;
    s->wait_key = 0;
+#ifdef HAVE_RVP9
+   if (s->vp9_hw && s->want_hw && s->vp9_backend.restart)
+   {
+      rvp9_hw_session_restart(s->vp9_hw);
+      s->vp9_restart = 1;
+      s->vp9_active = 0;
+      s->vp9_sample = 0;
+      return;
+   }
+#endif
    /* The stream restarts at a key frame, so a fresh decoder (empty
     * reference chain, default probabilities) is the correct state. */
+#ifdef HAVE_RAV1
+   if (s->want_hw && s->av1 && rav1_hw_stream_restart(s->av1))
+   {
+      s->av1->hdr = s->av1_hdr_initial_set
+         ? s->av1_hdr_initial : s->av1_hdr_seed;
+      return;
+   }
+#endif
+   if (s->want_hw && s->h264 && rh264_video_restart_hw(&s->h264))
+      return;
    rmp4_video_stream_close_decoder(s);
    rmp4_video_stream_open_decoder(s);
+}
+
+int64_t rmp4_video_stream_presentation_delay_ns(const rmp4_video_stream_t *s)
+{
+   const rmp4_track *track;
+   if (!s || !s->demux) return 0;
+   track = rmp4_get_track(s->demux, s->track);
+   return track ? track->presentation_delay_ns : 0;
+}
+
+static int64_t rmp4_video_stream_movie_time_ns(const rmp4_video_stream_t *s,
+      int index)
+{
+   const int64_t maximum = (int64_t)((~(uint64_t)0) >> 1);
+   int64_t first, time, delta, delay;
+   if (!s || index < 0 || index >= s->ts_count) return -1;
+   first = s->ts[0]; time = s->ts[index];
+   if (time < first || (first < 0 && time > maximum + first)) return -1;
+   delta = time - first;
+   delay = rmp4_video_stream_presentation_delay_ns(s);
+   if (delay < 0 || delta > maximum - delay) return -1;
+   return delay + delta;
+}
+
+int64_t rmp4_video_stream_frame_time_ns(const rmp4_video_stream_t *s)
+{
+   if (s && s->h265)
+      return s->h265_have_time ? rmp4_video_stream_movie_time_ns(s,
+            rmp4_video_timestamp_index(s, s->h265_display_timestamp)) : -1;
+   return s ? rmp4_video_stream_movie_time_ns(s, s->disp_idx - 1) : -1;
+}
+
+int64_t rmp4_video_stream_next_end_time_ns(const rmp4_video_stream_t *s)
+{
+   int64_t delay, ms;
+   if (!s || s->disp_idx < 0 || s->disp_idx >= s->ts_count - 1)
+      return -1;
+   delay = rmp4_video_stream_presentation_delay_ns(s);
+   ms = s->ts[s->disp_idx + 1] / 1000000 - s->ts[0] / 1000000;
+   if (delay < 0 || ms < 0 || ms > (INT64_MAX - delay) / 1000000)
+      return -1;
+   return delay + ms * 1000000;
+}
+
+int rmp4_video_stream_seek_movie_begin_ns(rmp4_video_stream_t *s, int64_t ns)
+{
+   const int64_t maximum = (int64_t)((~(uint64_t)0) >> 1);
+   int64_t delay, delta, first;
+   if (!s || !s->ts_count) return 0;
+   if (ns < 0) ns = 0;
+   s->movie_seek_target_ns = ns;
+   delay = rmp4_video_stream_presentation_delay_ns(s);
+   delta = ns > delay ? ns - delay : 0;
+   first = s->ts[0];
+   if (first > 0 && delta > maximum - first) delta = maximum;
+   else delta += first;
+   return rmp4_video_stream_seek_begin_ns(s, delta);
+}
+
+int rmp4_video_stream_seek_movie_step(rmp4_video_stream_t *s,
+      int64_t *position_us)
+{
+   int64_t time, last;
+   int result = rmp4_video_stream_seek_step(s, NULL);
+   if (position_us) *position_us = 0;
+   if (result != 1) return result;
+   time = rmp4_video_stream_movie_time_ns(s, s->disp_idx);
+   last = rmp4_video_stream_movie_time_ns(s, s->ts_count - 1);
+   if (time < 0 || last < 0) return -1;
+   /* Seeking within an empty interval preserves movie/audio position.
+    * The next picture can still lie in the future, or in the tail. */
+   if (s->movie_seek_target_ns < time || s->movie_seek_target_ns > last)
+      time = s->movie_seek_target_ns;
+   if (position_us) *position_us = time / 1000;
+   return 1;
 }
 
 int64_t rmp4_video_stream_span_ms(const rmp4_video_stream_t *s)
@@ -1894,6 +2946,360 @@ int64_t rmp4_video_stream_span_ms(const rmp4_video_stream_t *s)
    if (!s || s->ts_count < 2)
       return 0;
    return (int64_t)((s->ts[s->ts_count - 1] - s->ts[0]) / 1000000);
+}
+
+#ifdef HAVE_RAV1
+/* Points describe metadata entering a sample, not leaving its first picture. */
+static int rmp4_video_av1_hdr_point(rmp4_video_stream_t *s, uint32_t sample)
+{
+   rmp4_av1_hdr_point_t *points;
+   size_t capacity;
+   if (s->av1_hdr_count && !memcmp(&s->av1_hdr_scanned,
+            &s->av1_hdr_points[s->av1_hdr_count - 1].hdr,
+            sizeof(s->av1_hdr_scanned)))
+      return 1;
+   if (s->av1_hdr_count == s->av1_hdr_capacity)
+   {
+      capacity = s->av1_hdr_capacity ? s->av1_hdr_capacity * 2 : 8;
+      if (capacity < s->av1_hdr_capacity
+            || capacity > (size_t)-1 / sizeof(*points)) return 0;
+      points = (rmp4_av1_hdr_point_t*)realloc(s->av1_hdr_points,
+            capacity * sizeof(*points));
+      if (!points) return 0;
+      s->av1_hdr_points = points;
+      s->av1_hdr_capacity = capacity;
+   }
+   s->av1_hdr_points[s->av1_hdr_count].sample = sample;
+   s->av1_hdr_points[s->av1_hdr_count++].hdr = s->av1_hdr_scanned;
+   return 1;
+}
+
+static const rav1_hdr_metadata_t *rmp4_video_av1_hdr_at(
+      const rmp4_video_stream_t *s, uint32_t sample)
+{
+   size_t lo = 0, hi = s->av1_hdr_count;
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      if (s->av1_hdr_points[mid].sample <= sample) lo = mid + 1;
+      else hi = mid;
+   }
+   return lo ? &s->av1_hdr_points[lo - 1].hdr : &s->av1_hdr_seed;
+}
+
+/* Only OBU headers and metadata payloads need resident storage. */
+static int rmp4_video_av1_scan_hdr(rmp4_video_stream_t *s)
+{
+   rav1_obu_t obu;
+   size_t begin, end, lo, hi, next;
+   int ret;
+   if (!s->av1_hdr_count)
+   {
+      s->av1_hdr_scanned = s->av1_hdr_seed;
+      if (!rmp4_video_av1_hdr_point(s, 0)) return -1;
+   }
+   if (!rmp4_track_sample_span(s->demux, s->track,
+            s->av1_hdr_scan_sample, &begin, &end)
+         || !rmp4_video_stream_seek_span(s, &lo, &hi)) return -1;
+   if (hi > s->input_avail)
+   {
+      s->waiting = RMP4_VIDEO_WAIT_INPUT;
+      return 0;
+   }
+   next = s->av1_hdr_scan_offset;
+   ret = rav1_obu_next(&obu, s->input + begin, end - begin, &next, true);
+   if (ret < 0) return -1;
+   if (!ret)
+   {
+      if (!rmp4_video_av1_hdr_point(s, s->av1_hdr_scan_sample + 1)) return -1;
+      s->av1_hdr_scan_offset = s->av1_hdr_scan_need = 0;
+      s->av1_hdr_scan_sample++;
+      return 2;
+   }
+   if (obu.temporal_id || obu.spatial_id) return -1;
+   if (obu.type == 5)
+   {
+      s->av1_hdr_scan_need = obu.size;
+      if (begin + next > s->input_avail)
+      {
+         s->waiting = RMP4_VIDEO_WAIT_INPUT;
+         return 0;
+      }
+      if (rav1_hdr_metadata_obu(&s->av1_hdr_scanned, &obu) < 0) return -1;
+   }
+   s->av1_hdr_scan_offset = next;
+   s->av1_hdr_scan_need = 0;
+   return 0;
+}
+
+/* One resident OBU per call; 2 yields a new byte frontier to the feeder. */
+static int rmp4_video_av1_probe_hdr(rmp4_video_stream_t *s)
+{
+   rmp4_packet packet;
+   rav1_obu_t obu;
+   int ret;
+   if (!s->av1_hdr_probe_started)
+   {
+      rmp4_video_stream_rewind(s);
+      if (!s->av1) return -1;
+      s->av1_hdr_initial = s->av1->hdr;
+      s->av1_hdr_probe_sequence = s->av1->sequence;
+      s->av1_hdr_probe_offset = 0;
+      s->av1_hdr_probe_sample = 0;
+      s->av1_hdr_probe_started = 1;
+      s->seek_state = 4;
+      if (!rmp4_select_track_sample(s->demux, s->track, 0)) return -1;
+      return 2;
+   }
+   /* Re-reading the selected sample checks its current resident bound. */
+   if (!rmp4_select_track_sample(s->demux, s->track, s->av1_hdr_probe_sample))
+      return -1;
+   if (!s->pending) s->pending_floor = rmp4_consumed(s->demux);
+   ret = rmp4_read_packet(s->demux, &packet);
+   if (ret == RMP4_READ_AGAIN)
+   {
+      s->waiting = RMP4_VIDEO_WAIT_INPUT;
+      return 0;
+   }
+   if (ret != 1 || packet.track != s->track) return -1;
+   s->pending_packet = packet;
+   s->pending = 1;
+   ret = rav1_obu_next(&obu, packet.data, packet.size,
+         &s->av1_hdr_probe_offset, true);
+   if (ret < 0) return -1;
+   if (!ret)
+   {
+      s->pending = 0;
+      s->av1_hdr_probe_offset = 0;
+      s->av1_hdr_probe_sample++;
+      if (!rmp4_select_track_sample(s->demux, s->track, s->av1_hdr_probe_sample))
+         return -1;
+      return 2;
+   }
+   if (obu.temporal_id || obu.spatial_id) return -1;
+   if (obu.type == 1)
+   {
+      if (!rav1_sequence_parse(&s->av1_hdr_probe_sequence,
+               obu.payload, obu.payload_size)) return -1;
+   }
+   else if (obu.type == 5)
+   {
+      if (rav1_hdr_metadata_obu(&s->av1_hdr_initial, &obu) < 0) return -1;
+   }
+   else if (obu.type == 3 || obu.type == 6)
+   {
+      rav1_frame_prefix_t frame;
+      rav1_bits_t bits;
+      bits.data = obu.payload;
+      bits.size = obu.payload_size;
+      bits.byte = 0;
+      bits.bit = bits.failed = 0;
+      if (!rav1_frame_prefix_parse(&frame, &bits, &s->av1_hdr_probe_sequence,
+               0, 0, obu.type == 6)) return -1;
+      if (frame.show_existing || frame.show_frame)
+      {
+         s->av1_hdr_initial_set = 1;
+         s->pending = 0;
+         s->av1_hdr_probe_started = 0;
+         return 1;
+      }
+   }
+   return 0;
+}
+#endif
+
+int rmp4_video_stream_seek_begin_ns(rmp4_video_stream_t *s, int64_t ns)
+{
+   int lo = 0, hi;
+   if (!s || s->ts_count <= 0)
+      return 0;
+   s->completed = 0;
+   if (ns < 0) ns = 0;
+   hi = s->ts_count;
+   while (lo < hi)
+   {
+      int mid = lo + (hi - lo) / 2;
+      if (s->ts[mid] <= ns)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   s->seek_target = lo ? lo - 1 : 0;
+   s->seek_scan = s->seek_target;
+   s->seek_state = 1;
+#ifdef HAVE_RAV1
+   s->av1_hdr_probe_started = 0;
+   if (s->codec == RMP4_CODEC_AV1 && !s->av1_hdr_initial_set)
+      s->seek_state = 4;
+#endif
+   s->waiting = RMP4_VIDEO_WAIT_NONE;
+   return 1;
+}
+
+int rmp4_video_stream_seek_step(rmp4_video_stream_t *s, int64_t *position_us)
+{
+   if (position_us) *position_us = 0;
+   if (!s || !s->seek_state)
+      return -1;
+#ifdef HAVE_RAV1
+   if (s->seek_state == 5)
+   {
+      int64_t started = cpu_features_get_time_usec();
+      unsigned budget = 32;
+      s->waiting = RMP4_VIDEO_WAIT_NONE;
+      do
+      {
+         int ret;
+         if (s->av1_hdr_scan_sample >= (uint32_t)s->seek_scan)
+         {
+            s->seek_state = 1;
+            return 0;
+         }
+         ret = rmp4_video_av1_scan_hdr(s);
+         if (ret < 0) goto failed;
+         if (ret == 2 || s->waiting) return 0;
+         if (cpu_features_get_time_usec() - started >= 4000) break;
+      } while (--budget);
+      return 0;
+   }
+   if (s->seek_state == 4)
+   {
+      int64_t started = cpu_features_get_time_usec();
+      unsigned budget = 32;
+      s->waiting = RMP4_VIDEO_WAIT_NONE;
+      do
+      {
+         int ret = rmp4_video_av1_probe_hdr(s);
+         if (ret < 0) goto failed;
+         if (ret == 2) return 0;
+         if (ret == 1)
+         {
+            s->seek_state = 1;
+            return 0;
+         }
+         if (s->waiting || cpu_features_get_time_usec() - started >= 4000)
+            break;
+      } while (--budget);
+      return 0;
+   }
+#endif
+   if (s->seek_state == 1)
+   {
+      uint32_t count = 0;
+      const int64_t *pts = rmp4_track_pts(s->demux, s->track, &count);
+      unsigned budget = 256;
+      if (!pts || (uint32_t)s->seek_scan >= count)
+         goto failed;
+      while (budget--)
+      {
+         int key = rmp4_track_sample_key(s->demux, s->track,
+               (uint32_t)s->seek_scan);
+         if (key < 0)
+            goto failed;
+         if (key && pts[s->seek_scan] <= s->ts[s->seek_target])
+         {
+            int lo = 0, hi = s->ts_count;
+            int sample = s->seek_scan;
+            int64_t start_ns = pts[sample];
+#ifdef HAVE_RAV1
+            if (s->codec == RMP4_CODEC_AV1
+                  && s->av1_hdr_scan_sample < (uint32_t)sample)
+            {
+               s->pending = 0;
+               s->seek_state = 5;
+               if (!rmp4_select_track_sample(s->demux, s->track,
+                        s->av1_hdr_scan_sample)) goto failed;
+               return 0;
+            }
+#endif
+            rmp4_video_stream_rewind(s);
+#ifdef HAVE_RAV1
+            if (s->av1)
+            {
+               s->av1_decode_sample = (uint32_t)sample;
+               s->av1->hdr = *rmp4_video_av1_hdr_at(s, (uint32_t)sample);
+            }
+#endif
+#ifdef HAVE_RVP9
+            s->vp9_sample = (uint32_t)sample;
+#endif
+            if (!rmp4_select_track_sample(s->demux, s->track,
+                     (uint32_t)sample))
+               goto failed;
+            while (lo < hi)
+            {
+               int mid = lo + (hi - lo) / 2;
+               if (s->ts[mid] < start_ns) lo = mid + 1;
+               else hi = mid;
+            }
+            s->disp_idx = lo;
+            s->h265_decode_sample = (uint32_t)sample;
+            s->seek_state = 2;
+            return 0;
+         }
+         if (!s->seek_scan)
+            goto failed;
+         s->seek_scan--;
+      }
+      return 0;
+   }
+   if (s->seek_state == 2 && s->disp_idx < s->seek_target)
+   {
+      int r;
+      unsigned budget = 1;
+#ifdef HAVE_RAV1
+      int64_t started = 0;
+      if (s->codec == RMP4_CODEC_AV1)
+      {
+         budget = 32;
+         started = cpu_features_get_time_usec();
+      }
+#endif
+      do
+      {
+         s->waiting = RMP4_VIDEO_WAIT_NONE;
+         r = rmp4_video_stream_step(s, NULL, 1);
+         if (r < 0)
+            goto failed;
+         if (r == 1)
+         {
+            rmp4_video_hwf_drop(s);
+            s->rndr_kind = 0;
+         }
+         if (r == 2 || s->disp_idx >= s->seek_target)
+            break;
+#ifdef HAVE_RAV1
+         if (s->codec == RMP4_CODEC_AV1 &&
+               cpu_features_get_time_usec() - started >= 4000)
+            break;
+#endif
+      } while (--budget);
+      if (s->disp_idx < s->seek_target)
+         return 0;
+   }
+   if (s->disp_idx >= s->ts_count)
+      goto failed;
+   if (s->seek_state != 3)
+      s->seek_position_us = s->ts[s->disp_idx] / 1000;
+   s->seek_state = 3;
+   s->waiting = RMP4_VIDEO_WAIT_NONE;
+   if (position_us) *position_us = s->seek_position_us;
+   return 1;
+failed:
+#ifdef HAVE_RAV1
+   if (s->seek_state == 4 || s->seek_state == 5)
+   {
+      if (s->seek_state == 5)
+      {
+         s->av1_hdr_scan_offset = s->av1_hdr_scan_need = 0;
+         s->av1_hdr_scanned = *rmp4_video_av1_hdr_at(s, s->av1_hdr_scan_sample);
+      }
+      s->pending = s->av1_hdr_probe_started = 0;
+      if (s->av1) s->av1->error = -1;
+   }
+#endif
+   s->seek_state = 0;
+   return -1;
 }
 
 int64_t rmp4_video_stream_seek_frame(rmp4_video_stream_t *s, int frame)
@@ -1937,6 +3343,7 @@ int64_t rmp4_video_stream_seek_frame(rmp4_video_stream_t *s, int frame)
       n++;
    }
    s->disp_idx = kf;
+   s->h265_decode_sample = (uint32_t)kf;
    while (s->disp_idx < tidx)
       if (rmp4_video_stream_discard(s, NULL) != 1)
          break;
@@ -1946,6 +3353,40 @@ int64_t rmp4_video_stream_seek_frame(rmp4_video_stream_t *s, int frame)
     * converted, and none of them is renderable now. */
    s->rndr_kind = 0;
    return s->disp_idx < s->ts_count ? s->ts[s->disp_idx] / 1000000 : 0;
+}
+
+int64_t rmp4_video_stream_seek_movie_ms(rmp4_video_stream_t *s, int64_t ms)
+{
+   const int64_t maximum = (int64_t)((~(uint64_t)0) >> 1);
+   int64_t target, time, last;
+   int lo = 0, hi;
+   if (!s || s->ts_count <= 0)
+      return -1;
+   if (ms < 0)
+      ms = 0;
+   target = ms > (maximum - 999999) / 1000000
+      ? maximum : ms * 1000000 + 999999;
+   hi = s->ts_count;
+   while (lo < hi)
+   {
+      int mid = lo + (hi - lo) / 2;
+      time = rmp4_video_stream_movie_time_ns(s, mid);
+      if (time < 0)
+         return -1;
+      if (time <= target)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (rmp4_video_stream_seek_frame(s, lo ? lo - 1 : 0) < 0)
+      return -1;
+   time = rmp4_video_stream_movie_time_ns(s, s->disp_idx);
+   last = rmp4_video_stream_movie_time_ns(s, s->ts_count - 1);
+   if (time < 0 || last < 0)
+      return -1;
+   if (target < time || target > last)
+      time = target;
+   return time / 1000000;
 }
 
 int64_t rmp4_video_stream_seek_ms(rmp4_video_stream_t *s, int64_t ms)
@@ -2074,7 +3515,6 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
    rmp4_video_stream_t *s;
    const uint32_t *frame;
    uint32_t *out;
-   size_t n;
    int r;
    int duration_ms = 0;
 
@@ -2129,6 +3569,7 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
          free(mp4->still_fp16);
          mp4->still_fp16 = NULL;
          if (     mp4->want_fp16
+               && mp4->stream->width <= SIZE_MAX / 8 / mp4->stream->height
                && rmp4_video_stream_is_hdr(mp4->stream)
                && (mp4->still_fp16 = (uint16_t*)malloc(
                      (size_t)mp4->stream->width
@@ -2174,17 +3615,13 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
    }
    else
    {
-      n = (size_t)s->width * s->height;
-      if (!(out = (uint32_t*)malloc(n * sizeof(uint32_t))))
+      /* Hand the renderer's canvas to the image owner. Playback either
+       * renders into a caller's slot or allocates a new canvas; it must
+       * never overwrite or free the still after this transfer. */
+      if (!frame || frame != s->frame)
          goto fail;
-
-      /* The canvas is already in the caller's channel order: 10-bit
-       * output is packed XRGB2101010, and the 8-bit blit emitted ARGB
-       * or ABGR words per supports_rgba (set at the scan/decode
-       * transition above), so the copy is verbatim in every case - the
-       * per-pixel R/B swizzle this replaced was a full extra pass over
-       * the frame. */
-      memcpy(out, frame, n * sizeof(uint32_t));
+      out = s->frame;
+      s->frame = NULL;
    }
 
    if (width)

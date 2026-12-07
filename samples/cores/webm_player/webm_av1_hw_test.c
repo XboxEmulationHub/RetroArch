@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <formats/rav1_hw.h>
+/* The whole MP4 writer: the WebM fixture alone takes only its byte helpers */
+#include "../../../libretro-common/samples/formats/av1/rav1_mp4_fixture.h"
 #include "../../../libretro-common/samples/formats/av1/rav1_webm_fixture.h"
 #include "../../../cores/libretro-media/media_core.c"
 
@@ -9,6 +11,7 @@ static unsigned taken, stopped, ticks, ready, sink_busy, decode_busy,
 static video_hw_frame_t held, retry;
 static const char *fixture_path;
 static unsigned container;
+static unsigned first_display;
 static uint64_t pcm_frames, pcm_nonzero;
 static uint32_t pcm_hash;
 #define CHECK(c)                                                               \
@@ -111,7 +114,9 @@ static void close_backend(rav1_hw_ops_t *ops)
    closed++;
    release((mock_t *)ops->decoder);
 }
-static const rav1_hw_backend_t backend = {NULL, open_backend, close_backend};
+static const rav1_hw_backend_t backend = {
+   NULL, open_backend, close_backend, false, NULL, NULL
+};
 
 static bool sink(void *user, const video_hw_frame_t *frame)
 {
@@ -132,6 +137,8 @@ static bool sink(void *user, const video_hw_frame_t *frame)
    if (held.image)
       video_hw_frame_abandon(&held);
    held = *frame;
+   if (!first_display)
+      first_display = (unsigned)media_player.vshown;
    taken++;
    return true;
 }
@@ -219,12 +226,12 @@ static void unload(void)
 static void test_container(void)
 {
    FILE *file;
-   unsigned i, before, accepted;
+   unsigned i, before, accepted, delivered;
    uint8_t state[40];
    if (container)
       make_webm(container == 2, 1, 1, 0);
    else
-      make_mp4(1);
+      make_mp4_clip(1, 0);
    file = fopen(fixture_path, "wb");
    if (!file)
    {
@@ -258,16 +265,20 @@ static void test_container(void)
    }
    rav1_set_hw_backend(&backend);
    ready = 1;
+   first_display = 0;
    decode_busy = output_busy = sink_busy = 2;
    for (i = 0; i < 32 && !stopped; i++)
    {
       accepted = decoded;
+      delivered = taken;
       before = media_player.hw_frame.image != 0;
       retro_run();
-      if (before)
+      if (before && delivered == taken)
          CHECK(accepted == decoded);
    }
    CHECK(stopped && taken && ticks && !media_player.hw_frame.image);
+   if (!container)
+      CHECK(first_display == 1);
    unload();
    before = taken;
    if (!load())

@@ -15,9 +15,7 @@ SOURCES_C := \
 	sink_rate_test.c \
 	../../../audio/audio_upmix.c \
 	../../../audio/audio_stretch.c \
-	../../../audio/audio_pipeline_stretch.c \
 	../../../audio/audio_speed_lpf.c \
-	../../../audio/audio_binaural.c \
 	stubs_retroarch.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
@@ -72,6 +70,10 @@ all: $(TARGET)
 $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 	@mkdir -p $(@D)
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -c -o$@ $<
+
+# The test includes the driver whole: an edit to it is an edit to the
+# test, which make would not otherwise see.
+sink_rate_test.o: $(CORE_DIR)/audio/audio_driver.c $(CORE_DIR)/audio/audio_driver.h
 
 $(TARGET): $(OBJS)
 	$(CC) -o$@ $(OBJS) $(LDFLAGS)

@@ -201,8 +201,11 @@ bool video_driver_get_viewport_info(void *vp) { (void)vp; return false; }
 typedef struct { char pad[65536]; } gt_blob_t;
 static gt_blob_t gt_blob;
 void *config_get_ptr(void)        { return &gt_blob; }
-void *disp_get_ptr(void)          { return &gt_blob; }
+/* The turn lane points this at a display with a driver */
+void *gt_disp;
+void *disp_get_ptr(void)          { return gt_disp ? gt_disp : &gt_blob; }
 void *menu_state_get_ptr(void)    { return &gt_blob; }
+int menu_driver_media_startup_token(void) { return 0; }
 void *runloop_state_get_ptr(void) { return &gt_blob; }
 void *video_state_get_ptr(void)   { return &gt_blob; }
 /* Lane 15 sets these: a content switch and a loaded content */
@@ -211,6 +214,9 @@ int  gt_content_loaded;
 bool runloop_is_content_switching(void) { return gt_content_switching != 0; }
 bool runloop_content_loaded(void)       { return gt_content_loaded    != 0; }
 void dir_set(int t, const char *p) { (void)t; (void)p; }
+/* The configured savestate folder the state preview starts from */
+static char gt_dir_savestate[1];
+char *dir_get_ptr(int t) { (void)t; return gt_dir_savestate; }
 void runloop_path_set_redirect(void *a, const char *b, const char *c)
 { (void)a; (void)b; (void)c; }
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
@@ -277,13 +283,24 @@ bool task_push_image_load_ex(const char *a, unsigned b, unsigned c,
  * gfx_display.h to name them drags in a video_driver.h that conflicts
  * with those declarations; C linkage does not carry parameter types,
  * so the symbol matches what gfx_thumbnail.c calls either way. */
+bool gfx_display_draw_media_shader(void *ctx,
+      void *userdata, uintptr_t texture, unsigned source_dims,
+      unsigned video_dims, unsigned pos, unsigned dims)
+{
+   (void)ctx; (void)userdata; (void)texture; (void)source_dims;
+   (void)video_dims; (void)pos; (void)dims;
+   return false;
+}
+
+/* The turn lane reads each draw through this */
+void (*gt_draw_hook)(void *dispctx, void *draw, void *data,
+      unsigned video_dims);
 void gfx_display_draw(void *dispctx, void *draw, void *data,
       unsigned video_dims)
 {
-   unsigned video_width  = VIDEO_SCALE_W(video_dims);
-   unsigned video_height = VIDEO_SCALE_H(video_dims);
- (void)dispctx; (void)draw; (void)data;
-  (void)video_width; (void)video_height; }
+   if (gt_draw_hook)
+      gt_draw_hook(dispctx, draw, data, video_dims);
+}
 
 /* Blending goes through gfx_display now, on the same terms as the
  * draw above: void* for the same reason, and nothing to do here. */
@@ -470,3 +487,6 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
    (void)pitch;
    return false;
 }
+
+bool playlist_thumbnail_match_with_filename(void *playlist)
+{ (void)playlist; return false; }

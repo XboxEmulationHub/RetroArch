@@ -30,6 +30,14 @@ KDE_CODE := kde-output-device-v2-protocol.c kde-output-management-v2-protocol.c
 WLR_XML  := $(REPO_ROOT)/deps/wayland-protocols/wlr
 WLR_HDRS := $(REPO_ROOT)/gfx/common/wayland/wlr-output-management-unstable-v1.h
 WLR_CODE := wlr-output-management-unstable-v1-protocol.c
+# ...and its server side, for the test compositor's output manager
+WLR_SRV  := wlr-output-management-unstable-v1-server-protocol.h
+# xdg-output, for each output's logical size
+XDG_XML  := $(REPO_ROOT)/deps/wayland-protocols/unstable/xdg-output
+XDG_HDRS := $(REPO_ROOT)/gfx/common/wayland/xdg-output-unstable-v1.h
+XDG_CODE := xdg-output-unstable-v1-protocol.c
+# ...and its server side, for the test compositor's output
+XDG_SRV  := xdg-output-unstable-v1-server-protocol.h
 SOURCES := wayland_drm_lease_test.c \
            drm-lease-v1-protocol.c \
            $(REPO_ROOT)/gfx/display_servers/dispserv_wl.c \
@@ -40,6 +48,7 @@ SOURCES := wayland_drm_lease_test.c \
            kde-output-management-v2-protocol.c \
            $(REPO_ROOT)/gfx/common/wayland_wlr_output.c \
            wlr-output-management-unstable-v1-protocol.c \
+           xdg-output-unstable-v1-protocol.c \
            $(LRC)/rthreads/rthreads.c \
            $(LRC)/compat/compat_strl.c
 
@@ -50,7 +59,7 @@ CFLAGS  += -Wall -std=gnu99 -g1 -O0 \
            -I$(LRC)/include \
            $(shell pkg-config --cflags wayland-client wayland-server)
 
-LDFLAGS += $(shell pkg-config --libs wayland-client wayland-server) -lpthread
+LDFLAGS += $(shell pkg-config --libs wayland-client wayland-server) -lpthread -lm
 
 OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 
@@ -94,7 +103,15 @@ $(REPO_ROOT)/gfx/common/wayland/wlr-%.h: $(WLR_XML)/wlr-%.xml
 	wayland-scanner client-header $< $@
 wlr-%-protocol.c: $(WLR_XML)/wlr-%.xml
 	wayland-scanner private-code $< $@
-$(OBJS): $(KDE_HDRS) $(WLR_HDRS)
+wlr-%-server-protocol.h: $(WLR_XML)/wlr-%.xml
+	wayland-scanner server-header $< $@
+$(REPO_ROOT)/gfx/common/wayland/xdg-%.h: $(XDG_XML)/xdg-%.xml
+	wayland-scanner client-header $< $@
+xdg-%-protocol.c: $(XDG_XML)/xdg-%.xml
+	wayland-scanner private-code $< $@
+xdg-%-server-protocol.h: $(XDG_XML)/xdg-%.xml
+	wayland-scanner server-header $< $@
+$(OBJS): $(KDE_HDRS) $(WLR_HDRS) $(WLR_SRV) $(XDG_HDRS) $(XDG_SRV)
 
 $(TARGET): $(OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -104,6 +121,6 @@ check: $(TARGET)
 
 clean:
 	rm -rf $(SAMPLE_OBJDIR)
-	rm -f $(TARGET) $(OBJS) $(GENERATED) $(KDE_CODE) $(WLR_CODE)
+	rm -f $(TARGET) $(OBJS) $(GENERATED) $(KDE_CODE) $(WLR_CODE) $(WLR_SRV) $(XDG_CODE) $(XDG_SRV)
 
 .PHONY: all check clean

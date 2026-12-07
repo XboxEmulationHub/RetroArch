@@ -3,10 +3,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gfx/drivers_shader/slang_process.h"
+#include "gfx/drivers_shader/slang_blob.h"
 
 static unsigned failures;
 static const char vertex[] =
    "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n";
+
+/* Compiles one stage with rslc and hands the blob to the output, as
+ * slang_process.c does. */
+static bool compile_into(glslang_output *output, bool fragment, const char *src)
+{
+   struct slang_blob *blob = NULL;
+   char              *text = NULL;
+   if (!slang_compile_builtin(src, fragment, NULL, &blob, &text))
+      return false;
+   glslang_output_set_blob(output, fragment, blob);
+   return fragment ? output->fragment != NULL : output->vertex != NULL;
+}
 
 static void probe(const char *label, const char *declarations,
       const char *expression, bool needs)
@@ -23,10 +36,8 @@ static void probe(const char *label, const char *declarations,
    snprintf(source, sizeof(source),
          "#version 450\n%s\nlayout(location = 0) out vec4 Color;\n"
          "void main() { Color = %s; }\n", declarations, expression);
-   ok = glslang_compile_spirv(vertex, GLSLANG_COMPILE_STAGE_VERTEX,
-            &output.vertex, &output.vertex_len)
-      && glslang_compile_spirv(source, GLSLANG_COMPILE_STAGE_FRAGMENT,
-            &output.fragment, &output.fragment_len)
+   ok = compile_into(&output, false, vertex)
+      && compile_into(&output, true, source)
       && slang_last_pass_feedback(&state, &output);
    if (!ok || state.needs_target != needs)
    {
@@ -36,8 +47,7 @@ static void probe(const char *label, const char *declarations,
    }
    else
       printf("      compiled %-43s %s\n", label, needs ? "target" : "direct");
-   free(output.vertex);
-   free(output.fragment);
+   glslang_output_free(&output);
 }
 
 unsigned test_compiled_feedback(void)
@@ -53,6 +63,9 @@ unsigned test_compiled_feedback(void)
    probe("uncalled function", "layout(set=0,binding=1) uniform sampler2D FinalFeedback;"
          "vec4 unused_function() { return texture(FinalFeedback, vec2(0.5)); }",
          "vec4(1.0)", false);
+   probe("sampler handed to a called function", "layout(set=0,binding=1) uniform sampler2D FinalFeedback;"
+         "vec4 at(sampler2D s) { return texture(s, vec2(0.5)); }",
+         "at(FinalFeedback)", true);
    probe("unused macro", "#define UNUSED FinalFeedback", "vec4(1.0)", false);
    probe("other index", "layout(set=0,binding=1) uniform sampler2D PassFeedback0;",
          "texture(PassFeedback0, vec2(0.5))", false);
@@ -76,36 +89,36 @@ unsigned test_compiled_feedback(void)
    {
       struct glslang_last_pass state;
       glslang_output output;
-      const uint32_t invalid[] = { 0 };
+      uint32_t *bare;
       bool ok;
       memset(&state, 0, sizeof(state));
       memset(&output, 0, sizeof(output));
       state.index = 1;
       state.inspect_feedback = true;
       strcpy(state.name, "Final");
-      ok = glslang_compile_spirv("#version 450\n"
+      ok = compile_into(&output, false, "#version 450\n"
             "layout(push_constant) uniform Params { vec4 FinalFeedbackSize; } p;"
-            "void main() { gl_Position = p.FinalFeedbackSize; }",
-            GLSLANG_COMPILE_STAGE_VERTEX, &output.vertex, &output.vertex_len)
-         && glslang_compile_spirv("#version 450\n"
-            "layout(location=0) out vec4 Color; void main() { Color=vec4(1.0); }",
-            GLSLANG_COMPILE_STAGE_FRAGMENT, &output.fragment, &output.fragment_len)
+            "void main() { gl_Position = p.FinalFeedbackSize; }")
+         && compile_into(&output, true, "#version 450\n"
+            "layout(location=0) out vec4 Color; void main() { Color=vec4(1.0); }")
          && slang_last_pass_feedback(&state, &output);
       if (!ok || !state.needs_target)
       {
          printf("FAIL vertex-stage feedback size\n");
          failures++;
       }
-      free(output.vertex);
       state.needs_target = false;
-      output.vertex = (uint32_t*)invalid;
-      output.vertex_len = 1;
-      if (slang_last_pass_feedback(&state, &output))
+      /* a vertex stage without tables in place of the real one: nothing
+       * says what it reads, so it keeps the target */
+      if ((bare = (uint32_t*)calloc(1, sizeof(*bare))))
+         glslang_output_set_blob(&output, false, slang_blob_adopt_words(bare, 1));
+      if (!bare || !slang_last_pass_feedback(&state, &output)
+            || !state.needs_target)
       {
-         printf("FAIL malformed SPIR-V must refuse analysis\n");
+         printf("FAIL a stage without tables must keep the target\n");
          failures++;
       }
-      free(output.fragment);
+      glslang_output_free(&output);
    }
    return failures;
 }

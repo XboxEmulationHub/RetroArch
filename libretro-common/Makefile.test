@@ -8,7 +8,24 @@ OBJDIR = ../obj-unix
 LIBCHECK_CFLAGS ?= $(shell pkg-config --cflags check 2>/dev/null)
 LIBCHECK_LIBS   ?= $(shell pkg-config --libs check 2>/dev/null || echo -lcheck)
 
-TEST_UNIT_CFLAGS = $(CFLAGS) -Iinclude $(LDFLAGS) $(LIBCHECK_CFLAGS) -Werror -Wdeclaration-after-statement -fsanitize=address -fsanitize=undefined -ftest-coverage -fprofile-arcs -ggdb
+# Each suite's coverage, collected with lcov. COVERAGE=0 builds and runs
+# the suites without it, for a run where nothing reads it, which saves
+# instrumenting every compile and an lcov pass over the tree per suite.
+COVERAGE ?= 1
+ifeq ($(COVERAGE),1)
+COVERAGE_CFLAGS = -ftest-coverage -fprofile-arcs
+LCOV            = lcov
+GENHTML         = genhtml
+else
+COVERAGE_CFLAGS =
+LCOV            = :
+GENHTML         = :
+endif
+
+RJSON_OOM_TEST_SRC = test/formats/rjson_oom_test.c string/rstrtod.c -lm
+RJSON_LENT_TEST_SRC = test/formats/rjson_lent_test.c formats/json/rjson.c string/rstrtod.c compat/compat_posix_string.c -lm
+
+TEST_UNIT_CFLAGS = $(CFLAGS) -Iinclude $(LDFLAGS) $(LIBCHECK_CFLAGS) -Werror -Wdeclaration-after-statement -fsanitize=address -fsanitize=undefined $(COVERAGE_CFLAGS) -ggdb
 
 TEST_GENERIC_QUEUE = test/queues/test_generic_queue
 TEST_GENERIC_QUEUE_SRC = test/queues/test_generic_queue.c queues/generic_queue.c
@@ -57,7 +74,8 @@ TEST_CRYPTO_LRC_SRC = crypto/crypto.c crypto/kdf.c crypto/pk.c crypto/x509.c uti
 # Known-answer tests for every primitive (FIPS 197, RFC 4493, the GCM
 # spec vectors, RFC 8439, RFC 4231, RFC 5869, PBKDF2, FIPS 180-4), the
 # DRBG and the platform entropy source, and the public-key side (bignum,
-# RSA PKCS#1 v1.5 verify, P-256 ECDH / ECDSA) against reference vectors.
+# RSA PKCS#1 v1.5 sign and verify, P-256 ECDH / ECDSA, B-233 against
+# RFC 6979) against reference vectors.
 TEST_CRYPTO = test/crypto/test_crypto
 TEST_CRYPTO_SRC = test/crypto/test_crypto.c $(TEST_CRYPTO_LRC_SRC) \
 		hash/lrc_hash.c encodings/encoding_base64.c \
@@ -457,54 +475,76 @@ darwin-floor-check:
 
 unit-tests:
 	# Build and execute tests in order, to avoid coverage file collision
+	$(CC) $(TEST_UNIT_CFLAGS) test/formats/rxml_oom_test.c -o test/formats/rxml_oom_test
+	test/formats/rxml_oom_test
+	$(CC) $(TEST_UNIT_CFLAGS) test/formats/rxml_write_test.c -o test/formats/rxml_write_test
+	test/formats/rxml_write_test
+	$(CC) $(TEST_UNIT_CFLAGS) $(RJSON_OOM_TEST_SRC) -o test/formats/rjson_oom_test
+	test/formats/rjson_oom_test
+	$(CC) $(TEST_UNIT_CFLAGS) $(RJSON_LENT_TEST_SRC) -o test/formats/rjson_lent_test
+	test/formats/rjson_lent_test
+	# gcc's UBSan does not flag arithmetic on a NULL pointer; clang's does,
+	# and that is the defect this test locks.  Skipped where clang cannot
+	# link a sanitized program; REQUIRE_CLANG_UBSAN=1 makes that an error.
+	@if printf 'int main(void){return 0;}\n' | clang -x c -fsanitize=address,undefined \
+	      - -o test/formats/rjson_oom_test_clang >/dev/null 2>&1; then \
+	   clang -Iinclude -Werror -Wdeclaration-after-statement \
+	      -fsanitize=address,undefined -fno-sanitize-recover=undefined -ggdb \
+	      $(RJSON_OOM_TEST_SRC) -o test/formats/rjson_oom_test_clang && \
+	   test/formats/rjson_oom_test_clang || exit 1; \
+	 elif [ "$(REQUIRE_CLANG_UBSAN)" = 1 ]; then \
+	   echo "rjson_oom_test: clang cannot link -fsanitize=address,undefined"; exit 1; \
+	 else \
+	   echo "skipping rjson_oom_test under clang: no clang with sanitizer runtimes"; \
+	 fi
 	# string
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_STDSTRING_SRC) $(LIBCHECK_LIBS) -o $(TEST_STDSTRING)
 	$(TEST_STDSTRING)
-	lcov -c -d . -o `dirname $(TEST_STDSTRING)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_STDSTRING)`/coverage.info
 	# utils
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_UTILS_SRC) $(LIBCHECK_LIBS) -o $(TEST_UTILS)
 	$(TEST_UTILS)
-	lcov -c -d . -o `dirname $(TEST_UTILS)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_UTILS)`/coverage.info
 	# utils
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_HASH_SRC) $(LIBCHECK_LIBS) -o $(TEST_HASH)
 	$(TEST_HASH)
-	lcov -c -d . -o `dirname $(TEST_HASH)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_HASH)`/coverage.info
 	# crypto
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_CRYPTO_SRC) $(LIBCHECK_LIBS) -o $(TEST_CRYPTO)
 	$(TEST_CRYPTO)
-	lcov -c -d . -o `dirname $(TEST_CRYPTO)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_CRYPTO)`/coverage.info
 	# keychain
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_KEYCHAIN_SRC) $(LIBCHECK_LIBS) -o $(TEST_KEYCHAIN)
 	$(TEST_KEYCHAIN)
-	lcov -c -d . -o `dirname $(TEST_KEYCHAIN)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_KEYCHAIN)`/coverage.info
 	# list
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_LINKED_LIST_SRC) $(LIBCHECK_LIBS) -o $(TEST_LINKED_LIST)
 	$(TEST_LINKED_LIST)
-	lcov -c -d . -o `dirname $(TEST_LINKED_LIST)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_LINKED_LIST)`/coverage.info
 	# file list
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_FILE_LIST_SRC) $(LIBCHECK_LIBS) -o $(TEST_FILE_LIST)
 	$(TEST_FILE_LIST)
-	lcov -c -d . -o `dirname $(TEST_FILE_LIST)`/file_list_coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_FILE_LIST)`/file_list_coverage.info
 	# strl
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_STRL_SRC) $(LIBCHECK_LIBS) -o $(TEST_STRL)
 	$(TEST_STRL)
-	lcov -c -d . -o `dirname $(TEST_STRL)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_STRL)`/coverage.info
 	# menu_str
 	$(CC) $(TEST_UNIT_CFLAGS) -I.. $(TEST_MENU_STR_SRC) $(LIBCHECK_LIBS) -o $(TEST_MENU_STR)
 	$(TEST_MENU_STR)
-	lcov -c -d . -o `dirname $(TEST_MENU_STR)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_MENU_STR)`/coverage.info
 	# mempool
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_MEMPOOL_SRC) $(LIBCHECK_LIBS) -o $(TEST_MEMPOOL)
 	$(TEST_MEMPOOL)
-	lcov -c -d . -o `dirname $(TEST_MEMPOOL)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_MEMPOOL)`/coverage.info
 	# queue
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_GENERIC_QUEUE_SRC) $(LIBCHECK_LIBS) -o $(TEST_GENERIC_QUEUE)
 	$(TEST_GENERIC_QUEUE)
-	lcov -c -d . -o `dirname $(TEST_GENERIC_QUEUE)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_GENERIC_QUEUE)`/coverage.info
 	# rpng
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_RPNG_SRC) $(TEST_RPNG_LIBS) $(LIBCHECK_LIBS) -o $(TEST_RPNG)
 	$(TEST_RPNG)
-	lcov -c -d . -o `dirname $(TEST_RPNG)`/coverage.info
+	$(LCOV) -c -d . -o `dirname $(TEST_RPNG)`/coverage.info
 	# rwav
 	$(CC) $(TEST_UNIT_CFLAGS) $(TEST_RWAV_SRC) $(LIBCHECK_LIBS) -o $(TEST_RWAV)
 	$(TEST_RWAV)
@@ -550,7 +590,9 @@ QEMU_MIPSEL ?= qemu-mipsel
 # TSan: a table built on first use or a cached CPU-feature check is a
 # reported race here on any runner, where a network test sees it only
 # when two connections happen to start together on two cores. Then the
-# x509 trust store, walked while it is replaced, under TSan and ASan.
+# x509 trust store, walked while it is replaced, the TLS session cache,
+# read while it is rewritten, and the curve constants, first used from
+# several threads, under TSan and ASan.
 crypto-tsan-check:
 	$(CC) -O1 -g -fsanitize=thread -Iinclude test/crypto/crypto_threads_test.c \
 	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) -lpthread -lm \
@@ -566,7 +608,50 @@ crypto-tsan-check:
 	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
 	   -o test/crypto/x509_store_threads_test
 	test/crypto/x509_store_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DX509_TEST_HOLD_LANE -Iinclude \
+	   test/crypto/x509_store_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c crypto/x509.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c \
+	   -lpthread -lm -o test/crypto/x509_store_threads_test
+	test/crypto/x509_store_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DX509_TEST_HOLD_LANE -DX509_STORE_TEST_FLAG -Iinclude \
+	   test/crypto/x509_store_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c crypto/x509.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c \
+	   -lpthread -lm -o test/crypto/x509_store_threads_test
+	test/crypto/x509_store_threads_test
 	rm -f test/crypto/x509_store_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -fsanitize=thread -DHAVE_THREADS -Iinclude test/net/tls_cache_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
+	   -o test/net/tls_cache_threads_test
+	TSAN_OPTIONS="halt_on_error=1 exitcode=66" test/net/tls_cache_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=all -DHAVE_THREADS \
+	   -Iinclude test/net/tls_cache_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
+	   -o test/net/tls_cache_threads_test
+	test/net/tls_cache_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DTLS_TEST_HOLD_LANE -Iinclude test/net/tls_cache_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
+	   -o test/net/tls_cache_threads_test
+	test/net/tls_cache_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DTLS_TEST_HOLD_LANE -DTLS_CACHE_TEST_FLAG -Iinclude \
+	   test/net/tls_cache_threads_test.c \
+	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
+	   -o test/net/tls_cache_threads_test
+	test/net/tls_cache_threads_test
+	rm -f test/net/tls_cache_threads_test
+	$(CC) -O1 -g -D_GNU_SOURCE -fsanitize=thread -DHAVE_THREADS -Iinclude test/crypto/ec_first_use_test.c \
+	   $(filter-out test/crypto/test_crypto.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c -lpthread -lm \
+	   -o test/crypto/ec_first_use_test
+	TSAN_OPTIONS="halt_on_error=1 exitcode=66" test/crypto/ec_first_use_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DEC_TEST_HOLD_LANE -Iinclude test/crypto/ec_first_use_test.c \
+	   $(filter-out test/crypto/test_crypto.c crypto/pk.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c \
+	   -lpthread -lm -o test/crypto/ec_first_use_test
+	test/crypto/ec_first_use_test
+	$(CC) -O1 -g -D_GNU_SOURCE -DHAVE_THREADS -DEC_TEST_HOLD_LANE -DEC_TEST_WAIT -Iinclude \
+	   test/crypto/ec_first_use_test.c \
+	   $(filter-out test/crypto/test_crypto.c crypto/pk.c,$(TEST_CRYPTO_SRC)) rthreads/rthreads.c \
+	   -lpthread -lm -o test/crypto/ec_first_use_test
+	test/crypto/ec_first_use_test
+	rm -f test/crypto/ec_first_use_test
 
 crypto-mips-check:
 	@if ! command -v $(MIPSEL_CC) >/dev/null 2>&1; then echo "skip: $(MIPSEL_CC) not installed"; exit 0; fi; \
@@ -619,7 +704,12 @@ win32-wine-check:
 	   -lws2_32 -liphlpapi -ladvapi32 -o test/file/test_keychain_win32.exe || exit 1; \
 	$(WINE) test/file/test_keychain_win32.exe || exit 1; \
 	echo "ok:   keychain suite as a Windows binary under Wine"; \
-	rm -f test/crypto/test_crypto_win32.exe test/file/test_keychain_win32.exe
+	$(MINGW_CC) -static -O2 -Iinclude -Wall test/formats/rxml_write_test.c \
+	   -o test/formats/rxml_write_test_win32.exe || exit 1; \
+	$(WINE) test/formats/rxml_write_test_win32.exe || exit 1; \
+	echo "ok:   rxml writer as a Windows binary under Wine"; \
+	rm -f test/crypto/test_crypto_win32.exe test/file/test_keychain_win32.exe \
+	   test/formats/rxml_write_test_win32.exe
 
 # The Windows wait paths under Wine, which no Linux build takes: the
 # eventcount on each of its sleep tiers, then the eventcount's condition
@@ -638,6 +728,9 @@ win32-waits-check:
 	   rthreads/retro_eventcount.c $(WIN32_WAITS_SRC) \
 	   -o /tmp/lrc_ec_win32.exe || exit 1; \
 	$(MINGW_CC) -static -O1 -DHAVE_THREADS -Iinclude -Wall \
+	   samples/rthreads/retro_eventcount_test/win32_spin_test.c \
+	   $(WIN32_WAITS_SRC) -o /tmp/lrc_spin_win32.exe || exit 1; \
+	$(MINGW_CC) -static -O1 -DHAVE_THREADS -Iinclude -Wall \
 	   samples/rthreads/retro_asym_eventcount_test/retro_asym_eventcount_test.c \
 	   rthreads/retro_asym_eventcount.c rthreads/retro_procbarrier.c \
 	   rthreads/retro_eventcount.c $(WIN32_WAITS_SRC) \
@@ -648,6 +741,9 @@ win32-waits-check:
 	   -o /tmp/lrc_tpool_win32.exe || exit 1; \
 	for h in 1 0; do \
 	   for t in alert keyed event none; do \
+	      RETRO_EVENTCOUNT_HIRES=$$h RETRO_EVENTCOUNT_WIN32=$$t \
+	         $(WINE) /tmp/lrc_spin_win32.exe >/tmp/lrc_waits.log 2>&1 \
+	         || { echo "FAIL: eventcount spin, tier $$t, hires $$h"; cat /tmp/lrc_waits.log; exit 1; }; \
 	      RETRO_EVENTCOUNT_HIRES=$$h RETRO_EVENTCOUNT_WIN32=$$t \
 	         $(WINE) /tmp/lrc_ec_win32.exe >/tmp/lrc_waits.log 2>&1 \
 	         || { echo "FAIL: eventcount, tier $$t, hires $$h"; cat /tmp/lrc_waits.log; exit 1; }; \
@@ -661,7 +757,7 @@ win32-waits-check:
 	   done; \
 	   echo "ok:   Windows wait tiers under Wine, hires $$h"; \
 	done; \
-	rm -f /tmp/lrc_ec_win32.exe /tmp/lrc_asym_win32.exe /tmp/lrc_tpool_win32.exe /tmp/lrc_waits.log
+	rm -f /tmp/lrc_ec_win32.exe /tmp/lrc_spin_win32.exe /tmp/lrc_asym_win32.exe /tmp/lrc_tpool_win32.exe /tmp/lrc_waits.log
 
 all: unit-tests console-libc-check darwin-floor-check crypto-aarch64-check crypto-arm-check crypto-mips-check win32-wine-check win32-waits-check
 	# vfs samples: file size, seek and EOF boundaries, mapped and not
@@ -673,7 +769,7 @@ all: unit-tests console-libc-check darwin-floor-check crypto-aarch64-check crypt
 	# the three Windows A/W configurations, two of which nothing else builds
 	$(MAKE) -f Makefile.test win32-configs
 	
-	lcov -o test/coverage.info \
+	$(LCOV) -o test/coverage.info \
 	     -a test/utils/coverage.info \
 	     -a test/crypto/coverage.info \
 	     -a test/file/coverage.info \
@@ -685,7 +781,7 @@ all: unit-tests console-libc-check darwin-floor-check crypto-aarch64-check crypt
 	     -a test/compat/coverage.info \
 	     -a test/queues/coverage.info \
 	     -a test/formats/coverage.info
-	genhtml -o test/coverage/ test/coverage.info
+	$(GENHTML) -o test/coverage/ test/coverage.info
 
 clean:
 	rm -f *.gcda *.gcno

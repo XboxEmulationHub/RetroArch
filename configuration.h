@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include <boolean.h>
+#include <libretro.h>
 #include <retro_common_api.h>
 #include <retro_miscellaneous.h>
 #include <file/config_file.h>
@@ -34,7 +35,7 @@
 #include "led/led_defines.h"
 
 #ifdef HAVE_LAKKA
-#include "lakka.h"
+#include "os/lakka/lakka.h"
 #endif
 
 #include "msg_hash.h"
@@ -163,6 +164,12 @@ typedef struct settings
       unsigned input_keyboard_index[MAX_USERS];
       /* 0 off, 1 the left stick, 2 the right: enum input_aim_stick */
       unsigned input_aim_stick[MAX_USERS];
+      /* 0 off, 1 a touchscreen, 2 a mouse: enum input_touchpad */
+      unsigned input_touchpad[MAX_USERS];
+      /* the RetroPad buttons the touchpad's halves press, in its
+       * Buttons mode */
+      unsigned input_touchpad_left[MAX_USERS];
+      unsigned input_touchpad_right[MAX_USERS];
 
       unsigned input_libretro_device[MAX_USERS];
       unsigned input_analog_dpad_mode[MAX_USERS];
@@ -224,6 +231,7 @@ typedef struct settings
 #endif
       unsigned input_touch_scale;
       unsigned input_hotkey_block_delay;
+      unsigned input_hotkey_tap_delay;
       unsigned input_quit_gamepad_combo;
       unsigned input_menu_toggle_gamepad_combo;
       unsigned input_keyboard_gamepad_mapping_type;
@@ -279,6 +287,15 @@ typedef struct settings
       unsigned video_filter_threads;
       unsigned video_swap_interval;
       unsigned video_driver_pacing;
+      unsigned video_temporal_upscaler;
+      unsigned video_temporal_upscaler_quality;
+      unsigned video_temporal_upscaler_preset;
+      unsigned video_temporal_upscaler_sharpness;
+      unsigned video_dlss_nr_preset;
+      unsigned video_dlss_nr_style;
+      unsigned video_dlss_nr_intensity;
+      unsigned video_dlss_nr_local_structure;
+      unsigned video_dlss_nr_local_tone;
       unsigned video_hard_sync_frames;
       unsigned video_frame_delay;
       unsigned video_scanline_sync_offset;
@@ -290,9 +307,25 @@ typedef struct settings
       unsigned video_rotation;
       unsigned video_stereo_mode;
       unsigned video_screen_layout;
+      unsigned video_split_screens;
+      unsigned video_split_gap;
+#ifdef HAVE_VIDEO_WINDOWS
+      unsigned video_screen_window_pos[RETRO_VIDEO_VIEWS_MAX];
+      unsigned video_screen_window_dims[RETRO_VIDEO_VIEWS_MAX];
+      unsigned video_menu_follows;
+      unsigned video_notifications_window;
+      unsigned video_blank_unused_screens;
+      unsigned video_hdr_display_mode[VIDEO_HDR_DISPLAYS_MAX];
+#endif
       unsigned video_openxr_refresh_rate;
       unsigned video_openxr_controllers;
       unsigned video_openxr_laser;
+      unsigned video_openxr_laser_beam;
+      unsigned video_openxr_edit_snap_angles;
+      unsigned video_openxr_edit_hinge_gap;
+      unsigned video_openxr_edit_smoothing;
+      unsigned video_openxr_touch_hands;
+      unsigned video_openxr_touch_button;
       unsigned video_openxr_placement;
       unsigned video_fse_negotiation;
       unsigned video_hw_decode;
@@ -314,6 +347,11 @@ typedef struct settings
       unsigned video_overscan_correction_bottom;
 #endif
       unsigned video_shader_delay;
+      unsigned video_shader_simulated_input_resolution_width;
+      unsigned video_shader_simulated_input_resolution_height;
+#if defined(HAVE_RSLC) && defined(HAVE_GLSLANG)
+      unsigned video_shader_compiler;
+#endif
 #ifdef HAVE_SCREENSHOTS
       unsigned notification_show_screenshot_duration;
       unsigned notification_show_screenshot_flash;
@@ -324,6 +362,7 @@ typedef struct settings
       unsigned accessibility_narrator_engine;
 
       unsigned menu_timedate_style;
+      unsigned menu_timedate_mode;
       unsigned menu_frame_rate;
       unsigned menu_timedate_date_separator;
       unsigned gfx_thumbnails;
@@ -331,6 +370,9 @@ typedef struct settings
       unsigned menu_icon_thumbnails;
       unsigned gfx_thumbnail_upscale_threshold;
       unsigned menu_thumbnail_preview_threads;
+      unsigned media_player_seek_seconds;
+      unsigned media_player_controls_timeout;
+      unsigned media_player_visualizer_resolution;
       unsigned menu_rgui_thumbnail_downscaler;
       unsigned menu_rgui_thumbnail_delay;
       unsigned menu_rgui_color_theme;
@@ -340,6 +382,7 @@ typedef struct settings
       unsigned menu_xmb_layout;
       unsigned menu_xmb_shader_pipeline;
       unsigned menu_xmb_alpha_factor;
+      unsigned menu_xmb_ribbon_opacity;
       unsigned menu_xmb_current_menu_icon;
       unsigned menu_xmb_theme;
       unsigned menu_xmb_color_theme;
@@ -403,6 +446,9 @@ typedef struct settings
       unsigned input_overlay_dpad_diagonal_sensitivity;
       unsigned input_overlay_abxy_diagonal_sensitivity;
       unsigned input_overlay_analog_recenter_zone;
+      unsigned input_overlay_dpad_method;
+      unsigned input_overlay_abxy_method;
+      unsigned input_overlay_contact_scale;
       unsigned input_overlay_lightgun_trigger_delay;
       unsigned input_overlay_lightgun_two_touch_input;
       unsigned input_overlay_lightgun_three_touch_input;
@@ -427,6 +473,8 @@ typedef struct settings
        * which half they are. */
       unsigned window_position_dims;
       unsigned window_auto_dims_max;
+      unsigned video_window_fit_aspect_ratio_idx;
+      unsigned video_window_fit_margin;
 
       unsigned video_record_threads;
       unsigned video_record_fifo_frames;
@@ -462,6 +510,8 @@ typedef struct settings
       unsigned steam_rich_presence_format;
 #endif
 
+      unsigned camera_pip_corner;
+      unsigned camera_pip_size;
       unsigned cheevos_appearance_anchor;
       unsigned cheevos_visibility_summary;
 
@@ -505,6 +555,7 @@ typedef struct settings
       int crt_switch_porch_adjust;
       int crt_switch_vertical_adjust;
       int video_max_frame_latency;
+      int video_dlss_nr_skin_structure;
 #ifdef HAVE_VULKAN
       int vulkan_gpu_index;
 #endif
@@ -542,14 +593,36 @@ typedef struct settings
       int input_overlay_lightgun_port;
 #endif
       int input_turbo_bind;
+      int media_player_subtitle_delay;
    } ints;
 
    struct
    {
       float placeholder;
+      float video_screen_xr_x[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_y[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_z[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_yaw[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_pitch[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_roll[RETRO_VIDEO_VIEWS_MAX];
+      float video_screen_xr_scale[RETRO_VIDEO_VIEWS_MAX];
+      float video_openxr_menu_xr_x;
+      float video_openxr_menu_xr_y;
+      float video_openxr_menu_xr_z;
+      float video_openxr_menu_xr_yaw;
+      float video_openxr_menu_xr_pitch;
+      float video_openxr_menu_xr_roll;
+      float video_openxr_menu_xr_scale;
+
       float video_aspect_ratio;
       float video_vp_bias_x;
       float video_vp_bias_y;
+#ifdef HAVE_COCOATOUCH
+      float video_ios_margin_left;
+      float video_ios_margin_right;
+      float video_ios_margin_top;
+      float video_ios_margin_bottom;
+#endif
 #if defined(RARCH_MOBILE)
       float video_vp_bias_portrait_x;
       float video_vp_bias_portrait_y;
@@ -567,6 +640,11 @@ typedef struct settings
       float video_hdr_menu_nits;
       float video_hdr_paper_white_nits;
       float video_hdr_max_nits;
+#ifdef HAVE_VIDEO_WINDOWS
+      /* 0 follows Video > HDR */
+      float video_hdr_display_paper_white_nits[VIDEO_HDR_DISPLAYS_MAX];
+      float video_hdr_display_menu_nits[VIDEO_HDR_DISPLAYS_MAX];
+#endif
       float video_openxr_distance;
       float video_openxr_width;
 
@@ -629,6 +707,7 @@ typedef struct settings
       float input_analog_sensitivity;
       float input_sensor_accelerometer_sensitivity;
       float input_sensor_gyroscope_sensitivity;
+      float desktop_menu_quick_menu_opacity;
 #ifdef _3DS
       float bottom_font_scale;
 #endif
@@ -642,6 +721,13 @@ typedef struct settings
    struct
    {
       bool placeholder;
+      bool video_screen_xr_visible[RETRO_VIDEO_VIEWS_MAX];
+      bool video_openxr_menu_placed;
+#ifdef HAVE_VIDEO_WINDOWS
+      bool video_windows_enable;
+      bool video_screen_window_fullscreen[RETRO_VIDEO_VIEWS_MAX];
+      bool video_screen_window_pos_set[RETRO_VIDEO_VIEWS_MAX];
+#endif
 
       /* Video */
       bool video_fullscreen;
@@ -659,7 +745,11 @@ typedef struct settings
       bool video_smooth;
       bool video_stereo_swap_eyes;
       bool video_openxr_enable;
+      bool video_openxr_menu_follow;
       bool video_openxr_perf_boost;
+      bool video_openxr_edit_pause;
+      bool video_openxr_edit_snap;
+      bool video_openxr_touch_passthrough;
       bool video_ctx_scaling;
       bool video_force_aspect;
       bool video_frame_delay_auto;
@@ -670,6 +760,7 @@ typedef struct settings
       bool video_dingux_ipu_keep_aspect;
       bool video_scale_integer;
       bool video_shader_enable;
+      bool video_shader_simulated_input_resolution;
       bool video_shader_deferred_loading;
       bool video_shader_watch_files;
       bool video_shader_remember_last_dir;
@@ -678,12 +769,18 @@ typedef struct settings
       bool video_threaded;
       bool video_threaded_present_repeat;
       bool video_threaded_display_pacing;
+      bool video_threaded_pacing_vblank;
       bool video_d3d9ex_present;
       bool video_present_timing_from_display;
+      bool video_skip_dupe_frames;
       bool video_font_enable;
       bool video_disable_composition;
       bool video_post_filter_record;
       bool video_gpu_record;
+#ifdef HAVE_PYROWAVE
+      bool pyrowave_discovery_enable;
+      bool pyrowave_full_output;
+#endif
       bool video_record_allow_frame_drop;
       bool video_record_game_only;
       bool video_record_hw_encoder;
@@ -704,6 +801,8 @@ typedef struct settings
       bool video_wiiu_prefer_drc;
       bool video_notch_write_over_enable;
       bool video_hdr_scanlines;
+      bool video_dlss_nr_enable;
+      bool video_dlss_nr_auto_mask;
       bool video_hdr_use_display_peak;
       bool video_hdr_send_luminance;
       bool video_use_metal_arg_buffers;
@@ -757,11 +856,16 @@ typedef struct settings
       bool input_trigger_full_range;
       bool input_autodetect_enable;
       bool input_sensors_enable;
+#ifdef ANDROID
       bool input_android_system_keyboard;
+#endif
+#ifdef HAVE_SDL3
       bool input_sdl3_system_keyboard;
+#endif
       bool input_overlay_enable;
       bool input_overlay_enable_autopreferred;
       bool input_overlay_behind_menu;
+      bool input_overlay_touch_screen;
       bool input_overlay_hide_in_menu;
       bool input_overlay_hide_when_gamepad_connected;
       bool input_overlay_show_mouse_cursor;
@@ -814,6 +918,9 @@ typedef struct settings
       bool notification_show_autoconfig_fails;
       bool notification_show_cheats_applied;
       bool notification_show_patch_applied;
+#ifdef HAVE_CORE_SIGNING_TEST_KEY
+      bool notification_show_core_signing_test_key;
+#endif
       bool notification_show_remap_load;
       bool notification_show_config_override_load;
       bool notification_show_set_initial_disk;
@@ -833,7 +940,9 @@ typedef struct settings
       bool menu_pause_libretro;
       bool menu_savestate_resume;
       bool menu_insert_disk_resume;
+      bool menu_auto_insert_disk;
       bool menu_timedate_enable;
+      bool menu_timedate_12hour;
       bool menu_battery_level_enable;
       bool menu_core_enable;
       bool menu_show_sublabels;
@@ -847,7 +956,9 @@ typedef struct settings
       bool menu_show_advanced_settings;
       bool menu_linear_filter;
       bool menu_texture_mipmapping;
+      bool menu_backdrop_blur;
       bool menu_horizontal_animation;
+      bool menu_scroll_quick;
       bool menu_scroll_fast;
       bool menu_show_online_updater;
       bool menu_show_full_paths;
@@ -871,10 +982,6 @@ typedef struct settings
       bool menu_show_latency;
       bool menu_show_rewind;
       bool menu_show_overlays;
-#if 0
-/* Thumbnailpack removal */
-      bool menu_show_legacy_thumbnail_updater;
-#endif
       bool menu_materialui_icons_enable;
       bool menu_materialui_playlist_icons_enable;
       bool menu_materialui_switch_icons;
@@ -897,8 +1004,12 @@ typedef struct settings
       bool menu_rgui_switch_icons;
       bool menu_rgui_particle_effect_screensaver;
       bool menu_xmb_shadows_enable;
+      bool menu_xmb_plastic_effect_enable;
+      bool menu_xmb_ribbon_bloom_enable;
+      bool menu_xmb_ribbon_particles_enable;
       bool menu_xmb_show_horizontal_list;
       bool menu_xmb_show_title_header;
+      bool menu_xmb_title_icons;
       bool menu_xmb_entry_icons;
       bool menu_xmb_switch_icons;
       bool menu_xmb_vertical_thumbnails;
@@ -933,12 +1044,14 @@ typedef struct settings
       bool settings_show_file_browser;
       bool settings_show_frame_throttle;
       bool settings_show_recording;
+      bool settings_show_camera;
       bool settings_show_onscreen_display;
       bool settings_show_user_interface;
       bool settings_show_ai_service;
       bool settings_show_accessibility;
       bool settings_show_power_management;
       bool settings_show_achievements;
+      bool settings_show_bluetooth;
       bool settings_show_network;
       bool settings_show_playlists;
       bool settings_show_user;
@@ -988,6 +1101,8 @@ typedef struct settings
       bool netplay_start_as_spectator;
       bool netplay_fade_chat;
       bool netplay_allow_pausing;
+      bool netplay_analog_joypads;
+      bool netplay_lockstep;
       bool netplay_allow_slaves;
       bool netplay_require_slaves;
       bool netplay_nat_traversal;
@@ -1011,6 +1126,7 @@ typedef struct settings
       bool desktop_menu_enable;
       bool desktop_menu_suggest_loaded_core_first;
       bool desktop_menu_save_last_tab;
+      bool desktop_menu_toggle_cycle;
       bool desktop_menu_save_geometry;
       bool desktop_menu_save_dock_positions;
       bool desktop_menu_show_welcome_screen;
@@ -1039,6 +1155,7 @@ typedef struct settings
 
       /* Camera */
       bool camera_allow;
+      bool camera_pip;
 
       /* Bluetooth */
       bool bluetooth_allow;
@@ -1053,6 +1170,11 @@ typedef struct settings
       /* Multimedia */
       bool multimedia_builtin_mediaplayer_enable;
       bool multimedia_builtin_imageviewer_enable;
+      bool media_player_continuous;
+      bool media_player_crt_switch;
+      bool media_player_refresh_rate;
+      bool media_player_subtitles;
+      bool media_player_visualizer_lod;
 
       /* Bundle */
       bool bundle_finished;
@@ -1113,6 +1235,7 @@ typedef struct settings
       bool load_dummy_on_core_shutdown;
       bool core_option_category_enable;
       bool core_info_cache_enable;
+      bool core_firmware_notification_enable;
       bool core_info_savestate_bypass;
 #ifndef HAVE_DYNAMIC
       bool always_reload_core_on_run_content;
@@ -1164,7 +1287,9 @@ typedef struct settings
 
       bool video_window_show_decorations;
       bool video_window_save_positions;
+      bool video_windowed_vrr_workaround;
       bool video_window_custom_size_enable;
+      bool video_window_fit_display;
 
       bool sustained_performance_mode;
       bool playlist_use_old_format;
@@ -1179,6 +1304,7 @@ typedef struct settings
       bool playlist_portable_paths;
       bool playlist_use_filename;
       bool playlist_allow_non_png;
+      bool playlist_thumbnail_other_regions;
 
       bool confirm_quit;
       bool confirm_close;
@@ -1217,6 +1343,7 @@ typedef struct settings
       bool input_stylus_enable;
       bool input_stylus_require_contact_for_click;
       bool input_stylus_hover_moves_pointer;
+      bool input_stylus_hide_overlay;
 #endif
 
 #if defined(HAVE_COCOATOUCH)
@@ -1291,6 +1418,9 @@ typedef struct settings
 #ifdef ANDROID
       char input_android_physical_keyboard[NAME_MAX_LENGTH];
 #endif
+      /* Controllers the user leaves out, as SDL's
+       * SDL_GAMECONTROLLER_IGNORE_DEVICES writes them: "054c/09cc,..." */
+      char input_ignore_devices[512];
       char audio_device[NAME_MAX_LENGTH];
       /* Desktop companion dock layout, one plain row per dock:
        * "<area>,<shown>,<width>,<height>,<tabbed_with>,<raised>" - see
@@ -1305,6 +1435,17 @@ typedef struct settings
       char desktop_menu_dock_logo[64];
       char desktop_menu_dock_core_info[64];
       char desktop_menu_dock_log[64];
+      /* The Shortcuts dock (ui/companion/companion_core.h): button
+       * order and removed built-ins as comma lists of keys, Qt's
+       * pinned Settings pages as "category.duplicate.page" ids. */
+      char desktop_menu_shortcuts_order[1024];
+      char desktop_menu_shortcuts_removed[256];
+      char desktop_menu_shortcuts_pins[2048];
+      char desktop_menu_dock_shortcuts[64];
+      /* Utility windows, "x,y,w,h" (companion_window_row()). */
+      char desktop_menu_core_options_window[48];
+      char desktop_menu_shader_params_window[48];
+      char desktop_menu_controls_window[48];
       /* The companion's View Options window: "x,y,w,h", honoured when
        * desktop_menu_save_geometry is on. */
       char desktop_menu_options_window[48];
@@ -1337,6 +1478,18 @@ typedef struct settings
       char input_keyboard_device[MAX_USERS][64];
       /* and the mouse */
       char input_mouse_device[MAX_USERS][64];
+#ifdef HAVE_VIDEO_WINDOWS
+      /* Each screen's display, by video_windows_display_key(); empty
+       * for Auto, VIDEO_WINDOW_DISPLAY_OFF for none */
+      char video_screen_display[RETRO_VIDEO_VIEWS_MAX][64];
+      /* The menu's display when it follows no screen; empty for Auto */
+      char video_menu_display[64];
+      /* Each HDR slot's display, by video_windows_display_key(); empty
+       * when the slot is free */
+      char video_hdr_display_name[VIDEO_HDR_DISPLAYS_MAX][64];
+      /* The main window's display, as last seen */
+      char video_hdr_main_display[64];
+#endif
 
       char youtube_stream_key[PATH_MAX_LENGTH];
       char twitch_stream_key[PATH_MAX_LENGTH];
@@ -1373,6 +1526,9 @@ typedef struct settings
       char cloud_sync_nfs_subdir[PATH_MAX_LENGTH];
 #endif
 #endif
+#ifdef HAVE_PYROWAVE
+      char pyrowave_device_name[64];
+#endif
 } arrays;
 
    struct
@@ -1404,6 +1560,9 @@ typedef struct settings
       char directory_osk_overlay[DIR_MAX_LENGTH];
       char directory_screenshot[DIR_MAX_LENGTH];
       char directory_system[DIR_MAX_LENGTH];
+      char directory_dlss[DIR_MAX_LENGTH];
+      char directory_fsr[DIR_MAX_LENGTH];
+      char directory_xess[DIR_MAX_LENGTH];
       char directory_cache[DIR_MAX_LENGTH];
       char directory_playlist[DIR_MAX_LENGTH];
       char directory_content_favorites[DIR_MAX_LENGTH];
@@ -1414,6 +1573,9 @@ typedef struct settings
       char directory_runtime_log[DIR_MAX_LENGTH];
       char directory_core_assets[DIR_MAX_LENGTH];
       char directory_assets[DIR_MAX_LENGTH];
+#ifdef HAVE_PYROWAVE
+      char directory_pyrowave_shaders[DIR_MAX_LENGTH];
+#endif
       char directory_dynamic_wallpapers[DIR_MAX_LENGTH];
       char directory_thumbnails[DIR_MAX_LENGTH];
       char directory_menu_config[DIR_MAX_LENGTH];
@@ -1432,6 +1594,7 @@ typedef struct settings
       char path_menu_xmb_font[PATH_MAX_LENGTH];
       char path_menu_ozone_font[PATH_MAX_LENGTH];
       char path_cheat_database[PATH_MAX_LENGTH];
+      char path_cheat_user[PATH_MAX_LENGTH];
       char path_content_database[PATH_MAX_LENGTH];
       char path_overlay[PATH_MAX_LENGTH];
       char path_osk_overlay[PATH_MAX_LENGTH];
@@ -1452,6 +1615,9 @@ typedef struct settings
       char path_cheat_settings[PATH_MAX_LENGTH];
       char path_font[PATH_MAX_LENGTH];
       char path_rgui_theme_preset[PATH_MAX_LENGTH];
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      char path_vulkan_driver[PATH_MAX_LENGTH];
+#endif
       char app_icon[PATH_MAX_LENGTH];
 
       char browse_url[4096];      /* TODO/FIXME - check size */
@@ -1673,7 +1839,32 @@ bool config_overlay_enable_default(void);
 bool config_metal_arg_buffers_default(void);
 #endif
 
+void config_reset_video_screen_xr(settings_t *settings, unsigned first, unsigned count);
+
+/* The headset's menu back in front of screen 1. */
+void config_reset_video_menu_xr(settings_t *settings);
+
+struct video_screen_xr;
+/* Edit Screens' reads and writes of a screen's place, or the menu's,
+ * as the Headset rows keep them. A write normalises, marks
+ * the settings modified and leaves Visible alone; NULL resets a screen
+ * as Reset Screen does, or puts the menu back in front of screen 1. The
+ * menu's read is false while it follows screen 1. */
+void config_get_video_screen_xr(unsigned screen, struct video_screen_xr *out);
+bool config_get_video_menu_xr(struct video_screen_xr *out);
+void config_set_video_screen_xr(unsigned screen,
+      const struct video_screen_xr *values);
+void config_set_video_menu_xr(const struct video_screen_xr *values);
+
 void config_set_defaults(settings_t *target);
+
+#ifdef ANDROID
+/* Defined in frontend/drivers/platform_unix.c.  Sets the drivers and
+ * audio latency the device is best served by, as the settings' own
+ * values over the built-in defaults: on a fresh install's first start,
+ * and on "Reset to Default Configuration". */
+void android_apply_device_defaults(settings_t *settings);
+#endif
 
 void config_load(void);
 
@@ -1685,6 +1876,7 @@ void config_load(void);
  *   when launching a salamander build */
 void config_load_file_salamander(void);
 void config_save_file_salamander(void);
+void config_clear_salamander_pending(void);
 #endif
 
 void retroarch_config_init(void);

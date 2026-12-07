@@ -581,18 +581,6 @@ typedef struct microphone_driver_state
    size_t resampled_mono_frames_length;
 
    /**
-    * The buffer that contains the microphone input
-    * after it's been totally processed and converted.
-    * The contents of this buffer will be provided to the core.
-    */
-   int16_t *final_frames;
-
-   /**
-    * The length of \c final_frames in bytes.
-    */
-   size_t final_frames_length;
-
-   /**
     * The current microphone driver.
     * Will be a pointer to one of the elements of \c microphone_drivers.
     */
@@ -622,6 +610,10 @@ typedef struct microphone_driver_state
    enum resampler_quality resampler_quality;
 
    char resampler_ident[64];
+
+   /* Main thread: the microphone was stopped by audio_driver_set_away()
+    * and is started again when the application comes back. */
+   bool away_stopped;
 } microphone_driver_state_t;
 
 /**

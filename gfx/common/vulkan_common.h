@@ -31,7 +31,13 @@
 
 #define VULKAN_DIRTY_DYNAMIC_BIT                0x0001
 
+#ifdef ANDROID
+#include <compat/android_native_window.h>
+#endif
 #include "vksym.h"
+#ifdef HAVE_VAAPI
+#include "vulkan_drm_identity.h"
+#endif
 
 #include <stddef.h>
 #include <boolean.h>
@@ -40,6 +46,7 @@
 #include <retro_miscellaneous.h>
 #include <retro_atomic.h>
 #include <rthreads/retro_eventcount.h>
+#include <rthreads/rthreads.h>
 
 #include <libretro.h>
 #include <libretro_vulkan.h>
@@ -185,7 +192,8 @@ enum vulkan_wsi_type
    VULKAN_WSI_DISPLAY,
    VULKAN_WSI_MVK_MACOS,
    VULKAN_WSI_MVK_IOS,
-   VULKAN_WSI_SDL3
+   VULKAN_WSI_SDL3,
+   VULKAN_WSI_SWITCH
 };
 
 enum vulkan_context_flags
@@ -208,7 +216,10 @@ enum vulkan_context_flags
     * present from it is the surface's standing answer, not a request
     * to rebuild again. */
    VK_CTX_FLAG_SUBOPTIMAL_REBUILT           = (1 << 8),
-   VK_CTX_FLAG_VIDEO_GENERAL                = (1 << 9)
+   VK_CTX_FLAG_VIDEO_GENERAL                = (1 << 9),
+   VK_CTX_FLAG_ANDROID_IMAGES               = (1 << 10),
+   VK_CTX_FLAG_DEFERRED_PRESENT             = (1 << 11),
+   VK_CTX_FLAG_FRAME_SLOT_PENDING           = (1 << 12)
 };
 
 enum gfx_ctx_vulkan_data_flags
@@ -223,7 +234,9 @@ enum gfx_ctx_vulkan_data_flags
    VK_DATA_FLAG_EMULATING_MAILBOX       = (1 << 4),
    /* Used to check if we need to use mailbox emulation or not.
     * Only relevant on Windows for now. */
-   VK_DATA_FLAG_FULLSCREEN              = (1 << 5)
+   VK_DATA_FLAG_FULLSCREEN              = (1 << 5),
+   /* Destroy drops the context even under VIDEO_FLAG_CACHE_CONTEXT. */
+   VK_DATA_FLAG_DROP_CONTEXT            = (1 << 6)
 };
 
 enum vk_texture_flags
@@ -233,7 +246,8 @@ enum vk_texture_flags
    VK_TEX_FLAG_MIPMAP                       = (1 << 2),
    /* Streamed texture in device-local host-visible memory: written by
     * the CPU, never read by it. */
-   VK_TEX_FLAG_BAR_MAPPED                   = (1 << 3)
+   VK_TEX_FLAG_BAR_MAPPED                   = (1 << 3),
+   VK_TEX_FLAG_RETAIN_HANDLE                = (1 << 4)
 };
 
 /* The settings a swapchain is made from.  The thread that draws can
@@ -260,6 +274,12 @@ typedef struct vulkan_context
    /* Headset output, or NULL. Always present, like debug_callback: every
     * translation unit that includes this header shares the layout. */
    struct vulkan_openxr *xr;
+   struct vulkan_session_key *session_instance_key;
+   struct vulkan_session_key *session_device_key;
+   struct vulkan_upscaler *session_upscaler;
+   char *session_upscaler_dir;
+   struct vulkan_upscaler_instance *upscaler_instance_owner;
+   struct vulkan_upscaler_device *upscaler_device_owner;
 
    VkInstance instance;
    VkPhysicalDevice gpu;
@@ -268,6 +288,19 @@ typedef struct vulkan_context
 
    VkPhysicalDeviceProperties gpu_properties;
    VkPhysicalDeviceMemoryProperties memory_properties;
+   VkInstance properties2_instance;
+   uint32_t instance_api_version;
+#ifdef HAVE_VAAPI
+   vulkan_drm_identity_t drm_identity;
+   bool instance_properties2;
+   bool prime_import_device;
+#endif
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   unsigned android_sampler_descriptors;
+   bool android_legacy_descriptor_budget;
+#endif
 
    VkPresentModeKHR present_modes[16];
    /* Whether the surface offers FIFO_RELAXED, which is what the
@@ -353,6 +386,11 @@ typedef struct vulkan_context
    uint32_t video_xfer_first;
    uint32_t video_lanes;
    uint32_t video_codec_operations;
+   uint32_t recording_family;
+   uint32_t recording_queue_index;
+   bool recording_device;
+   bool recording_storage_images;
+   bool recording_hevc;
 } vulkan_context_t;
 
 /* The acquire thread behind emulated mailbox, and the thread that
@@ -543,6 +581,10 @@ typedef struct gfx_ctx_vulkan_data
    PFN_vkVoidFunction display_timing_query;
    uint32_t present_id;
    bool display_timing_supported;
+#ifdef __APPLE__
+   /* Bound on the acquire fence wait, from the display's rate. */
+   int64_t acquire_timeout_us;
+#endif
 #ifdef HAVE_OPENXR
    /* A headset's own context (the Quest's): OpenXR starts whatever
     * Headset Output says, and a failure falls through to the flat
@@ -554,6 +596,10 @@ typedef struct gfx_ctx_vulkan_data
     * present; NULL otherwise. Used to signal SMPTE-2086 mastering-display
     * metadata to the compositor after (re)creating an HDR swapchain. */
    PFN_vkSetHdrMetadataEXT set_hdr_metadata;
+   /* The HDR fallback last warned of, (asked << 2) | made; 0 for none. */
+   uint8_t hdr_fallback_warned;
+   /* vulkan_hdr_surface_serves() of the swapchain; 0 for none known. */
+   uint8_t hdr_serves;
 #endif
 } gfx_ctx_vulkan_data_t;
 
@@ -627,6 +673,11 @@ uint32_t vulkan_find_memory_type(
       const VkPhysicalDeviceMemoryProperties *mem_props,
       uint32_t device_reqs, uint32_t host_reqs);
 
+/* Signals @fence once the work already on @queue is done: an empty
+ * batch, not a NULL one, as layers such as OptiScaler refuse a NULL
+ * pSubmits. The caller holds the queue lock. */
+VkResult vulkan_queue_signal_fence(VkQueue queue, VkFence fence);
+
 /* Allocates alloc->allocationSize for a buffer the CPU only writes and
  * the GPU reads. alloc->memoryTypeIndex is the caller's host-visible
  * choice; it is used as given unless the device maps all of its memory
@@ -661,12 +712,19 @@ void vulkan_context_finish_frames(gfx_ctx_vulkan_data_t *vk);
 #ifdef __APPLE__
 /* Returns the version string of the MoltenVK implementation in use,
  * captured at Vulkan context creation. Returns an empty string if no
- * Vulkan context has been initialized yet. */
+ * Vulkan context has been initialized yet, or if its driver is not
+ * MoltenVK. */
 const char *vulkan_get_moltenvk_version(void);
 #endif
 
 void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       bool destroy_surface);
+
+/* After all video drivers have stopped, including a non-Vulkan one. */
+void vulkan_context_session_cache_free(void);
+/* Keep native NGX from keep_dir until its replacement is ready.
+ * NULL retires all cached sessions. Returns whether a session remains. */
+bool vulkan_context_session_cache_prune(const char *keep_dir);
 
 bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
       enum vulkan_wsi_type type,
@@ -688,6 +746,8 @@ retro_time_t vulkan_last_present_time(gfx_ctx_vulkan_data_t *vk);
    ((gfx_ctx_vulkan_data_t*)((char*)(ctx) - offsetof(gfx_ctx_vulkan_data_t, context)))
 
 void vulkan_acquire_next_image(gfx_ctx_vulkan_data_t *vk);
+/* Poll the next offscreen frame slot after a deferred present; never waits. */
+bool vulkan_context_continue_frame(gfx_ctx_vulkan_data_t *vk);
 
 /* Takes the acquire semaphore of the current frame, if one was
  * acquired, and every stale one, into sems[] and stages[] (each with
@@ -730,11 +790,167 @@ void vulkan_low_latency_present_end(gfx_ctx_vulkan_data_t *vk);
 void vulkan_low_latency_retire(gfx_ctx_vulkan_data_t *vk,
       VkSwapchainKHR swapchain);
 
+#ifdef HAVE_VIDEO_WINDOWS
+#define VULKAN_OUTPUT_RETIRED_MAX 2
+
+/* A swapchain an output let go of, destroyed once its fence shows that
+ * the frames that drew into it and its presents have run */
+struct vulkan_output_retired
+{
+   VkSwapchainKHR swapchain;     /* ptr alignment */
+   VkImageView views[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   VkFramebuffer framebuffers[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   VkSemaphore semaphores[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   /* Made with the output; signalled by an empty submission queued
+    * behind its last present */
+   VkFence fence;
+   unsigned num_images;
+   bool pending;
+};
+
+enum vulkan_output_flags
+{
+   /* images[index] is acquired and not yet presented */
+   VK_OUTPUT_FLAG_ACQUIRED           = (1 << 0),
+   /* and acquire_fence has signalled: the image is free to draw into */
+   VK_OUTPUT_FLAG_READY              = (1 << 1),
+   /* acquire_fence went to an acquire and needs a reset before the next */
+   VK_OUTPUT_FLAG_FENCE_USED         = (1 << 2),
+   /* out of date or suboptimal: remade at the next chance */
+   VK_OUTPUT_FLAG_RECREATE           = (1 << 3),
+   /* remade for a suboptimal present; another suboptimal one is kept */
+   VK_OUTPUT_FLAG_SUBOPTIMAL_REBUILT = (1 << 4),
+   /* the surface is gone, or no swapchain can be made for it */
+   VK_OUTPUT_FLAG_LOST               = (1 << 5),
+   /* teardown gave up on acquire_fence, which may still be signalled:
+    * it is left, never destroyed */
+   VK_OUTPUT_FLAG_FENCE_PENDING      = (1 << 6)
+};
+
+/* vulkan_output_t::hdr_listed */
+#define VULKAN_OUTPUT_LISTS_HDR10 1
+#define VULKAN_OUTPUT_LISTS_SCRGB 2
+
+/* The caller's render pass for a swapchain in @format, VK_NULL_HANDLE
+ * for none */
+typedef VkRenderPass (*vulkan_output_pass_t)(void *data, VkFormat format);
+
+/* A second presentable surface on the context's device and queue, with
+ * a swapchain of its own. The driver draws into it in the frame's own
+ * submission, which signals semaphores[index], and presents it after.
+ * Nothing here waits in a frame: the acquire takes no time, its fence
+ * is polled, and a swapchain let go of is destroyed once a fence says
+ * its work is done. */
+typedef struct vulkan_output
+{
+   vulkan_context_t *owner;      /* borrowed: instance, device, queue */
+   /* Set by the caller before create */
+   vulkan_output_pass_t pass_for;
+   void *pass_data;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   /* Sends an HDR10 swapchain's metadata; NULL where the main window's
+    * gets none */
+   PFN_vkSetHdrMetadataEXT set_hdr_metadata;
+#endif
+   VkSurfaceKHR surface;
+   VkSwapchainKHR swapchain;
+   /* pass_for's answer for format: the framebuffers are made for it */
+   VkRenderPass render_pass;
+   VkFence acquire_fence;
+   VkImage images[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   VkImageView views[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   VkFramebuffer framebuffers[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   /* Signalled by the submission that drew image i, waited by its
+    * present */
+   VkSemaphore semaphores[VULKAN_MAX_SWAPCHAIN_IMAGES];
+   struct vulkan_output_retired retired[VULKAN_OUTPUT_RETIRED_MAX];
+   VkFormat format;
+   VkColorSpaceKHR color_space;
+   VkPresentModeKHR present_mode;
+   unsigned num_images;
+   unsigned index;
+   unsigned dims;                /* VIDEO_SCALE_PACK of the extent */
+   unsigned flags;               /* VK_OUTPUT_FLAG_* */
+#ifdef VULKAN_HDR_SWAPCHAIN
+   /* The display's peak for the metadata, set by the caller; 0 for
+    * 1000 nits */
+   float peak_nits;
+   /* The HDR mode its display asks for, set by the caller: 0 SDR,
+    * 1 HDR10, 2 scRGB */
+   unsigned hdr_mode_wanted;
+   /* VULKAN_OUTPUT_LISTS_*: the HDR pairs the surface listed when the
+    * swapchain was last made */
+   uint8_t hdr_listed;
+#endif
+   /* The main window's 10-bit SDR option, set by the caller */
+   bool sdr_10bit;
+} vulkan_output_t;
+
+/* @output's surface, from @display and @surface as
+ * vulkan_surface_create() takes them, and a swapchain of @dims (or of
+ * the surface's own extent): in the HDR mode hdr_mode_wanted asks,
+ * else the other one, where the surface lists it; else in SDR, in
+ * @owner's swapchain format when @owner's output is SDR. MAILBOX
+ * where the surface offers it, else FIFO. @output is zeroed by the
+ * caller, with pass_for, pass_data, set_hdr_metadata, peak_nits,
+ * hdr_mode_wanted and sdr_10bit set. False when it can't be made;
+ * retire still frees what was. */
+bool vulkan_output_create(vulkan_output_t *output,
+      vulkan_context_t *owner, enum vulkan_wsi_type type,
+      void *display, void *surface, unsigned dims);
+
+/* A new swapchain at @dims, the old one retired behind a fence, with
+ * its metadata sent when it is HDR10. False while it can't be yet (an
+ * acquire still pending, both retired slots busy, a zero extent), and
+ * with VK_OUTPUT_FLAG_LOST when it can't be. */
+bool vulkan_output_resize(vulkan_output_t *output, unsigned dims);
+
+/* True when images[index] is free to draw into. Never waits: an image
+ * whose fence has not signalled is kept for the next call, and out of
+ * date remakes the swapchain and tries once more. */
+bool vulkan_output_acquire(vulkan_output_t *output);
+
+/* Presents images[index] behind semaphores[index]. Never waits. Out of
+ * date, or suboptimal once, remakes the swapchain. False with
+ * VK_OUTPUT_FLAG_LOST when the surface is gone. */
+bool vulkan_output_present(vulkan_output_t *output);
+
+/* Lets go of everything, the surface last: true once all of it is
+ * destroyed. Never waits; call it again on a later frame until true. */
+bool vulkan_output_retire(vulkan_output_t *output);
+
+/* The driver's teardown only, after its own submissions: waits for
+ * what retire waits on, so that the next vulkan_output_retire() returns
+ * true. An acquire never answered is waited on for a bound. */
+void vulkan_output_finish(vulkan_output_t *output);
+#endif
+
 void vulkan_debug_mark_image(VkDevice device, VkImage image);
 void vulkan_debug_mark_memory(VkDevice device, VkDeviceMemory memory);
 
 #ifdef VULKAN_HDR_SWAPCHAIN
 bool vulkan_is_hdr10_format(VkFormat format);
+
+/* Warns once per driver init or change of outcome that the main
+ * surface makes HDR mode @asked as @made */
+void vulkan_hdr_fallback_warn(gfx_ctx_vulkan_data_t *vk,
+      unsigned asked, unsigned made);
+
+/* @vk's device's vkSetHdrMetadataEXT where it may be called, else NULL:
+ * for any of its swapchains, each sending it only in HDR10 */
+PFN_vkSetHdrMetadataEXT vulkan_hdr_metadata_device_entry(
+      const gfx_ctx_vulkan_data_t *vk);
+
+/* @vk's vkSetHdrMetadataEXT where its HDR10 swapchain takes metadata,
+ * else NULL */
+PFN_vkSetHdrMetadataEXT vulkan_hdr_metadata_entry(
+      const gfx_ctx_vulkan_data_t *vk);
+
+/* SMPTE-2086 metadata for an HDR10 @swapchain, with @peak_nits (1000
+ * when 0) as the mastering display's peak and the content's light
+ * levels */
+void vulkan_hdr_metadata_send(PFN_vkSetHdrMetadataEXT set_hdr_metadata,
+      VkDevice device, VkSwapchainKHR swapchain, float peak_nits);
 #endif /* VULKAN_HDR_SWAPCHAIN */
 
 RETRO_END_DECLS

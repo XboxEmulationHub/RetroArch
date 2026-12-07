@@ -29,19 +29,11 @@
 #                               once and is restarted neither by the
 #                               toggle nor by closing the content; the
 #                               keyboard still works after both
-#                               (Escape quits);
-#                               reports were read in bulk, none taken
-#                               by the thread's pump as messages.
+#                               (Escape quits).
 #   RETROARCH_INPUT_KEEP=0      the input driver is restarted with the
 #                               video driver, and works after it.
 #   video not threaded          as the first, with the window, the pump
 #                               and the poll all on one thread.
-#   RETROARCH_RAWINPUT_POLL=0   the driver as it was before any of
-#                               this: no bulk reads, restarted with
-#                               the video driver, still works - and
-#                               says, each time it is freed, how old
-#                               what the poll read was (the wait that
-#                               reading by the poll removes).
 #   DirectInput                 the other input driver a Windows window
 #                               can get, with its joypad driver:
 #                               started by the same code, restarted
@@ -85,6 +77,11 @@
 #
 # ONLY=<part of a scenario's name> runs just the scenarios that match.
 #
+# The scenarios run in lanes side by side - LANES of them, by default
+# the CPUs less one, three at most - each lane with its own X display,
+# Wine prefix and work directory, taking every LANES-th scenario in
+# turn. Each lane's report is printed whole once all are done.
+#
 # And the window. In every scenario above it is left up across both
 # restarts and taken back by the driver that comes next - with
 # threaded video, where the video thread is held for it, and without.
@@ -114,6 +111,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=${1:-$(cd "$here/../../.." && pwd)}
 work=$(mktemp -d)
+XVFB=
 trap 'kill $XVFB 2>/dev/null; timeout 10 wineserver -k 2>/dev/null; rm -rf "$work"' EXIT
 
 WINE=
@@ -125,6 +123,44 @@ for t in Xvfb xdotool; do
    command -v $t >/dev/null 2>&1 || { echo "no $t" >&2; exit 1; }
 done
 [ -f "$root/retroarch.exe" ] || { echo "no retroarch.exe in $root" >&2; exit 1; }
+
+lanes=${LANES:-$(( $(nproc 2>/dev/null || echo 2) - 1 ))}
+[ "$lanes" -gt 3 ] && lanes=3
+[ "$lanes" -lt 1 ] && lanes=1
+if [ -z "${LANE:-}" ] && [ "$lanes" -gt 1 ]; then
+   pids=
+   for k in $(seq 0 $((lanes - 1))); do
+      LANE=$k LANES=$lanes "$0" "$root" > "$work/lane$k.out" 2>&1 &
+      pids="$pids $!"
+   done
+   wait $pids
+   failures=0
+   for k in $(seq 0 $((lanes - 1))); do
+      grep -av '^PASS windows_wine_smoke\|^FAIL windows_wine_smoke' \
+         "$work/lane$k.out"
+      failures=$((failures + $(grep -ac '^\[FAIL\]' "$work/lane$k.out")))
+      # a lane that stopped before its end
+      grep -aq '^PASS windows_wine_smoke\|^FAIL windows_wine_smoke' \
+         "$work/lane$k.out" || { echo "[FAIL] lane $k did not finish";
+            failures=$((failures + 1)); }
+   done
+   if [ "$failures" != 0 ]; then
+      echo "FAIL windows_wine_smoke: $failures"
+      exit 1
+   fi
+   echo "PASS windows_wine_smoke"
+   exit 0
+fi
+lane=${LANE:-0}
+turn=0
+# a lane of several: a prefix of its own, so its wineserver and
+# windows are its own
+if [ "$lanes" -gt 1 ]; then
+   export WINEPREFIX="$work/prefix"
+   WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" $WINE wineboot -i \
+      >/dev/null 2>&1
+   timeout 60 wineserver -w 2>/dev/null
+fi
 
 ${MINGW_CC:-x86_64-w64-mingw32-gcc} -shared -O1 -Wall \
    -I"$here/../../../libretro-common/include" \
@@ -170,6 +206,22 @@ int main(void)
 OTHER
 ${MINGW_CC:-x86_64-w64-mingw32-gcc} -O1 -mwindows -o "$work/other.exe" "$work/other.c" \
    || { echo "the other-window helper did not build" >&2; exit 1; }
+# And a way to make a window the foreground one: with no window
+# manager, Wine 10 gives the X focus a click moves straight back to the
+# window it calls the foreground, so the focus is moved as Windows
+# itself moves it. The argument is a window's title, else its class.
+cat > "$work/front.c" <<'FRONT'
+#include <windows.h>
+int main(int argc, char **argv)
+{
+   HWND w = NULL;
+   if (argc > 1 && !(w = FindWindowA(NULL, argv[1])))
+      w = FindWindowA(argv[1], NULL);
+   return w && SetForegroundWindow(w) ? 0 : 1;
+}
+FRONT
+${MINGW_CC:-x86_64-w64-mingw32-gcc} -O1 -o "$work/front.exe" "$work/front.c" \
+   || { echo "the foreground helper did not build" >&2; exit 1; }
 # And a way to close RetroArch's window from outside it.
 cat > "$work/close.c" <<'CLOSE'
 #include <windows.h>
@@ -182,8 +234,8 @@ CLOSE
 ${MINGW_CC:-x86_64-w64-mingw32-gcc} -O1 -o "$work/close.exe" "$work/close.c" \
    || { echo "the close helper did not build" >&2; exit 1; }
 
-export DISPLAY=:98
-Xvfb :98 -screen 0 1280x720x24 > "$work/xvfb.log" 2>&1 &
+export DISPLAY=:$((98 - lane))
+Xvfb "$DISPLAY" -screen 0 1280x720x24 > "$work/xvfb.log" 2>&1 &
 XVFB=$!
 # The X server is up when something can connect to it and be answered.
 # A fixed wait was here, and on a loaded machine it was too short.
@@ -273,12 +325,13 @@ count() { sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -ac "$2"; }
 
 failures=0
 # $1 name, $2 threaded, $3 want input driver starts by the poll,
-# $4 want joypad driver starts, $5 "nomsg" if no report may come as a
-# message, $6 input driver, $7 joypad driver; environment for RetroArch
-# passes through
+# $4 want joypad driver starts, $5 input driver, $6 joypad driver;
+# environment for RetroArch passes through. Reports may come as messages:
+# the thread's pump takes every message, and a report it meets is taken
+# with the rest read in bulk behind it.
 scenario() {
-   local name=$1 threaded=$2 want_bulk=$3 want_joy=$4 nomsg=$5
-   local log="$work/$name.log" try rc video bulk joy msg ok b_down b_up j_seq stale win off byname deferred kbd menus
+   local name=$1 threaded=$2 want_bulk=$3 want_joy=$4
+   local log="$work/$name.log" try rc video bulk joy ok b_down b_up j_seq win off byname deferred kbd menus
    local want_video=${WANT_VIDEO:-3}
    if [ -n "${ONLY:-}" ]; then
       case "$name" in
@@ -286,7 +339,9 @@ scenario() {
          *) return ;;
       esac
    fi
-   write_cfg "$threaded" "${6:-raw}" "${7:-winraw_joypad}"
+   turn=$((turn + 1))
+   [ $(( (turn - 1) % lanes )) = "$lane" ] || return
+   write_cfg "$threaded" "${5:-raw}" "${6:-winraw_joypad}"
    # key delivery on a virtual display with no window manager is not
    # exact: a scenario gets a second go before it counts as failed
    for try in 1 2; do
@@ -300,9 +355,6 @@ scenario() {
       j_seq=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' \
             | grep -ao 'smoke core\] key event: [a-z]* keycode 106' \
             | awk '{printf "%s ", $5}')
-      msg=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' \
-            | grep -a 'Read by the poll: [0-9]* keyboard' \
-            | grep -avc ', 0 as messages')
       ok=yes
       [ "$rc" = 0 ] || ok=no
       [ "$video" = "$want_video" ] || ok=no
@@ -335,29 +387,17 @@ scenario() {
       else
          [ "$deferred" = 0 ] || ok=no
       fi
-      [ "$nomsg" != nomsg ] || [ "$msg" = 0 ] || ok=no
-      # the old path measures the wait the new one removes; the new
-      # one has nothing to measure
       win="$(count "$log" 'window is left up') $(count "$log" 'Took the window left up') $(count "$log" 'not one this driver takes')"
       [ "$win" = "${WANT_WINDOW:-2 2 0}" ] || ok=no
-      stale=$(count "$log" "Taken by the window's thread: at the poll")
-      if [ "$name" = "RETROARCH_RAWINPUT_POLL=0" ]; then
-         [ "$stale" = 3 ] || ok=no
-      else
-         [ "$stale" = 0 ] || ok=no
-      fi
       [ "$ok" = yes ] && break
    done
    if [ "$ok" = yes ]; then
       echo "[pass] $name: video driver started $video times, input driver $bulk by the poll," \
            "joypad driver $joy; the core saw B twice and J's down and up twice; quit on Escape"
-      sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' \
-         | grep -a "Taken by the window's thread" | sed 's/.*\[WinRaw\] /       /'
    else
       echo "[FAIL] $name: quit by itself: $([ "$rc" = 0 ] && echo yes || echo no);" \
            "video driver started $video (want $want_video), input driver by the poll $bulk (want $want_bulk)," \
            "joypad driver started $joy (want $want_joy);" \
-           "lines on how old the state was at the poll: $stale;" \
            "window left up, taken, not taken: $win (want ${WANT_WINDOW:-2 2 0});" \
            "the core saw B pressed $b_down and released $b_up (want 2 and 2), J: ${j_seq:-nothing}(want down up down up)," \
            "key events on a thread that is not the core's: $off (want 0)," \
@@ -365,8 +405,7 @@ scenario() {
            "keyboards named by the raw input driver: $kbd (want at least 1 with raw input)," \
            "menu bars built: $menus (want ${WANT_MENUS:-any})," \
            "log line asked for: ${WANT_LOG:-none}," \
-           "joypad restarts left to the poll: $deferred (want $([ "$threaded" = true ] && echo 1 || echo 0))" \
-           "$([ "$nomsg" = nomsg ] && echo ", driver instances with reports taken as messages: $msg (want 0)")"
+           "joypad restarts left to the poll: $deferred (want $([ "$threaded" = true ] && echo 1 || echo 0))"
       sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' | grep -av "ALSA lib\|Playlist\]" | tail -25
       failures=$((failures + 1))
    fi
@@ -374,16 +413,15 @@ scenario() {
 
 # (joypad driver starts: what the restarts make, and one for the
 # controller plugged in)
-scenario "read by the poll, kept" true 1 2 nomsg
-RETROARCH_INPUT_KEEP=0 scenario "RETROARCH_INPUT_KEEP=0" true 3 4 nomsg
-scenario "video not threaded" false 1 2 any
-RETROARCH_RAWINPUT_POLL=0 scenario "RETROARCH_RAWINPUT_POLL=0" true 0 4 any
-scenario "DirectInput" true 0 4 any dinput dinput
-WANT_WINDOW="0 0 0" RETROARCH_WINDOW_KEEP=0 scenario "RETROARCH_WINDOW_KEEP=0" true 1 2 nomsg
-WANT_WINDOW="2 0 2" RETROARCH_WINDOW_KEEP=2 scenario "window left up and not taken" true 1 2 nomsg
+scenario "read by the poll, kept" true 1 2
+RETROARCH_INPUT_KEEP=0 scenario "RETROARCH_INPUT_KEEP=0" true 3 4
+scenario "video not threaded" false 1 2
+scenario "DirectInput" true 0 4 dinput dinput
+WANT_WINDOW="0 0 0" RETROARCH_WINDOW_KEEP=0 scenario "RETROARCH_WINDOW_KEEP=0" true 1 2
+WANT_WINDOW="2 0 2" RETROARCH_WINDOW_KEEP=2 scenario "window left up and not taken" true 1 2
 EXTRA_CFG='input_player1_keyboard_index = "1"' \
    WANT_LOG='keyboards named by\|Found keyboard #1' \
-   scenario "the first port given a keyboard" true 1 2 nomsg
+   scenario "the first port given a keyboard" true 1 2
 # A port's keyboard is kept by what the keyboard is. Here the first
 # port is pinned to one that is not plugged in. No other port has a
 # keyboard of its own, so the port reads every keyboard - the core
@@ -391,44 +429,44 @@ EXTRA_CFG='input_player1_keyboard_index = "1"' \
 EXTRA_CFG='input_player1_keyboard_index = "1"
 input_player1_keyboard_device = "dead:beef"' \
    WANT_LOG="Port 1's keyboard \"dead:beef\" is not there: the port reads every keyboard" \
-   scenario "the first port pinned to a keyboard that is away" true 1 2 nomsg
+   scenario "the first port pinned to a keyboard that is away" true 1 2
 # The same for the port's mouse: pinned to one that is not plugged in,
 # with no other port having a mouse of its own, the port reads the
 # mouse its Mouse Index names, and the log says so.
 EXTRA_CFG='input_player1_mouse_device = "dead:beef"' \
    WANT_LOG="Port 1's mouse \"dead:beef\" is not there: the port reads the mouse its Mouse Index names" \
-   scenario "the first port pinned to a mouse that is away" true 1 2 nomsg
+   scenario "the first port pinned to a mouse that is away" true 1 2
 # "XInput for Xbox Controllers" on: XInput is loaded and asked for its
 # pads when the joypad driver starts. With none there, nothing changes.
 EXTRA_CFG='input_winraw_xinput_enable = "true"' \
-   scenario "XInput for Xbox controllers on" true 1 2 nomsg
+   scenario "XInput for Xbox controllers on" true 1 2
 # "Assign Ports on First Button Press" on: the first key gives the
 # first user its core port, and the core still sees both presses.
 EXTRA_CFG='input_assign_ports_on_button_press = "true"' \
    WANT_LOG='Keyboard assigned to core port 1' \
-   scenario "ports assigned on first press" true 1 2 nomsg
+   scenario "ports assigned on first press" true 1 2
 # SOCD cleaning on: a single key at a time goes through unchanged.
 EXTRA_CFG='input_socd_horizontal = "2"
 input_socd_vertical = "4"' \
-   scenario "SOCD cleaning on" true 1 2 nomsg
+   scenario "SOCD cleaning on" true 1 2
 # Input rotation on: buttons that are not directions are unchanged.
 EXTRA_CFG='input_rotation = "1"' \
-   scenario "input rotation on" true 1 2 nomsg
+   scenario "input rotation on" true 1 2
 # Automatic Mouse Grab: the pointer is captured, for that reason, when
 # the window gains focus; everything else as before.
 EXTRA_CFG='input_auto_mouse_grab = "true"
 frontend_log_level = "0"' WANT_LOG='Grab mouse state => ON (reasons 0x02)' \
-   scenario "automatic mouse grab" true 1 2 nomsg
+   scenario "automatic mouse grab" true 1 2
 # Background Keyboard Input on: the keyboard is registered as a sink;
 # with the window active the keys work as before.
 EXTRA_CFG='input_keyboard_background = "true"' \
-   scenario "background keyboard input on" true 1 2 nomsg
+   scenario "background keyboard input on" true 1 2
 VIDEO_DRIVER=gl VIDEO_STARTED='Found GL context' WANT_VIDEO=2 WANT_WINDOW="1 1 0" \
    WANT_MENUS=1 EXTRA_CFG='ui_menubar_enable = "true"' \
-   scenario "OpenGL" true 1 2 nomsg
+   scenario "OpenGL" true 1 2
 VIDEO_DRIVER=gl VIDEO_STARTED='Found GL context' WANT_VIDEO=3 WANT_WINDOW="2 2 0" \
    WANT_MENUS=1 EXTRA_CFG='ui_menubar_enable = "true"' \
-   RETROARCH_FULLSCREEN_IN_PLACE=0 scenario "OpenGL, toggle by restart" true 1 2 nomsg
+   RETROARCH_FULLSCREEN_IN_PLACE=0 scenario "OpenGL, toggle by restart" true 1 2
 
 # A key held when the window loses the focus: the core sees it let go
 # then. The key is released only after RetroArch has been closed from
@@ -436,10 +474,13 @@ VIDEO_DRIVER=gl VIDEO_STARTED='Found GL context' WANT_VIDEO=3 WANT_WINDOW="2 2 0
 # button is left held by switching windows. $1 name, $2 input driver.
 
 # Gives @1 the focus: there is no window manager, so by a click in it,
-# as the scenarios above do for RetroArch's window.
+# as the scenarios above do for RetroArch's window, and by Windows' own
+# foreground call on @2, the window's title or class, which Wine 10
+# needs as well.
 focus_on() {
    xdotool mousemove --window "$1" 40 40 click 1 2>/dev/null
    xdotool windowfocus "$1" 2>/dev/null
+   ( cd "$work" && WINEDEBUG=-all $WINE ./front.exe "$2" ) >/dev/null 2>&1
    sleep 0.5
    [ "$(xdotool getwindowfocus 2>/dev/null)" = "$1" ]
 }
@@ -448,6 +489,8 @@ focus_lost() {
    if [ -n "${ONLY:-}" ]; then
       case "focus lost: $name" in *"$ONLY"*) ;; *) return ;; esac
    fi
+   turn=$((turn + 1))
+   [ $(( (turn - 1) % lanes )) = "$lane" ] || return
    write_cfg true "$2" "$2"
    ( cd "$root" && WINEDEBUG=-all exec $WINE ./retroarch.exe --verbose \
         -c "Z:$(echo "$work/retroarch.cfg" | sed 's|/|\\|g')" \
@@ -471,11 +514,17 @@ focus_lost() {
       return
    fi
    sleep 2
-   focus_on "$wid" || echo "       (RetroArch's window would not take the focus)"
+   focus_on "$wid" RetroArch || echo "       (RetroArch's window would not take the focus)"
    sleep 1
    xdotool keydown z; sleep 1.5
-   focus_on "$other" || echo "       (the other window would not take the focus)"
-   sleep 1.5
+   focus_on "$other" "Other window" || echo "       (the other window would not take the focus)"
+   # The release reaches the core on its next poll after Wine hands the
+   # focus over, which a loaded runner can take well past a fixed wait:
+   # watch the log for it, for at most 15 s
+   for i in $(seq 1 60); do
+      [ "$(count "$log" 'smoke core\] joypad B released')" -gt 0 ] && break
+      sleep 0.25
+   done
    ( cd "$work" && WINEDEBUG=-all $WINE ./close.exe ) >/dev/null 2>&1
    for i in $(seq 1 30); do kill -0 $app 2>/dev/null || break; sleep 0.5; done
    xdotool keyup z

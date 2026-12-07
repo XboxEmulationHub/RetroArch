@@ -27,6 +27,7 @@
 #include <boolean.h>
 #include <encodings/crc32.h>
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 
 #define W 24
 #define H 16
@@ -202,6 +203,108 @@ static bool abort_now(void *ud)
    return true;
 }
 
+/* A compressed image read from a file keeps the bytes it was read
+ * into; one from a caller's buffer takes a copy of them. */
+static void check_compressed_source(void)
+{
+   static uint8_t dds[128 + 8];
+   static const char *path = "image_loader_keep.dds";
+   struct texture_image img;
+   image_texture_request_t req;
+   FILE *f;
+
+   memset(dds, 0, sizeof(dds));
+   memcpy(dds, "DDS ", 4);
+   dds[4]  = 124;
+   dds[8]  = 0x07; dds[9] = 0x10; /* caps, height, width, pixel format */
+   dds[12] = 4;                   /* height */
+   dds[16] = 4;                   /* width */
+   dds[76] = 32;                  /* pixel format size */
+   dds[80] = 4;                   /* fourcc */
+   memcpy(dds + 84, "DXT1", 4);
+   memset(dds + 128, 0x5a, 8);
+
+   memset(&req, 0, sizeof(req));
+   req.want_compressed = true;
+
+   memset(&img, 0, sizeof(img));
+   CHECK(image_texture_load_buffer_request(&img, IMAGE_TYPE_DDS, dds,
+            sizeof(dds), &req, NULL, NULL) && img.compressed,
+         "a DDS from a buffer gives its compressed payload");
+   if (img.compressed)
+      CHECK(!img.compressed->source && img.compressed->storage != dds,
+            "and copies it: the buffer is the caller's");
+   image_texture_free(&img);
+
+   if (!(f = fopen(path, "wb")))
+      return;
+   fwrite(dds, 1, sizeof(dds), f);
+   fclose(f);
+   memset(&img, 0, sizeof(img));
+   CHECK(image_texture_load_request(&img, path, &req, NULL, NULL)
+         && img.compressed, "a DDS from a file gives its compressed payload");
+   if (img.compressed)
+   {
+      CHECK(img.compressed->source != NULL,
+            "and keeps the bytes it was read into");
+      CHECK(!memcmp(img.compressed->mips[0].data, dds + 128, 8),
+            "where the first mip lies");
+   }
+   image_texture_free(&img);
+   remove(path);
+}
+
+/* Loads capped through image_texture_downscale_sink, from a buffer and
+ * from a file, give what the whole load plus image_texture_scale does:
+ * caps that box exactly, box then sinc, and sinc alone */
+static void check_capped(const uint8_t *png, size_t len)
+{
+   static const unsigned caps[] = { 0, 7, 10, 12, 16, 20, 23, 24, 40 };
+   const char *path = "image_loader_capped.png";
+   image_texture_request_t req;
+   unsigned i;
+   int rgba;
+   FILE *f;
+
+   if (!(f = fopen(path, "wb")))
+      return;
+   fwrite(png, 1, len, f);
+   fclose(f);
+   for (rgba = 0; rgba < 2; rgba++)
+      for (i = 0; i < sizeof(caps) / sizeof(caps[0]); i++)
+      {
+         struct texture_image ref, buf, file;
+         bool ok;
+         memset(&req, 0, sizeof(req));
+         req.rgba = rgba != 0;
+         memset(&ref, 0, sizeof(ref));
+         memset(&buf, 0, sizeof(buf));
+         memset(&file, 0, sizeof(file));
+         ok = image_texture_load_buffer_request(&ref, IMAGE_TYPE_PNG, png,
+                  len, &req, NULL, NULL)
+            && image_texture_load_buffer_sink(NULL, NULL, &buf,
+                  IMAGE_TYPE_PNG, png, len, &req, caps[i],
+                  &image_texture_downscale_sink)
+            && image_texture_load_request_sink(&file, path, &req, caps[i],
+                  &image_texture_downscale_sink);
+         image_texture_scale(&ref,  0, caps[i]);
+         image_texture_scale(&buf,  0, caps[i]);
+         image_texture_scale(&file, 0, caps[i]);
+         CHECK(ok
+               && buf.width  == ref.width  && buf.height  == ref.height
+               && file.width == ref.width  && file.height == ref.height
+               && !memcmp(buf.pixels, ref.pixels,
+                  (size_t)ref.width * ref.height * 4)
+               && !memcmp(file.pixels, ref.pixels,
+                  (size_t)ref.width * ref.height * 4),
+               "a capped load is the whole load scaled to the cap");
+         image_texture_free(&ref);
+         image_texture_free(&buf);
+         image_texture_free(&file);
+      }
+   remove(path);
+}
+
 int main(void)
 {
    size_t len = 0, apng_len = 0;
@@ -210,6 +313,9 @@ int main(void)
    struct texture_image ref, img;
    image_texture_request_t req;
    image_loader_t *l;
+
+   check_compressed_source();
+   check_capped(png, len);
 
    memset(&ref, 0, sizeof(ref));
    memset(&req, 0, sizeof(req));

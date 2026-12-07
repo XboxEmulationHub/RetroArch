@@ -29,6 +29,23 @@
 
 RETRO_BEGIN_DECLS
 
+/* Moves @atlas's samples into storage the consumer makes with @storage
+ * - memory it can sample them from in place - and keeps them there as
+ * the atlas grows, each buffer it moves out of handed to
+ * @storage_free, the last when the font goes. False, with the atlas
+ * where it was, when the storage cannot be had. */
+bool font_atlas_place(struct font_atlas *atlas,
+      void *(*storage)(void *user, size_t size),
+      void (*storage_free)(void *user, void *buffer), void *user);
+
+/* Adds the rectangle @pos..@end, its corners packed as dirty_xy0 and
+ * dirty_xy1 are, to the @*n rectangles of @r, which holds
+ * FONT_ATLAS_DIRTY_MAX: when it is full, of the rectangles and the new
+ * one the two whose union adds least are joined. For a consumer that
+ * keeps the regions it has staged since its last upload. */
+void font_dirty_rects_add(unsigned (*r)[2], unsigned *n,
+      unsigned pos, unsigned end);
+
 /* How many rectangles @a's dirty region is sent as */
 static INLINE unsigned font_atlas_dirty_rects(const struct font_atlas *a)
 {
@@ -272,6 +289,7 @@ typedef struct font_params_resolved
    float x;
    float y;
    float scale;
+   float x_scale;          /* Never 0 */
    float drop_mod;
    float drop_alpha;
    float color[4];         /* RGBA, 0..1, from the packed colour */
@@ -294,6 +312,34 @@ int font_renderer_get_message_width(
       const char *msg, size_t msg_len, float scale);
 
 int font_driver_get_message_width(void *font_data, const char *msg, size_t len, float scale);
+
+/* The x, from the left end of the drawn line, of a caret before byte at
+ * of the one-line text line, len bytes: where it lands among the glyphs
+ * as drawn, Hebrew and Arabic laid out right to left */
+int font_driver_get_caret_x(void *font_data, const char *line,
+      size_t len, size_t at, float scale);
+
+#ifdef HAVE_LANGEXTRA
+/* Presentation forms of the Arabic block, indexed by the low byte of
+ * the codepoint: isolated, final, initial, medial; 0 where none */
+extern const uint16_t font_driver_arabic_shapes[0x100][0x4];
+
+/* The one-line msg as font_driver_render_msg() draws it, read left to
+ * right, written to s, len bytes and at least FONT_LAYOUT_LINE_SIZE.
+ * Returns its length, or 0 for a line with nothing right-to-left, more
+ * than one line, or one too long to lay out; *rtl is set for a
+ * right-to-left line. Text drawn after FONT_LRO is drawn as given, so a
+ * caller that cuts this result can draw the cut piece behind that
+ * mark. */
+#define FONT_LAYOUT_LINE_SIZE 1536
+#define FONT_LRO "\xE2\x80\xAD"
+size_t font_driver_layout_line(const char *msg, size_t msg_len,
+      char *s, size_t len, bool *rtl);
+
+/* True when the len-byte character at s is a combining mark, drawn on
+ * the glyph before it */
+bool font_driver_is_mark(const char *s, size_t len);
+#endif
 
 /* Would rebuilding this font at this path and size produce the font
  * that is already there? Lets a caller skip a rebuild that would

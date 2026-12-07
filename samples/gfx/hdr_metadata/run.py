@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[3]
@@ -17,7 +18,10 @@ vulkan = (root / "gfx/drivers/vulkan.c").read_text(encoding="utf-8")
 
 
 def source_block(source, marker, semicolon=False):
+    # The definition, not a declaration ahead of it
     start = source.index(marker)
+    while source.index(";", start) < source.index("{", start):
+        start = source.index(marker, start + 1)
     brace = source.index("{", start)
     depth = 1
     end = brace + 1
@@ -42,7 +46,9 @@ with tempfile.TemporaryDirectory(prefix="retroarch-hdr-query-") as directory:
     directory = Path(directory)
     (directory / "provider.inc").write_text(source[start:end], encoding="utf-8")
     (directory / "fp16.inc").write_text(source_block(source,
-            "bool video_driver_supports_fp16_source("), encoding="utf-8")
+            "static bool video_driver_fp16_source_in(")
+        + source_block(source, "bool video_driver_supports_fp16_source("),
+        encoding="utf-8")
     (directory / "dxgi.inc").write_text(dxgi, encoding="utf-8")
     cc = shlex.split(os.environ.get("CC", "cc"))
     flags = shlex.split(os.environ.get("CFLAGS", ""))
@@ -111,3 +117,5 @@ with tempfile.TemporaryDirectory(prefix="retroarch-hdr-query-") as directory:
                             str(root / "libretro-common/rthreads/rthreads.c"),
                             "-o", str(target)] + libs, check=True)
             subprocess.run([str(target)], check=True)
+
+subprocess.run([sys.executable, str(Path(__file__).with_name("planar_strides.py"))], check=True)

@@ -275,7 +275,8 @@ typedef struct
     * 8 KiB thread stacks.  mc_scratch is the motion-compensation
     * edge-emulation buffer (worst case is the 10-bit path: a
     * 160x160 block of uint16 pixels, 50 KiB); iht_scratch holds the
-    * inverse-transform row-pass output for the largest transform. */
+    * inverse-transform row-pass output for the largest transform;
+    * coefficient decoding reuses it before each inverse transform. */
    uint16_t  mc_scratch[80 * 2 * 80 * 2];
    rvp9_tran iht_scratch[32 * 32];
    /* rvp9_convolve8's horizontal-pass intermediate; separate from
@@ -339,6 +340,13 @@ void rvp9_set_tile_pool(rvp9_dec *d, void *pool, unsigned threads);
 /* Release all buffers owned by the decoder.  The rvp9_dec itself is
  * caller-owned.  Safe on a zero-initialised or partially set-up state. */
 void rvp9_free(rvp9_dec *d);
+
+/* Acquire on the decode owner thread for a displayed software frame's Y
+ * pointer. Its planes remain immutable across later decoding, geometry
+ * changes and decoder free. Release each successful lease exactly once on
+ * any thread. Returns NULL when the decoder does not own that picture. */
+void *rvp9_retain_planes(const rvp9_dec *d, const uint8_t *y);
+void rvp9_release_planes(void *owner);
 
 RETRO_END_DECLS
 

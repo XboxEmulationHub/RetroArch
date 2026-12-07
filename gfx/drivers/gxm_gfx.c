@@ -52,10 +52,6 @@
 #include "../../configuration.h"
 #include "../../input/input_osk.h"
 
-/* Forward declaration
-   TODO/FIXME - check if this custom memcpy is genuinely more efficient */
-extern void *memcpy_neon(void *dst, const void *src, size_t n);
-
 /* Defines */
 
 #define RGBA8(r,g,b,a) ((((a)&0xFF)<<24) | (((b)&0xFF)<<16) | (((g)&0xFF)<<8) | (((r)&0xFF)<<0))
@@ -430,7 +426,7 @@ static void fragment_usse_free(SceUID uid)
 }
 
 static void matrix_init_orthographic(float *m, float left, float right,
-      float bottom, float top, float near, float far)
+      float bottom, float top, float z_near, float z_far)
 {
    m[0x0] = 2.0f/(right-left);
    m[0x4] = 0.0f;
@@ -444,8 +440,8 @@ static void matrix_init_orthographic(float *m, float left, float right,
 
    m[0x2] = 0.0f;
    m[0x6] = 0.0f;
-   m[0xA] = -2.0f/(far-near);
-   m[0xE] = (far+near)/(far-near);
+   m[0xA] = -2.0f/(z_far-z_near);
+   m[0xE] = (z_far+z_near)/(z_far-z_near);
 
    m[0x3] = 0.0f;
    m[0x7] = 0.0f;
@@ -1236,7 +1232,8 @@ static gxm_texture_t *gxm_create_empty_texture_format(unsigned int w,
 
    memset(texture, 0, sizeof(gxm_texture_t));
 
-   tex_size =  w * h * tex_format_to_bytespp(format);
+   /* Rows are gxm_texture_get_stride() apart: the width to 8 */
+   tex_size = ((w + 7) & ~7) * h * tex_format_to_bytespp(format);
 
    /* Allocate a GPU buffer for the texture */
    texture_data = gpu_alloc(
@@ -1296,6 +1293,26 @@ static unsigned int gxm_texture_get_stride(const gxm_texture_t *texture)
 {
    return ((sceGxmTextureGetWidth(&texture->gxm_tex) + 7) & ~7)
       * tex_format_to_bytespp(sceGxmTextureGetFormat(&texture->gxm_tex));
+}
+
+/* @height rows of @row_len bytes from @src, @pitch bytes apart, into a
+ * texture's rows @stride bytes apart; one copy when the two line up.
+ * @row_len is no more than either. */
+static void gxm_copy_rows(void *dst, unsigned stride, const void *src,
+      unsigned pitch, unsigned row_len, unsigned height)
+{
+   uint8_t       *out = (uint8_t*)dst;
+   const uint8_t *in  = (const uint8_t*)src;
+
+   if (!height)
+      return;
+   if (stride == pitch)
+   {
+      memcpy(out, in, (size_t)pitch * (height - 1) + row_len);
+      return;
+   }
+   for (; height; height--, out += stride, in += pitch)
+      memcpy(out, in, row_len);
 }
 
 static void gxm_texture_set_filters(gxm_texture_t *texture,
@@ -1671,6 +1688,49 @@ static gxm_texture_t *gxm_font_make_texture(struct font_atlas *atlas)
    return texture;
 }
 
+/* Copies each of the atlas's dirty rectangles into the texture, one row
+ * at a time, clamped to the texture as well as the atlas: an atlas the
+ * texture could not follow is larger than it. An empty or inverted
+ * rectangle takes all of both. */
+static void gxm_font_upload_dirty(vita_font_t *font)
+{
+   unsigned i, j;
+   unsigned n             = font_atlas_dirty_rects(font->atlas);
+   unsigned stride        = gxm_texture_get_stride(font->texture);
+   uint8_t *tex32         = sceGxmTextureGetData(&font->texture->gxm_tex);
+   const uint8_t *frame32 = font->atlas->buffer;
+   unsigned pitch         = font->atlas->width;
+   unsigned w             = sceGxmTextureGetWidth(&font->texture->gxm_tex);
+   unsigned h             = sceGxmTextureGetHeight(&font->texture->gxm_tex);
+   if (w > pitch)
+      w = pitch;
+   if (h > font->atlas->height)
+      h = font->atlas->height;
+   for (i = 0; i < n; i++)
+   {
+      unsigned xy0, xy1, x0, y0, x1, y1;
+      font_atlas_dirty_rect(font->atlas, i, &xy0, &xy1);
+      x0 = VIDEO_SCALE_W(xy0);
+      y0 = VIDEO_SCALE_H(xy0);
+      x1 = VIDEO_SCALE_W(xy1);
+      y1 = VIDEO_SCALE_H(xy1);
+      if (x1 <= x0 || y1 <= y0 || x1 > pitch || y1 > font->atlas->height)
+      {
+         x0 = 0;
+         y0 = 0;
+         x1 = pitch;
+         y1 = font->atlas->height;
+      }
+      if (x1 > w)
+         x1 = w;
+      if (y1 > h)
+         y1 = h;
+      for (j = y0; j < y1 && x0 < x1; j++)
+         memcpy(tex32 + x0 + j * stride, frame32 + x0 + j * pitch, x1 - x0);
+   }
+   font->atlas->dirty = false;
+}
+
 static void *gxm_font_init(void *data,
       const char *font_path, float font_size,
       bool is_threaded)
@@ -1696,6 +1756,9 @@ static void *gxm_font_init(void *data,
 
    /* The atlas may grow; the texture follows it */
    atlas->max_dims = VIDEO_SCALE_PACK(2048, 2048);
+   /* Cells are copied into the texture the GPU samples, and as many
+    * frames as swaps may be pending can still be drawing from it */
+   atlas->inflight = DISPLAY_MAX_PENDING_SWAPS;
 
    if (!(font->texture = gxm_font_make_texture(atlas)))
       goto error;
@@ -1777,30 +1840,7 @@ static void gxm_font_render_message(
    do \
    { \
       if (font->atlas->dirty) \
-      { \
-         unsigned j; \
-         unsigned int stride    = gxm_texture_get_stride(font->texture); \
-         uint8_t *tex32         = sceGxmTextureGetData(&font->texture->gxm_tex); \
-         const uint8_t *frame32 = font->atlas->buffer; \
-         unsigned int pitch     = font->atlas->width; \
-         /* Copy only the dirty rectangle tracked by the font \
-          * renderers, one row at a time */ \
-         unsigned int x0        = VIDEO_SCALE_W(font->atlas->dirty_xy0); \
-         unsigned int y0        = VIDEO_SCALE_H(font->atlas->dirty_xy0); \
-         unsigned int x1        = VIDEO_SCALE_W(font->atlas->dirty_xy1); \
-         unsigned int y1        = VIDEO_SCALE_H(font->atlas->dirty_xy1); \
-         if (x1 <= x0 || y1 <= y0 || x1 > pitch || y1 > font->atlas->height) \
-         { \
-            x0 = 0; \
-            y0 = 0; \
-            x1 = pitch; \
-            y1 = font->atlas->height; \
-         } \
-         for (j = y0; j < y1; j++) \
-            memcpy(tex32 + x0 + j * stride, \
-                  frame32 + x0 + j * pitch, x1 - x0); \
-         font->atlas->dirty = false; \
-      } \
+         gxm_font_upload_dirty(font); \
       gxm_draw_texture_tint_part_scale(font->texture, \
             x + ((glyph)->draw_offset_x + (pen_x)) * scale, \
             y + ((glyph)->draw_offset_y + (pen_y)) * scale, \
@@ -2074,13 +2114,42 @@ static void gxm_common_dialog_update(void)
    sceCommonDialogUpdate(&param);
 }
 
+/* The core's frame into the texture it is drawn from, made anew when
+ * its size changes. Only the frame's @dims of each row are copied: a
+ * row of the frame can be longer than the texture's. */
+static void gxm_upload_frame(vita_video_t *vita, const void *frame,
+      unsigned dims, unsigned pitch)
+{
+   if (vita->dims != dims && vita->texture)
+   {
+      if (gxm_initialized)
+         sceGxmFinish(gxm_context);
+      gxm_free_texture(vita->texture);
+      vita->texture = NULL;
+   }
+
+   if (!vita->texture)
+   {
+      vita->dims    = dims;
+      vita->texture = gxm_create_empty_texture_format(VIDEO_SCALE_W(dims),
+            VIDEO_SCALE_H(dims), vita->format);
+      if (!vita->texture)
+         return;
+      gxm_texture_set_filters(vita->texture, vita->tex_filter,
+            vita->tex_filter);
+   }
+
+   gxm_copy_rows(sceGxmTextureGetData(&vita->texture->gxm_tex),
+         gxm_texture_get_stride(vita->texture), frame, pitch,
+         VIDEO_SCALE_W(dims)
+         * ((vita->format == SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB) ? 4 : 2),
+         VIDEO_SCALE_H(dims));
+}
+
 static bool gxm_frame(void *data, const void *frame,
       unsigned dims, uint64_t frame_count,
       unsigned pitch, const char *msg, video_frame_info_t *video_info)
 {
-   unsigned width = VIDEO_SCALE_W(dims);
-   unsigned height = VIDEO_SCALE_H(dims);
-   void *tex_p;
    gxm_display_data_t displayData;
    vita_video_t *vita                     = (vita_video_t *)data;
    unsigned temp_width                    = PSP_FB_WIDTH;
@@ -2094,60 +2163,9 @@ static bool gxm_frame(void *data, const void *frame,
    bool statistics_show                   = video_info->statistics_show;
    struct font_params *osd_params         = (struct font_params*)&video_info->osd_stat_params;
 
-   if (frame)
-   {
-      if (!(vita->texture && sceGxmTextureGetData(&vita->texture->gxm_tex)==frame))
-      {
-         unsigned i;
-         unsigned int stride;
-
-         if (vita->dims != dims && vita->texture)
-         {
-            if (gxm_initialized)
-               sceGxmFinish(gxm_context);
-            gxm_free_texture(vita->texture);
-            vita->texture = NULL;
-         }
-
-         if (!vita->texture)
-         {
-            vita->dims    = dims;
-            vita->texture = gxm_create_empty_texture_format(width, height,
-                  vita->format);
-            gxm_texture_set_filters(vita->texture, vita->tex_filter,
-                  vita->tex_filter);
-         }
-         tex_p  = sceGxmTextureGetData(&vita->texture->gxm_tex);
-         stride = gxm_texture_get_stride(vita->texture);
-
-         if (vita->format == SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB)
-         {
-            const uint32_t *frame32;
-            uint32_t *tex32;
-            stride                     /= 4;
-            pitch                      /= 4;
-            tex32 = tex_p;
-            frame32 = frame;
-
-            for (i = 0; i < height; i++)
-               memcpy_neon(&tex32[i*stride], &frame32[i*pitch],
-                     pitch*sizeof(uint32_t));
-         }
-         else
-         {
-            const uint16_t *frame16;
-            uint16_t *tex16;
-            stride                 /= 2;
-            pitch                  /= 2;
-            tex16 = tex_p;
-            frame16 = frame;
-
-            for (i = 0; i < height; i++)
-               memcpy_neon(&tex16[i*stride], &frame16[i*pitch],
-                     width*sizeof(uint16_t));
-         }
-      }
-   }
+   if (frame && !(vita->texture
+            && sceGxmTextureGetData(&vita->texture->gxm_tex) == frame))
+      gxm_upload_frame(vita, frame, dims, pitch);
 
    if (vita->should_resize)
       gxm_update_viewport(vita);
@@ -2478,7 +2496,6 @@ static void gxm_set_texture_frame(void *data,
       const void *frame, bool rgb32,
       unsigned dims, float alpha)
 {
-   unsigned i;
    void *tex_p;
    unsigned int stride;
    vita_video_t *vita = (vita_video_t*)data;
@@ -2518,31 +2535,10 @@ static void gxm_set_texture_frame(void *data,
    tex_p  = sceGxmTextureGetData(&vita->menu.texture->gxm_tex);
    stride = gxm_texture_get_stride(vita->menu.texture);
 
-   /* Copy row-by-row via memcpy rather than pixel-by-pixel.  The
-    * texture stride (destination) can differ from the source pitch
-    * (width * bpp) for alignment reasons, so a single memcpy of the
-    * whole buffer isn't safe when stride != width*bpp, but a per-row
-    * memcpy handles both cases and is materially faster than the
-    * previous nested loop with per-pixel indexing. */
-   if (rgb32)
    {
-      uint32_t       *tex32   = (uint32_t*)tex_p;
-      const uint32_t *frame32 = (const uint32_t*)frame;
-      size_t          rowlen  = (size_t)VIDEO_SCALE_W(dims) * 4;
-
-      stride /= 4;
-      for (i = 0; i < VIDEO_SCALE_H(dims); i++)
-         memcpy(tex32 + i * stride, frame32 + i * VIDEO_SCALE_W(dims), rowlen);
-   }
-   else
-   {
-      uint16_t       *tex16   = (uint16_t*)tex_p;
-      const uint16_t *frame16 = (const uint16_t*)frame;
-      size_t          rowlen  = (size_t)VIDEO_SCALE_W(dims) * 2;
-
-      stride /= 2;
-      for (i = 0; i < VIDEO_SCALE_H(dims); i++)
-         memcpy(tex16 + i * stride, frame16 + i * VIDEO_SCALE_W(dims), rowlen);
+      unsigned row_len = VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2);
+      gxm_copy_rows(tex_p, stride, frame, row_len, row_len,
+            VIDEO_SCALE_H(dims));
    }
 }
 
@@ -2555,9 +2551,6 @@ static void gxm_set_texture_enable(void *data, bool state, bool full_screen)
 static uintptr_t gxm_load_texture(void *video_data, void *data,
       bool threaded, enum texture_filter_type filter_type)
 {
-   unsigned int stride, pitch, j;
-   uint32_t             *tex32    = NULL;
-   const uint32_t *frame32        = NULL;
    struct texture_image *image    = (struct texture_image*)data;
    gxm_texture_t *texture = gxm_create_empty_texture_format(
          image->width, image->height,
@@ -2572,18 +2565,9 @@ static uintptr_t gxm_load_texture(void *video_data, void *data,
             SCE_GXM_TEXTURE_FILTER_LINEAR,
             SCE_GXM_TEXTURE_FILTER_LINEAR);
 
-   stride                      = gxm_texture_get_stride(texture);
-   stride                     /= 4;
-
-   tex32                       = sceGxmTextureGetData(&texture->gxm_tex);
-   frame32                     = image->pixels;
-   pitch                       = image->width;
-
-   for (j = 0; j < image->height; j++)
-         memcpy_neon(
-               &tex32[j*stride],
-               &frame32[j*pitch],
-               pitch * sizeof(uint32_t));
+   gxm_copy_rows(sceGxmTextureGetData(&texture->gxm_tex),
+         gxm_texture_get_stride(texture), image->pixels, image->width * 4,
+         image->width * 4, image->height);
 
    return (uintptr_t)texture;
 }
@@ -2593,8 +2577,6 @@ static uintptr_t gxm_load_texture(void *video_data, void *data,
 static enum video_texture_update gxm_update_texture(void *video_data,
       uintptr_t id, const struct texture_image *ti, bool threaded)
 {
-   unsigned int stride, j;
-   uint32_t       *tex32;
    gxm_texture_t *texture = (gxm_texture_t*)id;
 
    if (     !texture || !ti || !ti->pixels || ti->pix10 || ti->fp16
@@ -2604,11 +2586,9 @@ static enum video_texture_update gxm_update_texture(void *video_data,
          || sceGxmTextureGetHeight(&texture->gxm_tex) != ti->height)
       return VIDEO_TEXTURE_UPDATE_REFUSED;
 
-   stride = gxm_texture_get_stride(texture) / 4;
-   tex32  = sceGxmTextureGetData(&texture->gxm_tex);
-   for (j = 0; j < ti->height; j++)
-      memcpy_neon(&tex32[j * stride], &ti->pixels[j * ti->width],
-            ti->width * sizeof(uint32_t));
+   gxm_copy_rows(sceGxmTextureGetData(&texture->gxm_tex),
+         gxm_texture_get_stride(texture), ti->pixels, ti->width * 4,
+         ti->width * 4, ti->height);
 
    return VIDEO_TEXTURE_UPDATE_DONE;
 }
@@ -3097,5 +3077,6 @@ gfx_display_ctx_driver_t gfx_display_ctx_gxm = {
    true,
    true,
    gfx_display_gxm_scissor_begin,
-   gfx_display_gxm_scissor_end
+   gfx_display_gxm_scissor_end,
+   NULL /* music_upload_row */,
 };

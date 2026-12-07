@@ -68,8 +68,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
 
 #ifdef WEBOS
 /* Switch Pro on webOS — working physical remap. */
@@ -96,8 +96,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3) \
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3) \
 DECL_MENU(11)
 #endif
 
@@ -124,8 +124,8 @@ DECL_AXIS_EX(l_y_plus,  +1, "Left Thumbstick Y+")  /* SDL_GAMEPAD_AXIS_LEFTY    
 DECL_AXIS_EX(l_y_minus, -1, "Left Thumbstick Y-")  /* SDL_GAMEPAD_AXIS_LEFTY            */ \
 DECL_AXIS_EX(r_x_plus,  +2, "Right Thumbstick X+") /* SDL_GAMEPAD_AXIS_RIGHTX           */ \
 DECL_AXIS_EX(r_x_minus, -2, "Right Thumbstick X-") /* SDL_GAMEPAD_AXIS_RIGHTX           */ \
-DECL_AXIS_EX(r_y_plus,  -3, "Right Thumbstick Y+") /* SDL_GAMEPAD_AXIS_RIGHTY           */ \
-DECL_AXIS_EX(r_y_minus, +3, "Right Thumbstick Y-") /* SDL_GAMEPAD_AXIS_RIGHTY           */ \
+DECL_AXIS_EX(r_y_plus,  +3, "Right Thumbstick Y+") /* SDL_GAMEPAD_AXIS_RIGHTY           */ \
+DECL_AXIS_EX(r_y_minus, -3, "Right Thumbstick Y-") /* SDL_GAMEPAD_AXIS_RIGHTY           */ \
 DECL_MENU_EX(5, "Guide")                           /* SDL_GAMEPAD_BUTTON_GUIDE          */
 
 /* A PS3 controller under SDL's own driver for it (SDL_JOYSTICK_HIDAPI_PS3)
@@ -199,8 +199,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
 
 #define XPERIA_PLAY_DEFAULT_BINDS \
 DECL_BTN_EX(a, 4, "Circle") \
@@ -227,34 +227,6 @@ DECL_AXIS(r_y_minus, +3)
 #endif
 
 #ifdef __QNX__
-#define QNX_DEFAULT_BINDS \
-DECL_BTN(a, 3) \
-DECL_BTN(b, 2 ) \
-DECL_BTN(x, 4 ) \
-DECL_BTN(y, 1 ) \
-DECL_BTN(start, 10) \
-DECL_BTN(select, 9 ) \
-DECL_MENU(13) \
-DECL_BTN(up, 16 ) \
-DECL_BTN(down, 17) \
-DECL_BTN(left, 18 ) \
-DECL_BTN(right, 19 ) \
-DECL_BTN(l, 5 ) \
-DECL_BTN(r, 6 ) \
-DECL_BTN(l2, 7 ) \
-DECL_BTN(r2, 8 ) \
-DECL_BTN(l3, 11 ) \
-DECL_BTN(r3, 12 ) \
-DECL_BTN(enable_hotkey, 0) \
-DECL_AXIS(l_x_plus,  +0) \
-DECL_AXIS(l_x_minus, -0) \
-DECL_AXIS(l_y_plus,  +1) \
-DECL_AXIS(l_y_minus, -1) \
-DECL_AXIS(r_x_plus,  +2) \
-DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
-
 #define QNX_DUALSHOCK_BINDS \
 DECL_BTN(a, 3) \
 DECL_BTN(b, 2 ) \
@@ -280,8 +252,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
 #endif
 
 #define PSPINPUT_DEFAULT_BINDS \
@@ -567,8 +539,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
 
 #define GXINPUT_WIIMOTE_DEFAULT_BINDS \
 DECL_BTN_EX(a, 31, "2") \
@@ -668,8 +640,8 @@ DECL_AXIS(l_y_plus,  +1) \
 DECL_AXIS(l_y_minus, -1) \
 DECL_AXIS(r_x_plus,  +2) \
 DECL_AXIS(r_x_minus, -2) \
-DECL_AXIS(r_y_plus,  -3) \
-DECL_AXIS(r_y_minus, +3)
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
 
 #ifndef _XBOX
 #define XINPUT_DEFAULT_BINDS \
@@ -780,8 +752,8 @@ DECL_AXIS(r_y_minus, -3)
 
 #ifdef HAVE_OPENXR
 /* The headset's controllers (input_openxr.c): the RetroPad's ids as
- * buttons, the sticks as axes 0 to 3 with Y down, L2 and R2 as axes 4
- * and 5. */
+ * buttons, the menu button as 16 with Menu Toggle on it, the sticks as
+ * axes 0 to 3 with Y down, L2 and R2 as axes 4 and 5. */
 #define OPENXR_DEFAULT_BINDS \
 DECL_BTN(b, 0) \
 DECL_BTN(y, 1) \
@@ -799,6 +771,7 @@ DECL_BTN(l2, 12) \
 DECL_BTN(r2, 13) \
 DECL_BTN(l3, 14) \
 DECL_BTN(r3, 15) \
+DECL_MENU_EX(16, "Menu") \
 DECL_AXIS(l2, +4) \
 DECL_AXIS(r2, +5) \
 DECL_AXIS(l_x_plus,  +0) \
@@ -837,8 +810,132 @@ DECL_AXIS(r_y_minus, +3) \
 DECL_AXIS(l2, +4) \
 DECL_AXIS(r2, +5)
 
+#ifdef HAVE_HID
+/* The hid joypad driver's 8BitDo pads, numbered as their reports number
+ * them (input/connect/connect_8bitdo.c), for the ones with no profile
+ * of their own */
+#define HID_8BITDO_BINDS \
+DECL_BTN(a, 0) \
+DECL_BTN(b, 1) \
+DECL_BTN(x, 3) \
+DECL_BTN(y, 4) \
+DECL_BTN(l, 6) \
+DECL_BTN(r, 7) \
+DECL_BTN(l2, 8) \
+DECL_BTN(r2, 9) \
+DECL_BTN(select, 10) \
+DECL_BTN(start, 11) \
+DECL_BTN(l3, 13) \
+DECL_BTN(r3, 14) \
+DECL_BTN(up, h0up) \
+DECL_BTN(down, h0down) \
+DECL_BTN(left, h0left) \
+DECL_BTN(right, h0right) \
+DECL_AXIS(l_x_plus,  +0) \
+DECL_AXIS(l_x_minus, -0) \
+DECL_AXIS(l_y_plus,  +1) \
+DECL_AXIS(l_y_minus, -1) \
+DECL_AXIS(r_x_plus,  +4) \
+DECL_AXIS(r_x_minus, -4) \
+DECL_AXIS(r_y_plus,  +5) \
+DECL_AXIS(r_y_minus, -5)
+
+/* The hid joypad driver's pads that give the RetroPad's own buttons -
+ * the DualSense's handler, for the pads that pass for one, and the
+ * GameCube adapters' in their PC mode */
+/* An Xbox pad on Windows' HID driver, as winusb reads it: A, B, X, Y,
+ * LB, RB, View, Menu, LS, RS; the triggers on 4 and 5 */
+#define HID_XBOX_BINDS \
+DECL_BTN(a, 1) \
+DECL_BTN(b, 0) \
+DECL_BTN(x, 3) \
+DECL_BTN(y, 2) \
+DECL_BTN(l, 4) \
+DECL_BTN(r, 5) \
+DECL_BTN(select, 6) \
+DECL_BTN(start, 7) \
+DECL_BTN(l3, 8) \
+DECL_BTN(r3, 9) \
+DECL_BTN(up, h0up) \
+DECL_BTN(down, h0down) \
+DECL_BTN(left, h0left) \
+DECL_BTN(right, h0right) \
+DECL_AXIS(l2, +4) \
+DECL_AXIS(r2, +5) \
+DECL_AXIS(l_x_plus,  +0) \
+DECL_AXIS(l_x_minus, -0) \
+DECL_AXIS(l_y_plus,  +1) \
+DECL_AXIS(l_y_minus, -1) \
+DECL_AXIS(r_x_plus,  +2) \
+DECL_AXIS(r_x_minus, -2) \
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
+
+#define HID_RETROPAD_BINDS \
+DECL_BTN(b, 0) \
+DECL_BTN(y, 1) \
+DECL_BTN(select, 2) \
+DECL_BTN(start, 3) \
+DECL_BTN(up, 4) \
+DECL_BTN(down, 5) \
+DECL_BTN(left, 6) \
+DECL_BTN(right, 7) \
+DECL_BTN(a, 8) \
+DECL_BTN(x, 9) \
+DECL_BTN(l, 10) \
+DECL_BTN(r, 11) \
+DECL_BTN(l2, 12) \
+DECL_BTN(r2, 13) \
+DECL_BTN(l3, 14) \
+DECL_BTN(r3, 15) \
+DECL_AXIS(l_x_plus,  +0) \
+DECL_AXIS(l_x_minus, -0) \
+DECL_AXIS(l_y_plus,  +1) \
+DECL_AXIS(l_y_minus, -1) \
+DECL_AXIS(r_x_plus,  +2) \
+DECL_AXIS(r_x_minus, -2) \
+DECL_AXIS(r_y_plus,  +3) \
+DECL_AXIS(r_y_minus, -3)
+
+/* An original Xbox pad (input/connect/connect_xid.c): the RetroPad's
+ * buttons, and each face button's and trigger's pressure as an axis */
+#define HID_XID_BINDS \
+HID_RETROPAD_BINDS \
+DECL_AXIS(b,  +4)  /* A     */ \
+DECL_AXIS(a,  +5)  /* B     */ \
+DECL_AXIS(y,  +6)  /* X     */ \
+DECL_AXIS(x,  +7)  /* Y     */ \
+DECL_AXIS(r,  +8)  /* Black */ \
+DECL_AXIS(l,  +9)  /* White */ \
+DECL_AXIS(l2, +10) \
+DECL_AXIS(r2, +11)
+
+/* the DualSense's handler gives its PS button as 16 */
+#define HID_DUALSENSE_BINDS \
+HID_RETROPAD_BINDS \
+DECL_MENU_EX(16, "PS")
+#endif
+
 const char* const input_builtin_autoconfs[] =
 {
+#ifdef HAVE_HID
+   DECL_AUTOCONF_DEVICE("8BitDo Pro 2", "hid", HID_8BITDO_BINDS),
+   DECL_AUTOCONF_DEVICE("8BitDo Pro 3", "hid", HID_8BITDO_BINDS),
+   DECL_AUTOCONF_DEVICE("8BitDo Ultimate 2 Wireless", "hid", HID_8BITDO_BINDS),
+   DECL_AUTOCONF_DEVICE("8BitDo Ultimate 2C Wireless", "hid", HID_8BITDO_BINDS),
+   DECL_AUTOCONF_DEVICE("8BitDo Ultimate 3", "hid", HID_8BITDO_BINDS),
+   DECL_AUTOCONF_DEVICE("DualSense Wireless Controller", "hid", HID_DUALSENSE_BINDS),
+   DECL_AUTOCONF_DEVICE("DualSense Edge Wireless Controller", "hid", HID_DUALSENSE_BINDS),
+#ifdef _WIN32
+   DECL_AUTOCONF_DEVICE("Original Xbox Controller", "hid", HID_XID_BINDS),
+   DECL_AUTOCONF_DEVICE("Controller (Xbox One For Windows)", "hid", HID_XBOX_BINDS),
+   DECL_AUTOCONF_DEVICE("Controller (Xbox 360 For Windows)", "hid", HID_XBOX_BINDS),
+   DECL_AUTOCONF_DEVICE("Controller (XBOX 360 For Windows)", "hid", HID_XBOX_BINDS),
+#endif
+   DECL_AUTOCONF_PID(0x1843, 0x0079, "hid", HID_RETROPAD_BINDS),
+   DECL_AUTOCONF_PID(0x1844, 0x0079, "hid", HID_RETROPAD_BINDS),
+   DECL_AUTOCONF_PID(0x1846, 0x0079, "hid", HID_RETROPAD_BINDS),
+#endif
 #if defined(_WIN32) && defined(_XBOX)
    DECL_AUTOCONF_DEVICE("XInput Controller (User 1)", "xdk", XINPUT_DEFAULT_BINDS),
    DECL_AUTOCONF_DEVICE("XInput Controller (User 2)", "xdk", XINPUT_DEFAULT_BINDS),
@@ -871,7 +968,6 @@ const char* const input_builtin_autoconfs[] =
    DECL_AUTOCONF_DEVICE("XPERIA Play", "android", XPERIA_PLAY_DEFAULT_BINDS),
 #endif
 #ifdef __QNX__
-   DECL_AUTOCONF_DEVICE("QNX Controller", "qnx", QNX_DEFAULT_BINDS),
    DECL_AUTOCONF_DEVICE("DS4 Controller", "qnx", QNX_DUALSHOCK_BINDS),
 #endif
 #if defined(ORBIS)

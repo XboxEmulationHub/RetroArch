@@ -181,9 +181,11 @@ static uint8_t *spsc_mirror_alloc(size_t size)
    for (tries = 0; tries < 8 && !base; tries++)
    {
       char name[48];
-      int  fd;
-      sprintf(name, "/retro_spsc.%lu.%u", (unsigned long)getpid(),
-            serial++);
+      int  fd, length;
+      length = snprintf(name, sizeof(name), "/retro_spsc.%lu.%u",
+            (unsigned long)getpid(), serial++);
+      if (length < 0 || (size_t)length >= sizeof(name))
+         continue;
       if ((fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600)) < 0)
          continue;
       shm_unlink(name);
@@ -316,7 +318,6 @@ void retro_spsc_clear(retro_spsc_t *q)
 bool retro_spsc_grow(retro_spsc_t *q, size_t min_capacity)
 {
    retro_spsc_t n;
-   size_t       head, tail, pos;
 
    if (!q || !q->buffer)
       return false;
@@ -326,31 +327,54 @@ bool retro_spsc_grow(retro_spsc_t *q, size_t min_capacity)
          ? retro_spsc_init_mirrored(&n, min_capacity)
          : retro_spsc_init(&n, min_capacity)))
       return false;
+   retro_spsc_grow_into(q, &n);
+   retro_spsc_free(&n);
+   return true;
+}
+
+bool retro_spsc_grow_into(retro_spsc_t *q, retro_spsc_t *n)
+{
+   uint8_t *old_buffer;
+   size_t   old_capacity, old_mask, old_mirror;
+   size_t   head, tail, pos;
+
+   if (!q || !n || !q->buffer || !n->buffer || n->capacity < q->capacity)
+      return false;
 
    head = retro_atomic_load_acquire_size(&q->head);
    tail = retro_atomic_load_acquire_size(&q->tail);
    for (pos = tail; pos != head; )
    {
       size_t from = pos & q->mask;
-      size_t to   = pos & n.mask;
+      size_t to   = pos & n->mask;
       size_t run  = head - pos;
       if (!q->mirror && run > q->mask + 1 - from)
          run      = q->mask + 1 - from;
-      if (!n.mirror && run > n.mask + 1 - to)
-         run      = n.mask + 1 - to;
-      memcpy(n.buffer + to, q->buffer + from, run);
+      if (!n->mirror && run > n->mask + 1 - to)
+         run      = n->mask + 1 - to;
+      memcpy(n->buffer + to, q->buffer + from, run);
       pos        += run;
    }
 
-   retro_spsc_free(q);
-   q->buffer      = n.buffer;
-   q->capacity    = n.capacity;
-   q->mask        = n.mask;
-   q->mirror      = n.mirror;
+   old_buffer     = q->buffer;
+   old_capacity   = q->capacity;
+   old_mask       = q->mask;
+   old_mirror     = q->mirror;
+   q->buffer      = n->buffer;
+   q->capacity    = n->capacity;
+   q->mask        = n->mask;
+   q->mirror      = n->mirror;
    q->cached_tail = tail;
    q->cached_head = head;
    retro_atomic_size_init(&q->head, head);
    retro_atomic_size_init(&q->tail, tail);
+   n->buffer      = old_buffer;
+   n->capacity    = old_capacity;
+   n->mask        = old_mask;
+   n->mirror      = old_mirror;
+   n->cached_tail = n->cached_head = 0;
+   retro_atomic_size_init(&n->head, 0);
+   retro_atomic_size_init(&n->tail, 0);
    return true;
 }
 
@@ -423,6 +447,48 @@ size_t retro_spsc_write(retro_spsc_t *q, const void *data, size_t bytes)
 
    /* Publish: release-store ensures the memcpys above are globally
     * visible before the consumer observes the new head. */
+   retro_atomic_store_release_size(&q->head, head + bytes);
+   return bytes;
+}
+
+/* Copy a nonempty span at a producer-private cursor; publish only after
+ * every span in the record has been copied. */
+static INLINE void spsc_copy_span(retro_spsc_t *q, size_t head,
+      const void *data, size_t bytes)
+{
+   size_t index = head & q->mask;
+   size_t first = spsc_contig(q, index);
+   if (first > bytes)
+      first = bytes;
+   memcpy(q->buffer + index, data, first);
+   if (bytes > first)
+      memcpy(q->buffer, (const uint8_t *)data + first, bytes - first);
+}
+
+size_t retro_spsc_write_pair(retro_spsc_t *q, const void *first,
+      size_t first_bytes, const void *second, size_t second_bytes)
+{
+   size_t head, bytes, avail;
+   /* Check before adding so oversized records cannot wrap into a small one. */
+   if (first_bytes > q->capacity || second_bytes > q->capacity - first_bytes)
+      return 0;
+   bytes = first_bytes + second_bytes;
+   if (!bytes)
+      return 0;
+   head = retro_atomic_load_relaxed_size(&q->head);
+   avail = q->capacity - (head - q->cached_tail);
+   if (avail < bytes)
+   {
+      q->cached_tail = retro_atomic_load_acquire_size(&q->tail);
+      avail = q->capacity - (head - q->cached_tail);
+   }
+   if (avail < bytes)
+      return 0;
+   if (first_bytes)
+      spsc_copy_span(q, head, first, first_bytes);
+   if (second_bytes)
+      spsc_copy_span(q, head + first_bytes, second, second_bytes);
+   /* One release publishes the complete record, including across the wrap. */
    retro_atomic_store_release_size(&q->head, head + bytes);
    return bytes;
 }
@@ -520,6 +586,29 @@ size_t retro_spsc_peek(const retro_spsc_t *q, void *data, size_t bytes)
    return bytes;
 }
 
+bool retro_spsc_write_reserve(retro_spsc_t *q, void **ptr, size_t bytes)
+{
+   size_t head, index, avail;
+   *ptr = NULL;
+   if (!bytes || bytes > q->capacity)
+      return false;
+   head = retro_atomic_load_relaxed_size(&q->head);
+   index = head & q->mask;
+   /* A wrapped record needs the copying path, regardless of available room. */
+   if (bytes > spsc_contig(q, index))
+      return false;
+   avail = q->capacity - (head - q->cached_tail);
+   if (avail < bytes)
+   {
+      q->cached_tail = retro_atomic_load_acquire_size(&q->tail);
+      avail = q->capacity - (head - q->cached_tail);
+   }
+   if (avail < bytes)
+      return false;
+   *ptr = q->buffer + index;
+   return true;
+}
+
 size_t retro_spsc_write_begin(retro_spsc_t *q, void **ptr)
 {
    size_t head_idx, span;
@@ -555,6 +644,38 @@ void retro_spsc_write_end(retro_spsc_t *q, size_t bytes)
     * consumer's acquire-load of head, same pairing as retro_spsc_write. */
    retro_atomic_store_release_size(&q->head,
          retro_atomic_load_relaxed_size(&q->head) + bytes);
+}
+
+size_t retro_spsc_read_begin_pair(retro_spsc_t *q, const void **first,
+      size_t *first_bytes, const void **second, size_t bytes)
+{
+   size_t tail, avail, index, span;
+   *first       = NULL;
+   *second      = NULL;
+   *first_bytes = 0;
+   if (!bytes)
+      return 0;
+   tail  = retro_atomic_load_relaxed_size(&q->tail);
+   avail = q->cached_head - tail;
+   /* A record-sized query need not refresh a cursor that already covers it. */
+   if (avail < bytes)
+   {
+      q->cached_head = retro_atomic_load_acquire_size(&q->head);
+      avail         = q->cached_head - tail;
+   }
+   if (bytes > avail)
+      bytes = avail;
+   if (!bytes)
+      return 0;
+   index = tail & q->mask;
+   span  = spsc_contig(q, index);
+   if (span > bytes)
+      span = bytes;
+   *first       = q->buffer + index;
+   *first_bytes = span;
+   if (span < bytes)
+      *second = q->buffer;
+   return bytes;
 }
 
 size_t retro_spsc_read_begin(retro_spsc_t *q, const void **ptr)

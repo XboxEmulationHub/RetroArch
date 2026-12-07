@@ -51,6 +51,7 @@
 RETRO_BEGIN_DECLS
 
 struct data_transfer;
+typedef struct gfx_anim_preview_audio_prepared gfx_anim_preview_audio_prepared_t;
 
 /* Window sizing shared by every consumer (see gfx_thumbnail.c history
  * for how these were arrived at). */
@@ -58,6 +59,7 @@ struct data_transfer;
 #define GFX_ANIM_PREVIEW_WINDOW_AHEAD (8 * 1024 * 1024)
 #define GFX_ANIM_PREVIEW_WINDOW_BACK  (8 * 1024 * 1024)
 #define GFX_ANIM_PREVIEW_FEED_BUDGET  (512 * 1024)
+#define GFX_ANIM_PREVIEW_SEEK_AHEAD   (32 * 1024)
 /* Bitrate-sized feed for the video types: seconds of content kept
  * committed ahead of and behind the decoder, and the floors under
  * them. A short lookahead is refilled every animate() tick with
@@ -74,6 +76,16 @@ struct data_transfer;
 #define GFX_ANIM_PREVIEW_DUR_DEFAULT  100
 #define GFX_ANIM_PREVIEW_DUR_MIN      16
 
+/* Both container readers admit at most eight tracks. */
+#define GFX_ANIM_PREVIEW_AUDIO_TRACKS 8
+
+typedef struct gfx_anim_preview_audio_track
+{
+   video_audio_track_t info;
+   char language[64]; /* retained independently of sliding source pages */
+   bool supported;
+} gfx_anim_preview_audio_track_t;
+
 typedef struct gfx_anim_preview
 {
    void *stream;                 /* image_transfer anim stream */
@@ -84,6 +96,8 @@ typedef struct gfx_anim_preview
    /* Both axes in one word, VIDEO_SCALE_PACK's layout. */
    unsigned dims;
    int num_frames, loop_count;
+   int64_t timeline_start_us; /* immutable movie origin, currently zero */
+   bool seekable; /* immutable decoder capability, sampled before publication */
    bool windowed;                /* dt is a sliding window (reserved) */
    /* Feed geometry for this session. The video types size these to
     * the container's bitrate at open (see gfx_anim_preview_open);
@@ -102,12 +116,36 @@ typedef struct gfx_anim_preview
     * frame even though the order stands). */
    bool native_argb;
    char *path;
+   gfx_anim_preview_audio_track_t audio_tracks[GFX_ANIM_PREVIEW_AUDIO_TRACKS];
+   unsigned audio_track_count; /* immutable after session publication */
 
    /* preview audio (WEBM / MP4), main thread */
    struct data_transfer *audio_dt;
+   void *audio_owner;            /* retains the audio window independently */
+   struct audio_mixer_voice *audio_voice; /* static-pool clock binding */
+   size_t audio_serial;
    size_t audio_hi;
    size_t audio_tell;   /* the decoder's position at the last feed */
    int    audio_slot;
+   bool   paused;               /* main-thread media transport state */
+   bool   playback_started;     /* playback sink ready, main thread */
+   bool   clock_initialized;
+   bool   clock_audio;
+   int64_t clock_us, clock_wall_us;
+   size_t clock_frames;
+   size_t clock_serial;
+   unsigned clock_rate, clock_fraction;
+   bool seeking; /* main-thread transport hold, independent of user pause */
+   bool seek_failed;
+   retro_atomic_int_t seek_audio_format; /* main publishes, worker snapshots */
+   retro_atomic_int_t requested_audio_track; /* demux index + 1; zero automatic */
+   int seek_track; /* decoding-thread snapshot for this seek */
+   unsigned seek_format, seek_phase; /* decoding-thread state below */
+   size_t seek_feed_hi, seek_feed_anchor;
+   int64_t seek_video_us, seek_requested_us;
+   gfx_anim_preview_audio_prepared_t *seek_audio;
+   int64_t media_origin_us, media_clock_us, media_requested_us; /* main-thread position origin */
+   bool media_clock_valid;
 } gfx_anim_preview_t;
 
 /* Open @path for animated playback. @png_probe: what a still-load task
@@ -117,7 +155,8 @@ typedef struct gfx_anim_preview
  * fails admission - the caller keeps whatever still it has. */
 gfx_anim_preview_t *gfx_anim_preview_open(const char *path, int png_probe);
 
-/* GPU player only: may return a stream without CPU pixel output. */
+/* GPU player only: may return a stream without CPU pixel output. Native
+ * admission is deferred to the player; open does not construct a backend. */
 gfx_anim_preview_t *gfx_anim_preview_open_hw(const char *path, int png_probe);
 
 /* Cheap "does this file animate?" from its head alone, without opening
@@ -177,9 +216,48 @@ bool gfx_anim_preview_windowed(const gfx_anim_preview_t *p);
 /* Preview audio: start the container's audio track looping through the
  * mixer (WEBM / MP4 only; honours the menu_thumbnail_preview_audio
  * setting), feed its window per tick, stop it. Main thread. */
+/* Worker-owned preparation over an independent source window. Currently
+ * MP4 AAC and WebM audio; mix_rate/s16 are the captured device format.
+ * Step prepares at most one access unit with bounded source refill.
+ * Transfer the object to the main thread only after step returns 1;
+ * adopt consumes it on every outcome. Free cancels an unpublished seek.
+ * The session must remain alive while new reads its immutable metadata. */
+gfx_anim_preview_audio_prepared_t *gfx_anim_preview_audio_prepare_new(
+      const gfx_anim_preview_t *p, int64_t target_us, unsigned mix_rate, bool s16);
+int gfx_anim_preview_audio_prepare_step(gfx_anim_preview_audio_prepared_t *a);
+void gfx_anim_preview_audio_prepare_free(gfx_anim_preview_audio_prepared_t *a);
+bool gfx_anim_preview_audio_adopt(gfx_anim_preview_t *p,
+      gfx_anim_preview_audio_prepared_t *a);
+
+/* Main thread: select audio for the next seek, without seeking here.
+ * -1 restores automatic selection; other values are demux indices. */
+bool gfx_anim_preview_audio_set_track(gfx_anim_preview_t *p, int track);
+
+/* Main-thread request setup before the player is polled; rate0 disables
+ * audio preparation. Step is a video_player seek callback on its decoder
+ * thread. Commit only after that player completed the latest seek AND
+ * accepted its first target picture. preserve_position retains movie time
+ * between pictures when replacing audio, rather than the picture landing. */
+bool gfx_anim_preview_seek_request(gfx_anim_preview_t *p,
+      unsigned mix_rate, bool s16, bool preserve_position);
+int gfx_anim_preview_seek_step(void *user, int64_t target_us,
+      bool restart, int64_t *position_us);
+void gfx_anim_preview_seek_cancel(gfx_anim_preview_t *p);
+void gfx_anim_preview_seek_commit(gfx_anim_preview_t *p, int64_t position_us);
+
 void gfx_anim_preview_audio_begin(gfx_anim_preview_t *p);
 bool gfx_anim_preview_audio_feed(gfx_anim_preview_t *p);
 void gfx_anim_preview_audio_stop(gfx_anim_preview_t *p);
+
+/* Main thread: preserve audio position, including an audio voice that
+ * begins later when a pending file read completes. */
+void gfx_anim_preview_set_repeat(gfx_anim_preview_t *p, bool repeat);
+void gfx_anim_preview_set_paused(gfx_anim_preview_t *p, bool paused);
+
+/* Main thread: one logical clock for video and transport. Follows actual
+ * mixed PCM while audio is live; monotonic wall time otherwise. Pauses
+ * freeze it. This is not the hardware audio-device play cursor. */
+int64_t gfx_anim_preview_clock(gfx_anim_preview_t *p, int64_t wall_us);
 
 /* Close: audio, stream, mapping. */
 void gfx_anim_preview_close(gfx_anim_preview_t *p);

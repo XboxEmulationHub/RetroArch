@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include <formats/image.h>
 #include <compat/strl.h>
 #include <retro_miscellaneous.h>
@@ -182,6 +183,11 @@ static int task_image_thumbnail_setup(nbio_handle_t *nbio, bool partial)
 
    if (!(image->loader = image_loader_new(image->type, &req)))
       return -1;
+   /* Headed for image_texture_scale's cap: where the decoder can, the
+    * rows go straight to that size and the full-size image is never
+    * made (the scale then leaves the result as it is) */
+   image_loader_set_row_sink(image->loader, image->downscale_cap,
+         &image_texture_downscale_sink);
 
    ptr   = (void*)nbio_xfer_ptr(nbio, &len);
    avail = len;
@@ -439,6 +445,7 @@ static void task_image_set_one(unsigned i, void *ud)
    image_loader_t *l;
    const uint8_t *ptr;
    size_t len = 0;
+   bool kept  = false;
 
    item->png_probe = -1;
    if (     type == IMAGE_TYPE_NONE
@@ -451,6 +458,9 @@ static void task_image_set_one(unsigned i, void *ud)
          && (l = image_loader_new(type, &set->req)))
    {
       image_loader_set_abort(l, task_image_set_cancelled, set->task);
+      image_loader_set_row_sink(l, set->downscale_cap,
+            &image_texture_downscale_sink);
+      image_loader_keep_source(l, dt);
       if (     image_loader_start(l, ptr, len, len)
             && image_loader_step(l, NULL, 0) == IMAGE_LOADER_DONE
             && (item->img = (struct texture_image*)malloc(
@@ -468,9 +478,11 @@ static void task_image_set_one(unsigned i, void *ud)
             item->img = NULL;
          }
       }
+      kept = image_loader_source_kept(l);
       image_loader_free(l);
    }
-   data_transfer_free(dt);
+   if (!kept)
+      data_transfer_free(dt);
 }
 
 /* The worker: the whole set at once, then done. Its decodes run
@@ -680,6 +692,9 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
          break;
       case IMAGE_TYPE_MP4:
          nbio->type = NBIO_TYPE_MP4;
+         break;
+      case IMAGE_TYPE_GIF:
+         nbio->type = NBIO_TYPE_GIF;
          break;
       default:
          nbio->type = NBIO_TYPE_NONE;

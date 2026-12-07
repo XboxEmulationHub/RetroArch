@@ -38,9 +38,11 @@ struct resource
    uint8_t data[1024];
 };
 typedef resource_t *D3D12Resource;
+static unsigned buffer_maps;
 static HRESULT res_map(resource_t *r, UINT s, const D3D12_RANGE *n, void **p)
 {
    (void)s; (void)n;
+   buffer_maps++;
    *p = r->data;
    return 0;
 }
@@ -129,6 +131,7 @@ static HRESULT queue_signal(queue_t *q, fence_t *f, UINT64 v)
 static struct queue_vtbl queue_vtbl = { queue_execute, queue_signal };
 
 typedef struct { float mvp[4]; float time, alpha; } d3d12_uniform_t;
+#define D3D12_UBO_HEAD sizeof(d3d12_uniform_t)
 typedef struct { size_t ptr; } D3D12_CPU_DESCRIPTOR_HANDLE;
 typedef struct
 {
@@ -142,24 +145,40 @@ typedef struct
    D3D12_CPU_DESCRIPTOR_HANDLE cpu_uav, cpu_src;
    D3D12Resource planes;
 } d3d12_planar_t;
+#define D3D12_FRAME_IMPORT 1
+#define D3D12_IMPORT_TEXTURES 2
+#define D3D12_IMPORT_FENCES 2
+typedef struct {
+   D3D12_CPU_DESCRIPTOR_HANDLE cpu_uav,cpu_planes[D3D12_IMPORT_TEXTURES];
+   D3D12Resource tex[D3D12_IMPORT_TEXTURES],fence[D3D12_IMPORT_FENCES];
+   unsigned num_fences;
+} d3d12_import_t;
+typedef struct d3d12_media_version d3d12_media_version_t;
 typedef struct
 {
+   d3d12_media_version_t **media_versions,*media_version;
+   unsigned media_version_count;
+   bool media_compute;
    D3D12Resource handle, upload_buffer, upload_buffer2;
    d3d12_descriptor_heap_t *srv_heap;
-   struct { unsigned Width; unsigned short MipLevels; } desc;
+   struct { unsigned Width, Height; unsigned short MipLevels; } desc;
+   struct { struct { UINT RowPitch; } Footprint; } layout;
    D3D12_CPU_DESCRIPTOR_HANDLE cpu_descriptor[4];
    d3d12_planar_t *planar;
+   d3d12_import_t *import;
    uint8_t *lend_mapped[2];
    UINT64 upload_fence, lend_fence[2];
    unsigned lent, pending;
    bool dirty;
 } d3d12_texture_t;
+struct d3d12_media_version {d3d12_texture_t texture;unsigned refs;};
 #define countof(a) (sizeof(a) / sizeof((a)[0]))
 /* What Release() let go of */
 static unsigned released;
 #define Release(p) do { if (p) { released++; (p) = NULL; } } while (0)
 typedef struct
 {
+   UINT64 media_submit_serial;
    struct
    {
       D3D12CommandQueue handle;
@@ -210,6 +229,64 @@ static void d3d12_retire(d3d12_video_t *d3d12, d3d12_texture_t *texture,
    retired_fence   = fence;
 }
 typedef void IUnknown;
+typedef resource_t ID3D12Resource;
+
+/* The font atlas and the D3D12 font, as far as staging reads them */
+#define VIDEO_SCALE_PACK(w, h) (((unsigned)(w) << 16) | (unsigned)(h))
+#define VIDEO_SCALE_W(p)       ((unsigned)(p) >> 16)
+#define VIDEO_SCALE_H(p)       ((unsigned)(p) & 0xFFFFu)
+#define VIDEO_SCALE_MIN(a, b)  VIDEO_SCALE_PACK( \
+      VIDEO_SCALE_W(a) < VIDEO_SCALE_W(b) ? VIDEO_SCALE_W(a) : VIDEO_SCALE_W(b), \
+      VIDEO_SCALE_H(a) < VIDEO_SCALE_H(b) ? VIDEO_SCALE_H(a) : VIDEO_SCALE_H(b))
+#define VIDEO_SCALE_MAX(a, b)  VIDEO_SCALE_PACK( \
+      VIDEO_SCALE_W(a) > VIDEO_SCALE_W(b) ? VIDEO_SCALE_W(a) : VIDEO_SCALE_W(b), \
+      VIDEO_SCALE_H(a) > VIDEO_SCALE_H(b) ? VIDEO_SCALE_H(a) : VIDEO_SCALE_H(b))
+#define FONT_ATLAS_FORMAT_A8  0
+#define FONT_ATLAS_FORMAT_A16 1
+#define FONT_ATLAS_DIRTY_MAX  16
+struct font_atlas
+{
+   uint8_t *buffer;
+   unsigned width, height;
+   unsigned dirty_xy0, dirty_xy1;
+   unsigned dirty_rect[FONT_ATLAS_DIRTY_MAX][2];
+   unsigned dirty_rects;
+   int format;
+   bool dirty;
+};
+/* gfx/font_driver.h's readers, and a list that joins all it is given
+ * once full */
+static unsigned font_atlas_dirty_rects(const struct font_atlas *a)
+{
+   return a->dirty_rects ? a->dirty_rects : 1;
+}
+static void font_atlas_dirty_rect(const struct font_atlas *a,
+      unsigned i, unsigned *xy0, unsigned *xy1)
+{
+   *xy0 = a->dirty_rects ? a->dirty_rect[i][0] : a->dirty_xy0;
+   *xy1 = a->dirty_rects ? a->dirty_rect[i][1] : a->dirty_xy1;
+}
+static void font_dirty_rects_add(unsigned (*r)[2], unsigned *n,
+      unsigned pos, unsigned end)
+{
+   if (*n < FONT_ATLAS_DIRTY_MAX)
+   {
+      r[*n][0]     = pos;
+      r[(*n)++][1] = end;
+      return;
+   }
+   r[*n - 1][0] = VIDEO_SCALE_MIN(r[*n - 1][0], pos);
+   r[*n - 1][1] = VIDEO_SCALE_MAX(r[*n - 1][1], end);
+}
+typedef struct
+{
+   d3d12_texture_t    texture;
+   struct font_atlas *atlas;
+   D3D12Resource      map_buf[2];
+   uint8_t           *map_ptr[2];
+   unsigned           region_rect[FONT_ATLAS_DIRTY_MAX][2];
+   unsigned           region_rects;
+} d3d12_font_t;
 
 #include "ring.inc"
 
@@ -224,14 +301,17 @@ static resource_t ubo;
  * then @extra lists of its own (black frames, repeats) */
 static void frame(unsigned depth, unsigned extra)
 {
+   UINT64 serial = d3d12.media_submit_serial;
    d3d12.queue.depth = depth;
    d3d12_slot_begin(&d3d12);
    d3d12_cmd_begin(&d3d12, NULL);
    d3d12_cmd_execute(&d3d12);
+   assert(d3d12.media_submit_serial==++serial);
    while (extra--)
    {
       d3d12_cmd_begin(&d3d12, NULL);
       d3d12_cmd_execute(&d3d12);
+      assert(d3d12.media_submit_serial==++serial);
    }
 }
 
@@ -386,6 +466,86 @@ int main(void)
       assert(!d3d12_texture_upload_turn(&d3d12, &t, false));
       second_fails    = false;
    }
+   /* Font atlas staging: several strings in one frame bring new
+    * glyphs, each one's copy recorded in the frame being recorded. No
+    * wait may be for a fence that frame has not yet signalled - with
+    * one frame in flight and with two - and an atlas larger than the
+    * texture it could not follow is staged only where the texture is */
+   {
+      static uint8_t atlas_buf[32 * 32];
+      static resource_t first;
+      struct font_atlas atlas;
+      d3d12_font_t font;
+      unsigned depth, s;
+      for (depth = 1; depth <= 2; depth++)
+      {
+         setup();
+         frame(depth, 0);
+         frame(depth, 0);
+         memset(&atlas, 0, sizeof(atlas));
+         memset(&font, 0, sizeof(font));
+         first.lpVtbl                         = &res_vtbl;
+         second_buffer.lpVtbl                 = &res_vtbl;
+         atlas.buffer                         = atlas_buf;
+         atlas.width                          = 16;
+         atlas.height                         = 16;
+         font.atlas                           = &atlas;
+         font.texture.upload_buffer           = &first;
+         font.texture.desc.Width              = 16;
+         font.texture.desc.Height             = 16;
+         font.texture.layout.Footprint.RowPitch = 32;
+         /* the previous frame's copy, still running */
+         font.texture.upload_fence            = signalled;
+         completed                            = signalled - 1;
+         d3d12.queue.depth                    = depth;
+         waits                                = 0;
+         buffer_maps                          = 0;
+         for (s = 0; s < 3; s++)
+         {
+            atlas.dirty     = true;
+            atlas.dirty_xy0 = VIDEO_SCALE_PACK(s * 4, 0);
+            atlas.dirty_xy1 = VIDEO_SCALE_PACK(s * 4 + 4, 4);
+            d3d12_font_stage_dirty(&d3d12, &font);
+            assert(!atlas.dirty && font.region_rects);
+            /* the draw records its copy, as d3d12_font_upload_region */
+            font.texture.upload_fence = d3d12.queue.fenceValue + 1;
+            font.region_rects         = 0;
+         }
+         /* depth 1 waited once, for the frame already submitted */
+         assert(waits == (depth == 1 ? 1u : 0u));
+         /* the buffer the strings are staged into, mapped once */
+         assert(buffer_maps == 1);
+      }
+      /* the texture stayed 16x16 while the atlas grew to 32x32 */
+      atlas.width               = 32;
+      atlas.height              = 32;
+      atlas.dirty               = true;
+      atlas.dirty_xy0           = 0;
+      atlas.dirty_xy1           = VIDEO_SCALE_PACK(32, 32);
+      font.texture.upload_fence = 0;
+      d3d12_font_stage_dirty(&d3d12, &font);
+      assert(font.region_rects == 1
+            && font.region_rect[0][1] == VIDEO_SCALE_PACK(16, 16));
+      /* still the one map, however many regions it took */
+      assert(buffer_maps == 1);
+      /* two cells far apart staged as two regions */
+      font.region_rects       = 0;
+      font.texture.upload_fence = d3d12.queue.fenceValue + 1;
+      atlas.width             = 16;
+      atlas.height            = 16;
+      atlas.dirty             = true;
+      atlas.dirty_xy0         = 0;
+      atlas.dirty_xy1         = VIDEO_SCALE_PACK(16, 16);
+      atlas.dirty_rect[0][0]  = 0;
+      atlas.dirty_rect[0][1]  = VIDEO_SCALE_PACK(2, 2);
+      atlas.dirty_rect[1][0]  = VIDEO_SCALE_PACK(12, 12);
+      atlas.dirty_rect[1][1]  = VIDEO_SCALE_PACK(16, 16);
+      atlas.dirty_rects       = 2;
+      d3d12_font_stage_dirty(&d3d12, &font);
+      assert(font.region_rects == 2
+            && font.region_rect[1][0] == VIDEO_SCALE_PACK(12, 12));
+      assert(buffer_maps == 1);
+   }
    /* A texture let go while a frame in flight may draw from it goes
     * behind the frame being recorded, its views kept until then and
     * its description left for the texture made next; with nothing in
@@ -431,8 +591,66 @@ int main(void)
       d3d12_release_texture(&d3d12, &t);
       assert(!retired_texture && released == 1 && !heap.map[3] && !t.handle);
    }
+   /* Dropping a logical history lease never retires/copies its wrapper.
+    * The last native descriptor reference still retires behind the GPU. */
+   {
+      static resource_t res[2];
+      static d3d12_descriptor_heap_t heap;
+      d3d12_texture_t owner, history;
+      d3d12_media_version_t *version;
+      setup();frame(2,0);frame(2,0);
+      memset(&heap,0,sizeof(heap));heap.cpu.ptr=1000;heap.stride=10;heap.map[3]=heap.map[4]=true;
+      memset(&owner,0,sizeof(owner));memset(&history,0,sizeof(history));
+      version=(d3d12_media_version_t*)calloc(1,sizeof(*version));assert(version);
+      version->refs=2;version->texture.handle=&res[0];version->texture.srv_heap=&heap;
+      version->texture.desc.MipLevels=1;version->texture.cpu_descriptor[0].ptr=1030;
+      version->texture.media_compute=true;version->texture.cpu_descriptor[1].ptr=1040;
+      owner=version->texture;owner.upload_buffer=&res[1];owner.media_version=version;
+      owner.media_versions=(d3d12_media_version_t**)calloc(1,sizeof(*owner.media_versions));
+      assert(owner.media_versions);owner.media_versions[0]=version;owner.media_version_count=1;
+      history=version->texture;history.media_version=version;
+      completed=signalled-1;released=0;
+      d3d12_release_texture(&d3d12,&history);
+      assert(version->refs==1 && !retired_texture && !released && heap.map[3] && heap.map[4]);
+      d3d12_release_texture(&d3d12,&owner);
+      assert(retired_texture && !released && heap.map[3] && heap.map[4]);
+      completed=signalled;d3d12_release_texture(NULL,retired_texture);
+      assert(released==2 && !heap.map[3] && !heap.map[4]);
+      free(retired_texture);retired_texture=NULL;
+   }
+   /* An imported owner has no upload buffer. Its source cache still
+    * retires, while history keeps the output and both views alive. */
+   {
+      static resource_t res[2];
+      static d3d12_descriptor_heap_t heap;
+      d3d12_texture_t owner,history;
+      d3d12_media_version_t *version;
+      setup();frame(2,0);frame(2,0);
+      memset(&heap,0,sizeof(heap));heap.cpu.ptr=1000;heap.stride=10;
+      heap.map[3]=heap.map[4]=heap.map[5]=heap.map[6]=true;
+      memset(&owner,0,sizeof(owner));memset(&history,0,sizeof(history));
+      version=(d3d12_media_version_t*)calloc(1,sizeof(*version));assert(version);
+      version->refs=2;version->texture.handle=&res[0];version->texture.srv_heap=&heap;
+      version->texture.desc.MipLevels=1;version->texture.media_compute=true;
+      version->texture.cpu_descriptor[0].ptr=1030;version->texture.cpu_descriptor[1].ptr=1040;
+      owner=version->texture;owner.media_compute=false;owner.cpu_descriptor[1].ptr=0;
+      owner.media_versions=(d3d12_media_version_t**)calloc(1,sizeof(*owner.media_versions));assert(owner.media_versions);
+      owner.media_versions[0]=owner.media_version=version;owner.media_version_count=1;
+      owner.import=(d3d12_import_t*)calloc(1,sizeof(*owner.import));assert(owner.import);
+      owner.import->cpu_planes[0].ptr=1050;owner.import->tex[0]=&res[1];
+      history=version->texture;history.media_version=version;
+      completed=signalled-1;released=0;
+      d3d12_release_texture(&d3d12,&owner);
+      assert(retired_texture && !released && heap.map[5] && heap.map[6]);
+      completed=signalled;d3d12_release_texture(NULL,retired_texture);
+      assert(released==1 && !heap.map[5] && !heap.map[6] && heap.map[3] && heap.map[4]);
+      assert(!retired_texture->import && version->refs==1);
+      free(retired_texture);retired_texture=NULL;
+      d3d12_release_texture(NULL,&history);
+      assert(released==2 && !heap.map[3] && !heap.map[4]);
+   }
    puts("D3D12 frame ring: one frame in flight as before, two under"
-         " Driver Pacing, slot constants, upload turns and textures let"
-         " go behind the frame PASS");
+         " Driver Pacing, slot constants, upload turns, font atlas"
+         " staging and textures let go behind the frame PASS");
    return 0;
 }

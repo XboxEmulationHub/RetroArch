@@ -64,6 +64,7 @@ typedef struct
 {
    char *path;
    char *desc;
+   char *url;
    /* Set missing once to avoid opening
     * the same file several times. */
    bool missing;
@@ -122,6 +123,7 @@ typedef struct
    char *display_name;
    char *description;
    char *licenses;
+   char *supported_extensions;
    bool is_experimental;
 } core_updater_info_t;
 
@@ -144,10 +146,6 @@ typedef struct core_info_ctx_firmware
 
 struct core_info_state
 {
-#ifdef HAVE_COMPRESSION
-   const struct string_list *tmp_list;
-#endif
-   const char *tmp_path;
    core_info_t *current;
    core_info_list_t *curr_list;
 };
@@ -164,7 +162,8 @@ size_t core_info_list_get_display_name(core_info_list_t *list,
 /* Returns core_info parameters required for
  * core updater tasks, read from specified file.
  * Returned core_updater_info_t object must be
- * freed using core_info_free_core_updater_info().
+ * freed using core_info_free_core_updater_info();
+ * a caller may take its strings, leaving NULL.
  * Returns NULL if 'path' is invalid. */
 core_updater_info_t *core_info_get_core_updater_info(const char *info_path);
 void core_info_free_core_updater_info(core_updater_info_t *info);
@@ -199,6 +198,11 @@ bool core_info_list_update_missing_firmware(core_info_ctx_firmware_t *info);
 
 bool core_info_find(const char *core_path,
       core_info_t **core_info);
+
+/* Writes the file id of 'core_filename' (no extension or
+ * platform suffix) to 's'; returns its length */
+size_t core_info_get_file_id(const char *core_filename,
+      char *s, size_t len);
 
 bool core_info_load(const char *core_path);
 

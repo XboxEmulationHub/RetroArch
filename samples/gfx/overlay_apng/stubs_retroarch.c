@@ -7,11 +7,17 @@
 #include <stdlib.h>
 #include <boolean.h>
 
+#include "../../../configuration.h"
 #include "../../../gfx/video_driver.h"
 #include "../../../gfx/gfx_surface.h"
 
 static uintptr_t stub_next_handle = 0x100;
 static unsigned  stub_updates;
+
+settings_t *config_get_ptr(void)
+{
+   return NULL;
+}
 
 bool video_driver_texture_load(void *data, unsigned filter, uintptr_t *id)
 {
@@ -88,3 +94,7 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
 }
 
 bool video_thread_lend_ready(int idx) { (void)idx; return true; }
+
+/* Only an image loaded from a file with a compressed payload owns one */
+#include <formats/data_transfer.h>
+void data_transfer_free(data_transfer_t *dt) { (void)dt; }

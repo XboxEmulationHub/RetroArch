@@ -17,6 +17,8 @@
 #ifndef __MENU_DEFINES__H
 #define __MENU_DEFINES__H
 
+#include <stdint.h>
+
 #include <retro_common_api.h>
 
 #include "../audio/audio_defines.h"
@@ -113,6 +115,7 @@ enum menu_environ_cb
    MENU_ENVIRON_DISABLE_MOUSE_CURSOR,
    MENU_ENVIRON_ENABLE_SCREENSAVER,
    MENU_ENVIRON_DISABLE_SCREENSAVER,
+   MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS,
    MENU_ENVIRON_LAST
 };
 
@@ -167,6 +170,35 @@ enum menu_timedate_style_type
    MENU_TIMEDATE_STYLE_HM_AMPM,
    MENU_TIMEDATE_STYLE_LAST
 };
+
+/* Date and Time Format: Automatic shows month, day and time in the
+ * order used where the time zone is, on the 12- or 24-hour clock as
+ * '12-Hour Clock' says; Manual uses 'Style of Date and Time'. */
+enum menu_timedate_mode_type
+{
+   MENU_TIMEDATE_MODE_AUTOMATIC = 0,
+   MENU_TIMEDATE_MODE_MANUAL,
+   MENU_TIMEDATE_MODE_LAST
+};
+
+/* The order dates are written in where the time zone is. Zero is
+ * unknown, so a zeroed state knows nothing. */
+enum menu_timedate_date_order
+{
+   MENU_TIMEDATE_DATE_ORDER_UNKNOWN = 0,
+   MENU_TIMEDATE_DATE_ORDER_DMY,
+   MENU_TIMEDATE_DATE_ORDER_MDY,
+   MENU_TIMEDATE_DATE_ORDER_YMD
+};
+
+/* The style the clock is drawn with. Automatic writes no year, puts
+ * the day first only where the time zone does, and the month first
+ * everywhere else, year-first places included. */
+#define MENU_TIMEDATE_RESOLVE_STYLE(mode, style, hour12, order) \
+   (((mode) == MENU_TIMEDATE_MODE_MANUAL) ? (unsigned)(style) \
+    : ((order) == MENU_TIMEDATE_DATE_ORDER_DMY) \
+       ? ((hour12) ? MENU_TIMEDATE_STYLE_DDMM_HM_AMPM : MENU_TIMEDATE_STYLE_DDMM_HM) \
+       : ((hour12) ? MENU_TIMEDATE_STYLE_MD_HM_AMPM   : MENU_TIMEDATE_STYLE_MD_HM))
 
 enum menu_remember_selection_type
 {
@@ -594,16 +626,31 @@ enum menu_input_binds_ctl_state
    MENU_INPUT_BINDS_CTL_BIND_ALL
 };
 
+/* A confirm box with named buttons offers at most this many */
+#define MENU_DIALOG_BUTTONS_MAX 3
+
 struct menu_dialog
 {
+   const char           *confirm_text; /* borrowed until the dialog closes */
    unsigned              current_id;
    enum menu_dialog_type current_type;
    unsigned              confirm_msg;
    unsigned              confirm_cmd;
    unsigned              pending_cmd;
+   /* Named buttons, left to right (enum msg_hash_enums); the first
+    * one cancels */
+   unsigned              button_label[MENU_DIALOG_BUTTONS_MAX];
+   int                   button_highlight; /* -1: none */
+   int                   button_hover;     /* -1: none */
+   uint8_t               first_run_downloads; /* bundles to fetch on OK */
+   uint8_t               button_count;     /* 0: Cancel and OK */
+   uint8_t               button_epoch;     /* changes with each new box */
+   uint8_t               button_drawn;     /* button_epoch last drawn */
    bool                  confirm_hover_ok;
    bool                  confirm_hover_back;
    bool                  pending_push;
+   bool                  button_announce;  /* speak the box's text again */
+   bool                  heading;          /* its text's first line heads it */
 };
 
 typedef struct menu_dialog menu_dialog_t;

@@ -24,6 +24,7 @@
 #include <gfx/scaler/pixconv.h>
 #include <formats/image.h>
 #include <string/stdstring.h>
+#include <memalign.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -389,6 +390,49 @@ static void sdl_refresh_input_size(sdl2_video_t *vid, bool menu, bool rgb32,
    }
 }
 
+static void sdl2_menu_lend_close(sdl2_video_t *vid)
+{
+   if (!vid->menu_lend.pixels)
+      return;
+   SDL_UnlockTexture(vid->menu.tex);
+   memset(&vid->menu_lend, 0, sizeof(vid->menu_lend));
+}
+
+/* The producer writes only the final upload, at SDL's row pitch. A menu
+ * texture of another size or format keeps the ordinary upload fallback. */
+static void *sdl2_get_menu_framebuffer(void *data, bool rgb32,
+      unsigned dims, size_t *pitch)
+{
+   sdl2_video_t *vid = (sdl2_video_t*)data;
+   unsigned bpp = rgb32 ? 4 : 2;
+   void *pixels;
+   int row_pitch;
+   if (!vid || !pitch || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
+      return NULL;
+   if (vid->menu_lend.pixels && (vid->menu_lend.dims != dims
+            || vid->menu_lend.rgb32 != rgb32))
+      sdl2_menu_lend_close(vid);
+   if (!vid->menu.tex || vid->menu.dims != dims || vid->menu.rgb32 != rgb32)
+      return NULL;
+   if (!vid->menu_lend.pixels)
+   {
+      if (SDL_LockTexture(vid->menu.tex, NULL, &pixels, &row_pitch))
+         return NULL;
+      if (row_pitch <= 0 || (size_t)row_pitch < (size_t)VIDEO_SCALE_W(dims) * bpp
+            || (unsigned)row_pitch % bpp)
+      {
+         SDL_UnlockTexture(vid->menu.tex);
+         return NULL;
+      }
+      vid->menu_lend.pixels = pixels;
+      vid->menu_lend.pitch = (size_t)row_pitch;
+      vid->menu_lend.dims = dims;
+      vid->menu_lend.rgb32 = rgb32;
+   }
+   *pitch = vid->menu_lend.pitch;
+   return vid->menu_lend.pixels;
+}
+
 static void *sdl2_gfx_init(const video_info_t *video)
 {
    int i;
@@ -519,6 +563,7 @@ static void *sdl2_gfx_init(const video_info_t *video)
       RARCH_ERR("[SDL2] Failed to init SDL window: %s.\n", SDL_GetError());
       goto error;
    }
+   sdl2_window_set_icon(vid->window);
 
    vid->video         = *video;
    vid->video.smooth  = video->smooth;
@@ -818,16 +863,9 @@ static bool sdl2_views_setup(sdl2_video_t *vid,
       sdl2_vv_target_drop(vid, &vid->views.canvas_target,
             &vid->views.canvas);
    per_eye = video_views_ui_per_eye(&video_info->views, layout, true);
-   /* No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
    ui = VIDEO_VIEWS_UI_WANTED(per_eye, vid->menu.active, msg,
          video_info->statistics_show,
-         video_info->widgets_active && gfx_widgets_visible(video_info));
-#else
-   ui = VIDEO_VIEWS_UI_WANTED(per_eye, vid->menu.active, msg,
-         video_info->statistics_show, false);
-#endif
+         video_info->widgets_visible);
 #ifdef HAVE_MENU
    ui = ui || (per_eye
          && (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE));
@@ -993,13 +1031,14 @@ static void sdl2_views_menu_rect(sdl2_video_t *vid, unsigned dims,
       SDL_Rect *out)
 {
    struct video_viewport vp;
-   memset(&vp, 0, sizeof(vp));
+   vp.pos       = 0;
+   vp.dims      = 0;
    vp.full_dims = dims;
    video_driver_update_viewport(&vp, false, vid->video.force_aspect, true);
-   out->x = VIDEO_POS_X(vp.pos);
-   out->y = VIDEO_POS_Y(vp.pos);
-   out->w = (int)VIDEO_SCALE_W(vp.dims);
-   out->h = (int)VIDEO_SCALE_H(vp.dims);
+   out->x       = VIDEO_POS_X(vp.pos);
+   out->y       = VIDEO_POS_Y(vp.pos);
+   out->w       = (int)VIDEO_SCALE_W(vp.dims);
+   out->h       = (int)VIDEO_SCALE_H(vp.dims);
 }
 
 static void sdl2_set_view_count(void *data, unsigned count)
@@ -1014,11 +1053,134 @@ static void sdl2_set_view_count(void *data, unsigned count)
 }
 #endif
 
+/* Whether @frame lies in the texture lent to the core */
+static bool sdl2_sw_lend_holds(const sdl2_video_t *vid, const void *frame)
+{
+   uintptr_t base = (uintptr_t)vid->sw_lend.pixels;
+   uintptr_t p    = (uintptr_t)frame;
+   return base && p >= base && p - base
+      < VIDEO_SCALE_H(vid->sw_lend.dims) * vid->sw_lend.pitch;
+}
+
+/* Unlocked, its memory gone: a cached frame in it goes first */
+static void sdl2_sw_lend_close(sdl2_video_t *vid, bool retire)
+{
+   if (!vid->sw_lend.pixels)
+      return;
+   if (retire)
+      video_driver_cached_frame_retire();
+   SDL_UnlockTexture(vid->frame.tex);
+   vid->sw_lend.pixels = NULL;
+}
+
+/* A frame pushed with the texture lent. True when it is the loan, now
+ * in the texture. A window of the loan comes out into scratch first;
+ * one that cannot be is dropped, *frame NULL. A core pushing windows
+ * is lent no more. */
+static bool sdl2_sw_lend_take(sdl2_video_t *vid, const void **frame,
+      unsigned dims, unsigned *pitch)
+{
+   bool held;
+   if (!vid->sw_lend.pixels)
+      return false;
+   held = sdl2_sw_lend_holds(vid, *frame);
+   if (     *frame == vid->sw_lend.pixels && dims == vid->sw_lend.dims
+         && *pitch == vid->sw_lend.pitch)
+   {
+      sdl2_sw_lend_close(vid, true);
+      vid->frame.pitch = *pitch;
+      return true;
+   }
+   if (held)
+   {
+      unsigned y;
+      unsigned bpp      = vid->video.rgb32 ? 4 : 2;
+      size_t tight      = (size_t)VIDEO_SCALE_W(dims) * bpp;
+      size_t rows       = VIDEO_SCALE_H(dims);
+      size_t room       = VIDEO_SCALE_H(vid->sw_lend.dims) * vid->sw_lend.pitch
+         - (size_t)((uintptr_t)*frame - (uintptr_t)vid->sw_lend.pixels);
+      const uint8_t *in = (const uint8_t*)*frame;
+      if (     !tight || !rows || room < tight
+            || rows * tight > vid->sw_lend.scratch_size
+            || (rows - 1) * (size_t)*pitch > room - tight)
+         *frame = NULL;
+      else
+      {
+         for (y = 0; y < rows; y++, in += *pitch)
+            memcpy(vid->sw_lend.scratch + y * tight, in, tight);
+         *frame = vid->sw_lend.scratch;
+         *pitch = (unsigned)tight;
+      }
+      /* The texture goes to the window's size for this and would have
+       * to be remade, blank, for every loan: not lent at this size again */
+      vid->sw_lend.declined_dims = vid->sw_lend.dims;
+   }
+   sdl2_sw_lend_close(vid, held);
+   return false;
+}
+
+/* Lends the frame texture itself where SDL hands out memory at the
+ * frame's tight pitch. Write only: what SDL hands out may be a mapping
+ * that reads back slowly or not at all. A loan left open across a dupe
+ * is lent again. */
+static bool sdl2_get_current_software_framebuffer(void *data,
+      struct retro_framebuffer *fb)
+{
+   sdl2_video_t *vid = (sdl2_video_t*)data;
+   unsigned dims, bpp;
+   size_t tight, size;
+   void *pixels;
+   int pitch;
+
+   if (     !vid || !fb || !vid->renderer || !fb->width || !fb->height
+         || (fb->access_flags & RETRO_MEMORY_ACCESS_READ))
+      return false;
+   dims  = VIDEO_SCALE_PACK(fb->width, fb->height);
+   bpp   = vid->video.rgb32 ? 4 : 2;
+   tight = (size_t)fb->width * bpp;
+   if (vid->sw_lend.pixels && vid->sw_lend.dims != dims)
+      sdl2_sw_lend_close(vid, false);
+   if (!vid->sw_lend.pixels)
+   {
+      if (vid->sw_lend.declined_dims == dims)
+         return false;
+      size = tight * fb->height;
+      if (size > vid->sw_lend.scratch_size)
+      {
+         uint8_t *tmp = (uint8_t*)realloc(vid->sw_lend.scratch, size);
+         if (!tmp)
+            return false;
+         vid->sw_lend.scratch      = tmp;
+         vid->sw_lend.scratch_size = size;
+      }
+      sdl_refresh_input_size(vid, false, vid->video.rgb32, dims,
+            (unsigned)tight);
+      if (     !vid->frame.tex
+            || SDL_LockTexture(vid->frame.tex, NULL, &pixels, &pitch) != 0)
+         return false;
+      if ((size_t)pitch != tight)
+      {
+         SDL_UnlockTexture(vid->frame.tex);
+         vid->sw_lend.declined_dims = dims;
+         return false;
+      }
+      vid->sw_lend.pixels = pixels;
+      vid->sw_lend.pitch  = tight;
+      vid->sw_lend.dims   = dims;
+   }
+   fb->data         = vid->sw_lend.pixels;
+   fb->pitch        = vid->sw_lend.pitch;
+   fb->format       = vid->video.rgb32
+      ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565;
+   fb->memory_flags = 0;
+   return true;
+}
+
 static bool sdl2_gfx_frame(void *data, const void *frame,
       unsigned dims, uint64_t frame_count,
       unsigned pitch, const char *msg, video_frame_info_t *video_info)
 {
-   char title[128];
+   const char *title;
    sdl2_video_t *vid  = (sdl2_video_t*)data;
 #ifdef HAVE_MENU
    bool menu_is_alive = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
@@ -1061,18 +1223,25 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
          vid->views.drawn[i] = view_chains[i];
       SDL_RenderClear(vid->renderer);
       if (frame)
+      {
          sdl2_views_write(vid, &video_info->views, view_chains, frame,
                pitch);
+         sdl2_sw_lend_close(vid, sdl2_sw_lend_holds(vid, frame));
+      }
       sdl2_views_render(vid);
    }
    else
 #endif
    {
+      bool in_place = frame && sdl2_sw_lend_take(vid, &frame, dims, &pitch);
       if (frame)
       {
          SDL_RenderClear(vid->renderer);
-         sdl_refresh_input_size(vid, false, vid->video.rgb32, dims, pitch);
-         SDL_UpdateTexture(vid->frame.tex, NULL, frame, pitch);
+         if (!in_place)
+         {
+            sdl_refresh_input_size(vid, false, vid->video.rgb32, dims, pitch);
+            SDL_UpdateTexture(vid->frame.tex, NULL, frame, pitch);
+         }
       }
 
       sdl2_blit_frame(vid);
@@ -1085,17 +1254,10 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
          &video_info->views_layout, true);
    if (!views_per_eye)
       sdl2_vv_target_drop(vid, &vid->views.ui_target, &vid->views.ui);
-   /* Drawn and composited only when there is UI; overlays are hidden.
-    * No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
+   /* Drawn and composited only when there is UI; overlays are hidden. */
    views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye, vid->menu.active, msg,
          video_info->statistics_show,
-         video_info->widgets_active && gfx_widgets_visible(video_info));
-#else
-   views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye, vid->menu.active, msg,
-         video_info->statistics_show, false);
-#endif
+         video_info->widgets_visible);
 #ifdef HAVE_MENU
    views_ui = views_ui || (views_per_eye && menu_is_alive);
 #endif
@@ -1285,11 +1447,7 @@ static bool sdl2_gfx_frame(void *data, const void *frame,
 
    SDL_RenderPresent(vid->renderer);
 
-   title[0] = '\0';
-
-   video_driver_get_window_title(title, sizeof(title));
-
-   if (title[0])
+   if ((title = video_driver_lend_window_title(NULL, false)))
       SDL_SetWindowTitle((SDL_Window*)video_driver_display_userdata_get(), title);
 
    return true;
@@ -1326,9 +1484,52 @@ static bool sdl2_gfx_suspend_screensaver(void *data, bool enable) { return false
 /* TODO/FIXME - implement */
 static bool sdl2_gfx_has_windowed(void *data) { return true; }
 
+#ifdef HAVE_THREADS
+/* SDL_UpdateTexture consumes its CPU source before returning. These
+ * cached buffers let the wrapper publish that source without staging it. */
+static void *sdl2_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   sdl2_video_t *vid = (sdl2_video_t*)data;
+   unsigned i;
+   if (!id)
+      return NULL;
+   *id = 0;
+   if (!vid || !size)
+      return NULL;
+   for (i = 0; i < SDL2_MENU_MEM_MAX; i++)
+      if (!vid->menu_mem[i])
+      {
+         if (!(vid->menu_mem[i] = memalign_alloc(64, size)))
+            return NULL;
+         *id = (uintptr_t)i + 1;
+         return vid->menu_mem[i];
+      }
+   return NULL;
+}
+
+static bool sdl2_menu_mem_ready(void *data, uintptr_t id)
+{
+   (void)data;
+   (void)id;
+   return true;
+}
+
+static void sdl2_menu_mem_free(void *data, uintptr_t id)
+{
+   sdl2_video_t *vid = (sdl2_video_t*)data;
+   if (!vid || !id || id > SDL2_MENU_MEM_MAX)
+      return;
+   memalign_free(vid->menu_mem[id - 1]);
+   vid->menu_mem[id - 1] = NULL;
+}
+#endif
+
 static void sdl2_gfx_free(void *data)
 {
    sdl2_video_t *vid = (sdl2_video_t*)data;
+#ifdef HAVE_THREADS
+   unsigned i;
+#endif
    if (!vid)
       return;
 
@@ -1354,6 +1555,11 @@ static void sdl2_gfx_free(void *data)
       sdl2_views_release(vid);
 #endif
 
+   if (vid->frame.tex)
+      sdl2_sw_lend_close(vid, true);
+   free(vid->sw_lend.scratch);
+   sdl2_menu_lend_close(vid);
+
    if (vid->renderer)
       SDL_DestroyRenderer(vid->renderer);
 
@@ -1363,6 +1569,10 @@ static void sdl2_gfx_free(void *data)
    if (vid->font_data)
       vid->font_driver->free(vid->font_data);
    free(vid->font_staging);
+#ifdef HAVE_THREADS
+   for (i = 0; i < SDL2_MENU_MEM_MAX; i++)
+      sdl2_menu_mem_free(vid, (uintptr_t)i + 1);
+#endif
 
    free(vid);
 }
@@ -1472,6 +1682,7 @@ static void sdl2_poke_set_filtering(void *data, unsigned index, bool smooth, boo
    sdl2_video_t *vid = (sdl2_video_t*)data;
    vid->video.smooth = smooth;
 
+   sdl2_sw_lend_close(vid, true);
    sdl_tex_zero(&vid->frame);
 #ifdef SDL2_VIEWS
    {
@@ -1506,15 +1717,21 @@ static void sdl2_poke_set_texture_frame(void *data,
       const void *frame, bool rgb32,
       unsigned dims, float alpha)
 {
-   if (frame)
+   sdl2_video_t *vid = (sdl2_video_t*)data;
+   if (!vid || !frame)
+      return;
+   if (vid->menu_lend.pixels)
    {
-      sdl2_video_t *vid = (sdl2_video_t*)data;
-
-      sdl_refresh_input_size(vid, true, rgb32, dims,
-            VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2));
-
-      SDL_UpdateTexture(vid->menu.tex, NULL, frame, (int)vid->menu.pitch);
+      bool borrowed = frame == vid->menu_lend.pixels;
+      sdl2_menu_lend_close(vid);
+      /* The loan was made at its texture's dimensions and format. An
+       * invalid publication must not read an unlocked mapping either. */
+      if (borrowed)
+         return;
    }
+   sdl_refresh_input_size(vid, true, rgb32, dims,
+         VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2));
+   SDL_UpdateTexture(vid->menu.tex, NULL, frame, (int)vid->menu.pitch);
 }
 
 static void sdl2_poke_texture_enable(void *data,
@@ -1688,7 +1905,7 @@ static video_poke_interface_t sdl2_video_poke_interface = {
    sdl2_show_mouse,
    sdl2_grab_mouse_toggle,
    NULL, /* get_current_shader */
-   NULL, /* get_current_software_framebuffer */
+   sdl2_get_current_software_framebuffer,
    NULL, /* get_hw_render_interface */
    NULL, /* set_hdr_menu_nits */
    NULL, /* set_hdr_paper_white_nits */
@@ -1710,18 +1927,42 @@ static video_poke_interface_t sdl2_video_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
 #if SDL_VERSION_ATLEAST(2, 0, 18)
-   sdl2_update_texture
+   sdl2_update_texture,
 #else
-   NULL  /* update_texture */
+   NULL, /* update_texture */
 #endif
-#ifdef SDL2_VIEWS
-   ,
    NULL, /* get_swap_interval_cap */
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   sdl2_set_view_count
+#ifdef SDL2_VIEWS
+   sdl2_set_view_count,
+#else
+   NULL, /* set_view_count */
 #endif
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   sdl2_menu_mem_ready,
+   sdl2_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   sdl2_get_menu_framebuffer,
+#ifdef HAVE_THREADS
+   sdl2_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void sdl2_gfx_poke_interface(void *data, const video_poke_interface_t **iface)
@@ -2199,7 +2440,6 @@ typedef struct
    uint32_t                      *staging;
    /* The atlas texture's pixel size, packed. */
    unsigned                       tex_dims;
-   bool                           atlas_dirty;
 
    /* The chunk a line is built into before it is handed over. Here
     * rather than on the stack of the function that fills it: a glyph
@@ -2258,7 +2498,7 @@ static void sdl2_raster_font_upload_atlas(sdl2_raster_t *font)
     * rectangles drawn into since the last upload change */
    tex_w = VIDEO_SCALE_W(font->tex_dims);
    tex_h = VIDEO_SCALE_H(font->tex_dims);
-   rects = (whole || font->atlas_dirty || !font->atlas->dirty)
+   rects = (whole || !font->atlas->dirty)
       ? 1 : font_atlas_dirty_rects(font->atlas);
    for (r = 0; r < rects; r++)
    {
@@ -2268,7 +2508,6 @@ static void sdl2_raster_font_upload_atlas(sdl2_raster_t *font)
       x1    = VIDEO_SCALE_W(xy1);
       y1    = VIDEO_SCALE_H(xy1);
       if (     whole
-            || font->atlas_dirty
             || !font->atlas->dirty
             || x1 <= x0 || y1 <= y0 || x1 > tex_w || y1 > tex_h)
       {
@@ -2300,7 +2539,6 @@ static void sdl2_raster_font_upload_atlas(sdl2_raster_t *font)
    }
 
    font->atlas->dirty = false;
-   font->atlas_dirty  = false;
 }
 
 static void *sdl2_raster_font_init(void *data, const char *font_path,
@@ -2391,8 +2629,10 @@ static int sdl2_raster_font_get_message_width(void *data, const char *msg,
 static void sdl2_raster_font_render_message(
       sdl2_raster_t *font, const char *msg, size_t msg_len, float scale,
       const SDL_Color col, float pos_x, float pos_y,
-      enum text_alignment align, unsigned width, unsigned height)
+      enum text_alignment align, unsigned width, unsigned height,
+      float x_scale)
 {
+   float scale_x                          = scale * x_scale;
    struct font_line_metrics *line_metrics = NULL;
    float line_height_norm                 = 0.0f;
    SDL_Vertex *verts                      = font->verts;
@@ -2422,6 +2662,24 @@ static void sdl2_raster_font_render_message(
 
 #define FONT_LAYOUT_ALIGNED (align == TEXT_ALIGN_RIGHT \
       || align == TEXT_ALIGN_CENTER)
+/* A glyph cached mid-line lands in the atlas after the line's upload:
+ * what is batched goes out first, on the texture it was laid out for. */
+#define FONT_LAYOUT_DIRTY(glyph) \
+   do \
+   { \
+      (void)(glyph); \
+      if (font->atlas->dirty) \
+      { \
+         if (line_ok && n_glyphs > 0) \
+            SDL_RenderGeometry(font->vid->renderer, font->tex, \
+                  verts, n_glyphs * 4, idx, n_glyphs * 6); \
+         n_glyphs = 0; \
+         sdl2_raster_font_upload_atlas(font); \
+         line_ok  = line_ok && font->tex; \
+         inv_w    = 1.0f / (float)VIDEO_SCALE_W(font->tex_dims); \
+         inv_h    = 1.0f / (float)VIDEO_SCALE_H(font->tex_dims); \
+      } \
+   } while (0)
 #define FONT_LAYOUT_LINE(line, line_width, count, bytes) \
    do \
    { \
@@ -2429,15 +2687,15 @@ static void sdl2_raster_font_render_message(
       line_ok = ((bytes) > 0 && font->tex); \
       if (!line_ok) \
          break; \
-      if (font->atlas_dirty || font->atlas->dirty) \
+      if (font->atlas->dirty) \
          sdl2_raster_font_upload_atlas(font); \
       x = pos_x * (float)width; \
       y = (1.0f - (pos_y - (float)(line) * line_height_norm)) \
          * (float)height; \
       if (align == TEXT_ALIGN_RIGHT) \
-         x -= (int)((float)(line_width) * scale); \
+         x -= (int)((float)(line_width) * scale_x); \
       else if (align == TEXT_ALIGN_CENTER) \
-         x -= (int)((float)(line_width) * scale) * 0.5f; \
+         x -= (int)((float)(line_width) * scale_x) * 0.5f; \
       inv_w = 1.0f / (float)VIDEO_SCALE_W(font->tex_dims); \
       inv_h = 1.0f / (float)VIDEO_SCALE_H(font->tex_dims); \
       n_glyphs = 0; \
@@ -2452,9 +2710,9 @@ static void sdl2_raster_font_render_message(
       (void)(pen_y); \
       if (!line_ok) \
          break; \
-      gx = x + (glyph)->draw_offset_x * scale; \
+      gx = x + (glyph)->draw_offset_x * scale_x; \
       gy = y + (glyph)->draw_offset_y * scale; \
-      gw = VIDEO_SCALE_W((glyph)->dims) * scale; \
+      gw = VIDEO_SCALE_W((glyph)->dims) * scale_x; \
       gh = VIDEO_SCALE_H((glyph)->dims) * scale; \
       u0 = (float)VIDEO_SCALE_W((glyph)->atlas_pos) * inv_w; \
       v0 = (float)VIDEO_SCALE_H((glyph)->atlas_pos) * inv_h; \
@@ -2487,7 +2745,7 @@ static void sdl2_raster_font_render_message(
       idx[n_glyphs * 6 + 3] = base + 2; \
       idx[n_glyphs * 6 + 4] = base + 1; \
       idx[n_glyphs * 6 + 5] = base + 3; \
-      x += (glyph)->advance_x * scale; \
+      x += (glyph)->advance_x * scale_x; \
       if (++n_glyphs >= SDL2_FONT_MAX_GLYPHS) \
       { \
          SDL_RenderGeometry(font->vid->renderer, font->tex, \
@@ -2569,14 +2827,14 @@ static void sdl2_raster_font_render_msg(
 
       sdl2_raster_font_render_message(font, msg, msg_len, scale,
             col_drop,
-            x + scale * drop_x / (float)width,
+            x + scale * drop_x * rp.x_scale / (float)width,
             y + scale * drop_y / (float)height,
-            align, width, height);
+            align, width, height, rp.x_scale);
    }
 
    sdl2_raster_font_render_message(font, msg, msg_len, scale,
          col,
-         x, y, align, width, height);
+         x, y, align, width, height, rp.x_scale);
 }
 
 static const struct font_glyph *sdl2_raster_font_get_glyph(
@@ -3006,6 +3264,7 @@ gfx_display_ctx_driver_t gfx_display_ctx_sdl2 = {
    false,
    true,
    gfx_display_sdl2_scissor_begin,
-   gfx_display_sdl2_scissor_end
+   gfx_display_sdl2_scissor_end,
+   NULL /* music_upload_row */,
 };
 #endif

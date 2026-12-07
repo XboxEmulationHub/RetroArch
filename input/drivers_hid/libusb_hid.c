@@ -598,7 +598,9 @@ error:
    return -1;
 }
 
-static int remove_adapter(void *data, struct libusb_device *dev)
+/* @gone: the pad left, and is said to have; not when the driver is
+ * only stopping, as every joypad driver does at a restart. */
+static int remove_adapter(void *data, struct libusb_device *dev, bool gone)
 {
    struct libusb_adapter     *prev = &adapters;
    struct libusb_hid          *hid = (struct libusb_hid*)data;
@@ -620,8 +622,9 @@ static int remove_adapter(void *data, struct libusb_device *dev)
        * the list's sentinel head instead - slot 0, NULL, NULL - so
        * it disconnected and deinitialised slot 0 whatever pad had
        * left, freed nothing, and left the real slot connected. */
-      input_autoconfigure_disconnect(adapter->slot,
-            (const char*)adapter->name);
+      if (gone)
+         input_autoconfigure_disconnect(adapter->slot,
+               (const char*)adapter->name);
 
       /* No new reads or sends from here on; cancel what is in
        * flight. The cancellations come back through event handling,
@@ -661,7 +664,7 @@ static int libusb_hid_hotplug_callback(struct libusb_context *ctx,
          add_adapter(hid, dev);
          break;
       case LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT:
-         remove_adapter(hid, dev);
+         remove_adapter(hid, dev, true);
          break;
       default:
          RARCH_WARN("[libusb] Unhandled event: %d\n", event);
@@ -688,31 +691,23 @@ static const char *libusb_hid_joypad_name(void *data, unsigned pad)
 static void libusb_hid_joypad_get_buttons(void *data, unsigned port,
       input_bits_t *state)
 {
-   libusb_hid_t        *hid   = (libusb_hid_t*)data;
-   if (hid)
-   {
+   libusb_hid_t *hid = (libusb_hid_t*)data;
+   if (hid && port < MAX_USERS)
       pad_connection_get_buttons(&hid->slots[port], port, state);
-      return;
-   }
-
-   BIT256_CLEAR_ALL_PTR(state);
+   else
+      BIT256_CLEAR_ALL_PTR(state);
 }
 
 static int16_t libusb_hid_joypad_button(void *data,
       unsigned port, uint16_t joykey)
 {
    input_bits_t buttons;
-
-   if (port >= DEFAULT_MAX_PADS)
+   /* every one get_buttons() says: a home button's menu toggle is past
+    * the first 32; no hat, the handlers give theirs as the D-pad */
+   if (port >= MAX_USERS || GET_HAT_DIR(joykey) || joykey >= 256)
       return 0;
    libusb_hid_joypad_get_buttons(data, port, &buttons);
-
-   /* Check hat. */
-   if (GET_HAT_DIR(joykey))
-      return 0;
-   else if (joykey < 32)
-      return (BIT256_GET(buttons, joykey) != 0);
-   return 0;
+   return BIT256_GET(buttons, joykey) != 0;
 }
 
 static bool libusb_hid_joypad_rumble(void *data, unsigned pad,
@@ -724,26 +719,32 @@ static bool libusb_hid_joypad_rumble(void *data, unsigned pad,
    return pad_connection_rumble(&hid->slots[pad], pad, effect, strength);
 }
 
+static void libusb_hid_set_player(void *data, unsigned pad, unsigned player)
+{
+   libusb_hid_t *hid = (libusb_hid_t*)data;
+   if (!hid || pad >= MAX_USERS)
+      return;
+   pad_connection_set_player(&hid->slots[pad], player);
+}
+
 static int16_t libusb_hid_joypad_axis(void *data,
       unsigned port, uint32_t joyaxis)
 {
-   libusb_hid_t         *hid = (libusb_hid_t*)data;
-
-   if (AXIS_NEG_GET(joyaxis) < 4)
+   libusb_hid_t *hid = (libusb_hid_t*)data;
+   int16_t val;
+   if (!hid || port >= MAX_USERS)
+      return 0;
+   /* the sticks, then what a handler has past them: a DualShock 3's
+    * pressures */
+   if (AXIS_NEG_GET(joyaxis) < 16)
    {
-      int16_t val = pad_connection_get_axis(&hid->slots[port],
-            port, AXIS_NEG_GET(joyaxis));
-
-      if (val < 0)
-         return val;
+      val = pad_connection_get_axis(&hid->slots[port], port, AXIS_NEG_GET(joyaxis));
+      return (val < 0) ? val : 0;
    }
-   else if (AXIS_POS_GET(joyaxis) < 4)
+   if (AXIS_POS_GET(joyaxis) < 16)
    {
-      int16_t val = pad_connection_get_axis(&hid->slots[port],
-            port, AXIS_POS_GET(joyaxis));
-
-      if (val > 0)
-         return val;
+      val = pad_connection_get_axis(&hid->slots[port], port, AXIS_POS_GET(joyaxis));
+      return (val > 0) ? val : 0;
    }
    return 0;
 }
@@ -806,7 +807,7 @@ static void libusb_hid_free(const void *data)
 
    while (adapters.next)
    {
-      if (remove_adapter(hid, adapters.next->device) == -1)
+      if (remove_adapter(hid, adapters.next->device, false) == -1)
       {
          /* Cannot happen - the head is on the list - but the old
           * loop would have spun here forever if it did. */
@@ -998,4 +999,13 @@ hid_driver_t libusb_hid = {
    libusb_hid_joypad_name,
    "libusb",
    libusb_hid_device_send_control,
+   NULL, /* set_report */
+   NULL, /* get_report */
+   NULL, /* set_idle */
+   NULL, /* set_protocol */
+   NULL, /* read */
+   NULL, /* get_bt_host */
+   NULL, /* set_bt_host */
+   NULL, /* is_bluetooth */
+   libusb_hid_set_player
 };

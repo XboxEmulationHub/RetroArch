@@ -113,6 +113,20 @@ error:
    return NULL;
 }
 
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+/* What draws to the window, and how, is the video driver's */
+static const gfx_ctx_window_driver_t gfx_ctx_wl_vk_windows = {
+   wl_video_window_create,
+   wl_video_window_update,
+   wl_video_window_poll,
+   NULL, /* bind_gl */
+   NULL, /* present_gl */
+   wl_video_window_destroy,
+   wl_video_window_keep,
+   wl_video_window_take
+};
+#endif
+
 static void gfx_ctx_wl_destroy(void *data)
 {
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
@@ -120,12 +134,11 @@ static void gfx_ctx_wl_destroy(void *data)
    if (!wl)
       return;
 
-   gfx_ctx_wl_destroy_resources(wl);
-
-#if defined(HAVE_THREADS)
-   if (wl->vk.context.queue_lock)
-      slock_free(wl->vk.context.queue_lock);
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+   /* Secondaries go before the context, kept or not */
+   wl_video_windows_free(wl, wl_video_window_destroy);
 #endif
+   gfx_ctx_wl_destroy_resources(wl);
 
    gfx_ctx_wl_free_common(wl, true);
 }
@@ -280,6 +293,13 @@ static void gfx_ctx_wl_swap_buffers(void *data)
     * properly. */
    if (wl->suspended)
    {
+      if (wl->vk.context.flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN)
+      {
+         wl->vk.context.flags &= ~VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN;
+         wl->vk.context.flags |= VK_CTX_FLAG_DEFERRED_PRESENT;
+      }
+      wl->vk.context.flags |= VK_CTX_FLAG_FRAME_SLOT_PENDING;
+      vulkan_context_continue_frame(&wl->vk);
       flush_wayland_fd(&wl->input);
       return;
    }
@@ -292,9 +312,11 @@ static void gfx_ctx_wl_swap_buffers(void *data)
    if (wl->present.clock)
       wl_present_request(&wl->present, wl->surface);
 
-   if (wl->vk.context.flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN)
+   if (wl->vk.context.flags & (VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN
+            | VK_CTX_FLAG_DEFERRED_PRESENT))
    {
-      wl->vk.context.flags &= ~VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN;
+      wl->vk.context.flags &= ~(VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN
+            | VK_CTX_FLAG_DEFERRED_PRESENT);
       /* No swapchain - the window is minimised or zero-sized, and
        * the create is retried in vulkan_acquire_next_image() below,
        * which throttles that path itself. Nothing to present and
@@ -316,7 +338,7 @@ static uint32_t gfx_ctx_wl_get_flags(void *data)
 
    BIT32_SET(flags, GFX_CTX_FLAGS_FULLSCREEN_IN_PLACE);
 
-#if defined(HAVE_SLANG) && defined(HAVE_SPIRV_CROSS)
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
    BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_SLANG);
 #endif
 
@@ -359,5 +381,16 @@ const gfx_ctx_driver_t gfx_ctx_vk_wayland = {
    NULL,
    NULL, /* create_surface */
    NULL  /* destroy_surface */,
-   gfx_ctx_wl_vk_presentable
+   gfx_ctx_wl_vk_presentable,
+   NULL, /* last_present_time */
+   NULL, /* release_current */
+   NULL, /* shared_context_new */
+   NULL, /* shared_context_bind */
+   NULL, /* shared_context_free */
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+   &gfx_ctx_wl_vk_windows,
+#else
+   NULL, /* windows */
+#endif
+   gfx_ctx_wl_present_immediate_common
 };

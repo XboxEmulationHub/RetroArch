@@ -2,13 +2,16 @@
  * content, pushes a frame per retro_run, and counts its own
  * retro_init calls behind an export, so the harness can tell exactly
  * which frame the frontend brought it up on. */
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <libretro.h>
+#include <retro_atomic.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 /* The thread the library was opened on (constructor) and the one
@@ -54,6 +57,33 @@ static void harness_key_event(bool down, unsigned keycode,
 static unsigned hw_resets;
 static unsigned hw_destroys;
 
+/* What the last retro_load_game was handed: the size of the buffer
+ * and its first byte, so the harness can tell an archive read whole
+ * from an entry extracted out of it. */
+static unsigned game_size;
+static unsigned game_first;
+RETRO_API unsigned harness_core_game_size(void)  { return game_size; }
+RETRO_API unsigned harness_core_game_first(void) { return game_first; }
+
+/* The MIDI interface the frontend handed over at load (HARNESS_CORE_MIDI
+ * set), played the way a core plays music: every retro_run sends a
+ * note-on through it while output_enabled() says yes, and retro_deinit
+ * sends the note-off. The harness counts what reaches the driver. */
+static struct retro_midi_interface midi_if;
+static bool     midi_asked;
+static unsigned midi_runs;      /* retro_run calls that found the output enabled */
+static unsigned midi_notes;     /* notes written and flushed in full */
+RETRO_API unsigned harness_core_midi_runs(void)  { return midi_runs; }
+RETRO_API unsigned harness_core_midi_notes(void) { return midi_notes; }
+
+static bool midi_send(uint8_t status, uint8_t key, uint8_t velocity)
+{
+   return midi_if.write(status, 0)
+       && midi_if.write(key, 0)
+       && midi_if.write(velocity, 0)
+       && midi_if.flush();
+}
+
 /* RETRO_API, like the core's own entry points: a Windows DLL exports
  * only what is marked, and the harness looks these up by name. */
 RETRO_API unsigned harness_core_inits(void)       { return inits; }
@@ -90,6 +120,18 @@ static const struct retro_system_content_info_override overrides[] = {
 };
 #endif
 
+#ifdef HARNESS_CORE_SUBSYSTEM
+/* One subsystem, named by the build: the frontend's tables tell which
+ * core declared them */
+static const struct retro_subsystem_rom_info harness_sub_roms[] = {
+   { "Harness ROM", "bin", true, false, true, NULL, 0 }
+};
+static const struct retro_subsystem_info harness_subsystems[] = {
+   { "Harness Subsystem", HARNESS_CORE_SUBSYSTEM, harness_sub_roms, 1, 1 },
+   { NULL, NULL, NULL, 0, 0 }
+};
+#endif
+
 void retro_set_environment(retro_environment_t cb)
 {
    bool no_content = true;
@@ -107,6 +149,9 @@ void retro_set_environment(retro_environment_t cb)
 #ifndef HARNESS_CORE_NO_HW
    cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*)overrides);
 #endif
+#ifdef HARNESS_CORE_SUBSYSTEM
+   cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)harness_subsystems);
+#endif
 }
 void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
 void retro_set_audio_sample(retro_audio_sample_t cb) { (void)cb; }
@@ -119,7 +164,12 @@ void retro_set_input_state(retro_input_state_t cb) { (void)cb; }
 #ifndef HARNESS_CORE_NO_INIT
 void retro_init(void) { inits++; harness_init_tid = harness_self_tid(); }
 #endif
-void retro_deinit(void) { }
+void retro_deinit(void)
+{
+   if (midi_asked && midi_if.output_enabled())
+      midi_send(0x80, 0x3C, 0x00);
+   midi_asked = false;
+}
 unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_get_system_info(struct retro_system_info *info)
 {
@@ -127,6 +177,9 @@ void retro_get_system_info(struct retro_system_info *info)
    info->library_name     = "content_load_harness";
    info->library_version  = "1";
    info->valid_extensions = "";
+#ifdef HARNESS_CORE_BLOCK_EXTRACT
+   info->block_extract    = true;
+#endif
 }
 void retro_get_system_av_info(struct retro_system_av_info *info)
 {
@@ -148,25 +201,65 @@ void retro_run(void)
    for (i = 0; i < W * H; i++)
       frame[i] = (uint16_t)(runs + i);
    video_cb(frame, W, H, W * 2);
+   if (midi_asked && midi_if.output_enabled())
+   {
+      midi_runs++;
+      if (midi_send(0x90, 0x3C, 0x40))
+         midi_notes++;
+   }
 }
 /* A state large enough that the save task writes it over several
  * checks (task_save writes one chunk per tick at least, and a chunk
  * is 16 MiB on desktop), so a close can find the save in flight. */
 #define STATE_SIZE (64u * 1024 * 1024)
+/* The first byte of a state: what a save writes there, and what the
+ * last accepted load found there, so the harness can tell which file
+ * a load came from. */
+static unsigned char state_mark     = 0x5a;
+static unsigned char state_loaded   = 0;
+RETRO_API void harness_core_set_state_mark(unsigned mark)
+{ state_mark = (unsigned char)mark; state_loaded = 0; }
+RETRO_API unsigned harness_core_state_loaded(void) { return state_loaded; }
+/* While held, a serialize off the frame-loop thread - a background
+ * save on a task worker - stays inside the core until released, so a
+ * lane can keep a save in flight for as many frames as it needs,
+ * whatever the machine's speed. Never on the frame-loop thread, which
+ * the release has to come from. */
+static retro_atomic_int_t serialize_hold;
+static retro_atomic_int_t serialize_held;
+RETRO_API void harness_core_hold_serialize(unsigned on)
+{ retro_atomic_store_release_int(&serialize_hold, on ? 1 : 0); }
+RETRO_API unsigned harness_core_serialize_held(void)
+{ return (unsigned)retro_atomic_load_acquire_int(&serialize_held); }
 size_t retro_serialize_size(void) { state_calls++; return STATE_SIZE; }
 bool retro_serialize(void *data, size_t size)
 {
+   if (     retro_atomic_load_acquire_int(&serialize_hold)
+         && harness_self_tid() != harness_init_tid)
+   {
+      retro_atomic_store_release_int(&serialize_held, 1);
+      while (retro_atomic_load_acquire_int(&serialize_hold))
+#ifdef _WIN32
+         SwitchToThread();
+#else
+         sched_yield();
+#endif
+      retro_atomic_store_release_int(&serialize_held, 0);
+   }
    state_calls++;
    if (size < STATE_SIZE)
       return false;
    memset(data, 0x5a, STATE_SIZE);
+   ((unsigned char*)data)[0] = state_mark;
    return true;
 }
 bool retro_unserialize(const void *data, size_t size)
 {
-   (void)data;
    state_calls++;
-   return size >= STATE_SIZE;
+   if (size < STATE_SIZE)
+      return false;
+   state_loaded = ((const unsigned char*)data)[0];
+   return true;
 }
 void retro_cheat_reset(void) { }
 void retro_cheat_set(unsigned index, bool enabled, const char *code) { (void)index; (void)enabled; (void)code; }
@@ -188,7 +281,16 @@ bool retro_load_game(const struct retro_game_info *game)
    hw.context_destroy = hw_context_destroy;
    environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw);
 #endif
-   (void)game;
+   /* HARNESS_CORE_MIDI set: the MIDI interface is asked for here, as
+    * cores that play music through it do */
+   {
+      const char *midi = getenv("HARNESS_CORE_MIDI");
+      midi_runs = midi_notes = 0;
+      midi_asked = midi && *midi
+         && environ_cb(RETRO_ENVIRONMENT_GET_MIDI_INTERFACE, &midi_if);
+   }
+   game_size  = (game && game->data) ? (unsigned)game->size : 0;
+   game_first = game_size ? ((const unsigned char*)game->data)[0] : 0;
    return true;
 }
 bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) { (void)type; (void)info; (void)num; return false; }

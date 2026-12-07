@@ -39,6 +39,7 @@ extern "C" {
 
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 #include <glsym/glsym.h>
+#include <formats/image_yuv_blit.h>
 
 #include <math.h>
 #include <retro_inline.h>
@@ -46,6 +47,11 @@ extern "C" {
 #include <math/complex.h>
 #include <gfx/math/matrix_4x4.h>
 #include <gfx/math/vector_2.h>
+#ifdef HAVE_OPENGLES
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+#endif
 #endif
 
 /* The audio spectrum visualizer (hwfft) below needs functionality that is
@@ -115,6 +121,12 @@ struct video_decoder_context
    AVFrame *hw_source;
 #endif
    AVFrame *target;
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   /* The decoded frame itself, by reference, when the GL path shows it
+    * from its planes; target is not written then. Empty otherwise. */
+   AVFrame *planar;
+   unsigned planar_yuv;   /* its IMAGE_YUV_FLAG_* */
+#endif
 #ifdef HAVE_SSA
    ASS_Track *ass_track_active;
 #endif
@@ -186,6 +198,9 @@ static void video_buffer_destroy(video_buffer_t *video_buffer)
          av_frame_free(&video_buffer->buffer[i].hw_source);
 #endif
          av_frame_free(&video_buffer->buffer[i].source);
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+         av_frame_free(&video_buffer->buffer[i].planar);
+#endif
          if (video_buffer->buffer[i].target)
             av_freep(&video_buffer->buffer[i].target->data[0]);
          av_frame_free(&video_buffer->buffer[i].target);
@@ -238,6 +253,11 @@ static video_buffer_t *video_buffer_create(
       b->buffer[i].hw_source = av_frame_alloc();
 #endif
       b->buffer[i].target    = av_frame_alloc();
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+      b->buffer[i].planar    = av_frame_alloc();
+      if (!b->buffer[i].planar)
+         goto fail;
+#endif
 
       if (!b->buffer[i].sws       ||
           !b->buffer[i].source    ||
@@ -266,7 +286,12 @@ static void video_buffer_clear(video_buffer_t *video_buffer)
       return;
 
    for (i = 0; i < video_buffer->capacity; i++)
+   {
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+      av_frame_unref(video_buffer->buffer[i].planar);
+#endif
       VB_SET(video_buffer, i, KB_OPEN);
+   }
    retro_atomic_store_release_int(&video_buffer->head, 0);
    retro_atomic_store_release_int(&video_buffer->tail, 0);
    retro_atomic_fetch_add_int(&video_buffer->generation, 1);
@@ -639,14 +664,24 @@ struct attachment
 /* GL stuff */
 struct frame
 {
+   double pts;
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
-   GLuint tex;
+   GLuint tex;        /* RGB, or the luma plane */
+   GLuint tex_u;      /* Cb, or interleaved CbCr */
+   GLuint tex_v;      /* Cr */
 #if !defined(HAVE_OPENGLES)
    GLuint pbo;
 #endif
+   unsigned kind;     /* FFMPEG_FRAME_* */
+   unsigned yuv;      /* IMAGE_YUV_FLAG_* of a planar frame */
+   unsigned dims;     /* a planar frame's: width low, height high */
 #endif
-   double pts;
 };
+
+/* What a frame's textures hold */
+#define FFMPEG_FRAME_RGB  0
+#define FFMPEG_FRAME_I420 1
+#define FFMPEG_FRAME_NV12 2
 
 struct media_info
 {
@@ -802,7 +837,15 @@ typedef struct ffmpeg_core_ctx
    ASS_Track *ass_track[MAX_STREAMS];
    uint8_t *ass_extra_data[MAX_STREAMS];
    size_t ass_extra_data_size[MAX_STREAMS];
+   /* Each track's newest change from the decode thread, for the thread
+    * that renders, which alone calls into libass once the tracks are
+    * made. */
+#ifdef RETRO_ATOMIC_HAS_PTR
+   retro_atomic_ptr_t ass_changes[MAX_STREAMS];
+#else
+   struct ass_change *ass_changes[MAX_STREAMS];
    slock_t *ass_lock;
+#endif
 #endif
 
    /* Attachments (e.g. embedded fonts) */
@@ -855,9 +898,9 @@ typedef struct ffmpeg_core_ctx
    bool ecs_inited;
 
 #ifdef HAVE_OPENGLES
-   /* GLES has no pixel unpack buffer to map, so the GL path stages
-    * the frame here for glTexImage2D. Nothing else uses it. */
+   /* Fallback for row strides the GL upload cannot represent. */
    uint32_t *video_frame_temp_buffer;
+   bool gles_unpack_row_length;
 #endif
 
    /* Software video path: the slot the frame on screen lives in. */
@@ -894,6 +937,9 @@ typedef struct ffmpeg_core_ctx
    GLint vertex_loc;
    GLint tex_loc;
    GLint mix_loc;
+   GLint kind_loc[2];
+   GLint yuv_loc[2];
+   GLint chroma_loc[2];
 #endif
 
    /* Media info */
@@ -931,7 +977,6 @@ static ffmpeg_core_ctx_t g_ctx;
 #define ASS_TRACK_STR              (g_ctx.ass_track)
 #define ASS_EXTRA_DATA_STR         (g_ctx.ass_extra_data)
 #define ASS_EXTRA_DATA_SIZE_STR    (g_ctx.ass_extra_data_size)
-#define ASS_LOCK_STR               (g_ctx.ass_lock)
 #endif
 #define ATTACHMENTS_STR            (g_ctx.attachments)
 #define ATTACHMENTS_SIZE_STR       (g_ctx.attachments_size)
@@ -1893,6 +1938,80 @@ static const AVCodec *retro_find_decoder(enum AVCodecID codec_id)
 
 #ifdef HAVE_SSA
 static void render_ass_img(AVFrame *conv_frame, ASS_Image *img);
+
+/* A track's events dropped, then @line added if any. Each one
+ * replaces the last, so a track only needs its newest. */
+struct ass_change
+{
+   long long start;
+   long long duration;
+   size_t    len;
+   char      line[1];
+};
+
+static struct ass_change *ass_change_swap(unsigned i, struct ass_change *ev)
+{
+#ifdef RETRO_ATOMIC_HAS_PTR
+   return (struct ass_change*)retro_atomic_exchange_ptr(&g_ctx.ass_changes[i], ev);
+#else
+   struct ass_change *old;
+   slock_lock(g_ctx.ass_lock);
+   old                 = g_ctx.ass_changes[i];
+   g_ctx.ass_changes[i] = ev;
+   slock_unlock(g_ctx.ass_lock);
+   return old;
+#endif
+}
+
+/* Decode thread. */
+static void ass_change_push(ASS_Track *track, const char *line,
+      long long start, long long duration)
+{
+   unsigned          i;
+   size_t            len = line ? strlen(line) : 0;
+   struct ass_change *ev;
+   for (i = 0; i < MAX_STREAMS; i++)
+      if (ASS_TRACK_STR[i] == track)
+         break;
+   if (i == MAX_STREAMS || !track)
+      return;
+   if (!(ev = (struct ass_change*)malloc(sizeof(*ev) + len)))
+      return;
+   ev->start    = start;
+   ev->duration = duration;
+   ev->len      = len;
+   if (line)
+      memcpy(ev->line, line, len + 1);
+   free(ass_change_swap(i, ev));
+}
+
+/* The renderer's thread: the tracks brought up to date. With @apply
+ * false, only freed. */
+static void ass_changes_run(bool apply)
+{
+   unsigned i;
+   for (i = 0; i < MAX_STREAMS; i++)
+   {
+      struct ass_change *ev;
+#ifdef RETRO_ATOMIC_HAS_PTR
+      if (!retro_atomic_load_acquire_ptr(&g_ctx.ass_changes[i]))
+         continue;
+#else
+      if (!g_ctx.ass_lock)
+         return;
+#endif
+      if (!(ev = ass_change_swap(i, NULL)))
+         continue;
+      if (apply && ASS_TRACK_STR[i])
+      {
+         ass_flush_events(ASS_TRACK_STR[i]);
+         if (ev->len)
+            ass_process_chunk(ASS_TRACK_STR[i], ev->line, (int)ev->len,
+                  ev->start, ev->duration);
+      }
+      free(ev);
+   }
+}
 #endif
 
 #ifdef HAVE_SSA
@@ -1924,6 +2043,8 @@ static void append_attachment(const uint8_t *data, size_t len)
 void CORE_PREFIX(retro_init)(void)
 {
    RESET_TRIGGERED_STR = false;
+   /* The stream's own, until the option says otherwise */
+   retro_atomic_int_init(&g_ctx.color_space, AVCOL_SPC_UNSPECIFIED);
 
 #if FFMPEG3
    av_register_all();
@@ -1966,7 +2087,7 @@ void CORE_PREFIX(retro_deinit)(void)
    retro_atomic_int_init(&g_ctx.audio_time_bits[1], 0);
    retro_atomic_int_init(&g_ctx.audio_stream_idx, 0);
    retro_atomic_int_init(&g_ctx.subtitle_stream_idx, 0);
-   retro_atomic_int_init(&g_ctx.color_space, 0);
+   retro_atomic_int_init(&g_ctx.color_space, AVCOL_SPC_UNSPECIFIED);
 }
 
 unsigned CORE_PREFIX(retro_api_version)(void)
@@ -2585,6 +2706,129 @@ static double audio_backlog_seconds(void)
       / (MEDIA_STR.sample_rate * sizeof(int16_t) * 2);
 }
 
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+/* One plane into @tex, @w x @h texels of @bpp bytes (GL_LUMINANCE or
+ * GL_LUMINANCE_ALPHA), its rows @stride bytes apart: read in place,
+ * through the row length where the rows are padded. */
+static void ffmpeg_plane_upload(GLuint tex, const uint8_t *src, int stride,
+      unsigned w, unsigned h, unsigned bpp)
+{
+   GLenum fmt       = bpp == 2 ? GL_LUMINANCE_ALPHA : GL_LUMINANCE;
+   size_t row       = (size_t)w * bpp;
+   int row_length   = 0;
+   const void *data = src;
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   if ((size_t)stride != row)
+   {
+#ifdef HAVE_OPENGLES
+      if (!g_ctx.gles_unpack_row_length || stride % (int)bpp)
+      {
+         /* Without the row length: the rows packed first */
+         uint8_t *dst = (uint8_t*)VIDEO_FRAME_TEMP_BUFFER_STR;
+         unsigned y;
+         for (y = 0; y < h; y++)
+            memcpy(dst + y * row, src + (size_t)y * stride, row);
+         data = dst;
+      }
+      else
+#endif
+         row_length = stride / (int)bpp;
+   }
+   if (row_length)
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+   glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data);
+   if (row_length)
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
+
+/* A slot's scaled XRGB frame into @fr's texture */
+static void ffmpeg_frame_upload_rgb(struct frame *fr,
+      const video_decoder_context_t *ctx)
+{
+   unsigned y;
+   int stride, width;
+#ifdef HAVE_OPENGLES
+   int unpack_row_length = 0;
+#endif
+   const uint8_t *src    = NULL;
+   uint32_t *data        = NULL;
+#ifdef HAVE_OPENGLES
+   data  = VIDEO_FRAME_TEMP_BUFFER_STR;
+#else
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, fr->pbo);
+#ifdef __MACH__
+   data  = (uint32_t*)glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
+#else
+   data  = (uint32_t*)glMapBufferRange(GL_PIXEL_UNPACK_BUFFER,
+         0, MEDIA_STR.width * MEDIA_STR.height * sizeof(uint32_t), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+#endif
+#endif
+   src   = ctx->target->data[0];
+   stride= ctx->target->linesize[0];
+   width = MEDIA_STR.width * sizeof(uint32_t);
+#ifdef HAVE_OPENGLES
+   if (g_ctx.gles_unpack_row_length && stride > width
+         && !(stride % sizeof(uint32_t)))
+      unpack_row_length = stride / sizeof(uint32_t);
+   if (stride != width && !unpack_row_length)
+#endif
+   for (y = 0; y < MEDIA_STR.height; y++, src += stride, data += width/4)
+      memcpy(data, src, width);
+
+#ifndef HAVE_OPENGLES
+   glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+#endif
+
+   glBindTexture(GL_TEXTURE_2D, fr->tex);
+#if defined(HAVE_OPENGLES)
+   if (unpack_row_length)
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_length);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+         MEDIA_STR.width, MEDIA_STR.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+         stride == width || unpack_row_length ? (const void*)ctx->target->data[0]
+         : (const void*)VIDEO_FRAME_TEMP_BUFFER_STR);
+   if (unpack_row_length)
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+#else
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+         MEDIA_STR.width, MEDIA_STR.height, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+#endif
+   glBindTexture(GL_TEXTURE_2D, 0);
+#ifndef HAVE_OPENGLES
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+#endif
+   fr->kind = FFMPEG_FRAME_RGB;
+}
+
+/* A slot's decoded frame into @fr's textures, from its own planes, to
+ * be read with @yuv */
+static void ffmpeg_frame_upload_planar(struct frame *fr, const AVFrame *f,
+      unsigned yuv)
+{
+   unsigned w  = (unsigned)f->width;
+   unsigned h  = (unsigned)f->height;
+   unsigned cw = (w + 1) >> 1;
+   unsigned ch = (h + 1) >> 1;
+   fr->yuv     = yuv;
+   fr->dims    = ((h & 0xFFFF) << 16) | (w & 0xFFFF);
+   ffmpeg_plane_upload(fr->tex, f->data[0], f->linesize[0], w, h, 1);
+   if (f->format == AV_PIX_FMT_NV12)
+   {
+      fr->kind = FFMPEG_FRAME_NV12;
+      ffmpeg_plane_upload(fr->tex_u, f->data[1], f->linesize[1], cw, ch, 2);
+   }
+   else
+   {
+      fr->kind = FFMPEG_FRAME_I420;
+      ffmpeg_plane_upload(fr->tex_u, f->data[1], f->linesize[1], cw, ch, 1);
+      ffmpeg_plane_upload(fr->tex_v, f->data[2], f->linesize[2], cw, ch, 1);
+   }
+   glBindTexture(GL_TEXTURE_2D, 0);
+}
+#endif
+
 void CORE_PREFIX(retro_run)(void)
 {
    double min_pts;
@@ -2832,19 +3076,26 @@ void CORE_PREFIX(retro_run)(void)
 
             if (!DECODE_THREAD_DEAD_STR)
             {
-               unsigned y;
-               int stride, width;
-               const uint8_t *src           = NULL;
                video_decoder_context_t *ctx = NULL;
-               uint32_t               *data = NULL;
 
                video_buffer_get_finished_slot(VIDEO_BUFFER_STR, &ctx);
                pts                          = ctx->pts;
 
 #ifdef HAVE_SSA
+               /* The subtitle changes, whichever way the frame goes */
+               ass_changes_run(true);
+#endif
+               if (ctx->planar->data[0])
                {
+                  ffmpeg_frame_upload_planar(&FRAMES_STR[1], ctx->planar,
+                        ctx->planar_yuv);
+                  /* The decoder's buffer goes back */
+                  av_frame_unref(ctx->planar);
+               }
+               else
+               {
+#ifdef HAVE_SSA
                   double video_time = ctx->pts * av_q2d(FCTX_STR->streams[VIDEO_STREAM_INDEX_STR]->time_base);
-                  slock_lock(ASS_LOCK_STR);
                   if (ASS_RENDER_STR && ctx->ass_track_active)
                   {
                      int change     = 0;
@@ -2852,43 +3103,9 @@ void CORE_PREFIX(retro_run)(void)
                         1000 * video_time, &change);
                      render_ass_img(ctx->target, img);
                   }
-                  slock_unlock(ASS_LOCK_STR);
+#endif
+                  ffmpeg_frame_upload_rgb(&FRAMES_STR[1], ctx);
                }
-#endif
-
-#ifdef HAVE_OPENGLES
-               data                         = VIDEO_FRAME_TEMP_BUFFER_STR;
-#else
-               glBindBuffer(GL_PIXEL_UNPACK_BUFFER, FRAMES_STR[1].pbo);
-#ifdef __MACH__
-               data                         = (uint32_t*)glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
-#else
-               data                         = (uint32_t*)glMapBufferRange(GL_PIXEL_UNPACK_BUFFER,
-                     0, MEDIA_STR.width * MEDIA_STR.height * sizeof(uint32_t), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-#endif
-#endif
-               src                          = ctx->target->data[0];
-               stride                       = ctx->target->linesize[0];
-               width                        = MEDIA_STR.width * sizeof(uint32_t);
-               for (y = 0; y < MEDIA_STR.height; y++, src += stride, data += width/4)
-                  memcpy(data, src, width);
-
-#ifndef HAVE_OPENGLES
-               glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-#endif
-
-               glBindTexture(GL_TEXTURE_2D, FRAMES_STR[1].tex);
-#if defined(HAVE_OPENGLES)
-               glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                     MEDIA_STR.width, MEDIA_STR.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, VIDEO_FRAME_TEMP_BUFFER_STR);
-#else
-               glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                     MEDIA_STR.width, MEDIA_STR.height, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
-#endif
-               glBindTexture(GL_TEXTURE_2D, 0);
-#ifndef HAVE_OPENGLES
-               glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-#endif
                video_buffer_open_slot(VIDEO_BUFFER_STR, ctx);
             }
 
@@ -2912,6 +3129,28 @@ void CORE_PREFIX(retro_run)(void)
          glUseProgram(PROG_STR);
 
          glUniform1f(MIX_LOC_STR, mix_factor);
+         {
+            unsigned i;
+            for (i = 0; i < 2; i++)
+            {
+               glUniform1f(g_ctx.kind_loc[i], (GLfloat)FRAMES_STR[i].kind);
+               if (FRAMES_STR[i].kind != FFMPEG_FRAME_RGB)
+               {
+                  float c[6];
+                  unsigned w  = FRAMES_STR[i].dims & 0xFFFF;
+                  unsigned h  = FRAMES_STR[i].dims >> 16;
+                  image_yuv_coefficients(FRAMES_STR[i].yuv, c);
+                  glUniform3fv(g_ctx.yuv_loc[i], 2, c);
+                  glUniform2f(g_ctx.chroma_loc[i],
+                        (GLfloat)w / (GLfloat)(((w + 1) >> 1) << 1),
+                        (GLfloat)h / (GLfloat)(((h + 1) >> 1) << 1));
+                  glActiveTexture(GL_TEXTURE2 + 2 * i);
+                  glBindTexture(GL_TEXTURE_2D, FRAMES_STR[i].tex_u);
+                  glActiveTexture(GL_TEXTURE3 + 2 * i);
+                  glBindTexture(GL_TEXTURE_2D, FRAMES_STR[i].tex_v);
+               }
+            }
+         }
          glActiveTexture(GL_TEXTURE1);
          glBindTexture(GL_TEXTURE_2D, FRAMES_STR[1].tex);
          glActiveTexture(GL_TEXTURE0);
@@ -2931,8 +3170,14 @@ void CORE_PREFIX(retro_run)(void)
          glDisableVertexAttribArray(TEX_LOC_STR);
 
          glUseProgram(0);
-         glActiveTexture(GL_TEXTURE1);
-         glBindTexture(GL_TEXTURE_2D, 0);
+         {
+            unsigned t;
+            for (t = 5; t > 0; t--)
+            {
+               glActiveTexture(GL_TEXTURE0 + t);
+               glBindTexture(GL_TEXTURE_2D, 0);
+            }
+         }
          glActiveTexture(GL_TEXTURE0);
          glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -3153,7 +3398,10 @@ exit:
          decoder_pix_fmt = AV_PIX_FMT_NONE;
       }
       else
+      {
+         av_buffer_unref(&ctx->hw_device_ctx);
          ctx->hw_device_ctx = hw_device_ctx; /* the context owns it */
+      }
    }
 
    return decoder_pix_fmt;
@@ -3790,6 +4038,58 @@ static void render_ass_img(AVFrame *conv_frame, ASS_Image *img)
 }
 #endif
 
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+/* Whether the GL path shows @f from its own planes, and in @yuv the
+ * matrix and range it is read with: 8-bit 4:2:0 at the movie's size,
+ * with no subtitle to draw into it, in a matrix the shader has. The
+ * matrix and range are the ones set_colorspace() gives the scaler. */
+static bool ffmpeg_frame_planar(const AVFrame *f,
+      const video_decoder_context_t *ctx, unsigned *yuv)
+{
+   int space = retro_atomic_load_acquire_int(&g_ctx.color_space);
+   if (     !USE_GL_STR
+         || f->width  != (int)MEDIA_STR.width
+         || f->height != (int)MEDIA_STR.height)
+      return false;
+#ifdef HAVE_SSA
+   if (ASS_RENDER_STR && ctx->ass_track_active)
+      return false;
+#else
+   (void)ctx;
+#endif
+   switch (f->format)
+   {
+      case AV_PIX_FMT_YUV420P:
+      case AV_PIX_FMT_YUVJ420P:
+      case AV_PIX_FMT_NV12:
+         break;
+      default:
+         return false;
+   }
+   if (space == AVCOL_SPC_UNSPECIFIED)
+      space = f->colorspace != AVCOL_SPC_UNSPECIFIED ? (int)f->colorspace
+         : (MEDIA_STR.width >= 1280 || MEDIA_STR.height > 576)
+         ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
+   switch (space)
+   {
+      case AVCOL_SPC_BT709:
+         *yuv = IMAGE_YUV_FLAG_BT709;
+         break;
+      case AVCOL_SPC_BT470BG:
+      case AVCOL_SPC_SMPTE170M:
+         *yuv = 0;
+         break;
+      default:
+         return false;
+   }
+   if (f->color_range != AVCOL_RANGE_UNSPECIFIED
+         ? f->color_range == AVCOL_RANGE_JPEG
+         : f->format == AV_PIX_FMT_YUVJ420P)
+      *yuv |= IMAGE_YUV_FLAG_FULL_RANGE;
+   return true;
+}
+#endif
+
 static void sws_worker_thread(void *arg)
 {
    int ret = 0;
@@ -3802,6 +4102,19 @@ static void sws_worker_thread(void *arg)
    else
 #endif
       tmp_frame = ctx->source;
+
+   ctx->pts = ctx->source->best_effort_timestamp;
+
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+   /* The frame goes to the main thread as it is, its planes converted
+    * where it is drawn */
+   av_frame_unref(ctx->planar);
+   if (ffmpeg_frame_planar(tmp_frame, ctx, &ctx->planar_yuv))
+   {
+      av_frame_move_ref(ctx->planar, tmp_frame);
+      goto finish;
+   }
+#endif
 
    ctx->sws = sws_getCachedContext(ctx->sws,
          tmp_frame->width, tmp_frame->height, (enum AVPixelFormat)tmp_frame->format,
@@ -3836,8 +4149,6 @@ static void sws_worker_thread(void *arg)
    }
 
 finish:
-   ctx->pts = ctx->source->best_effort_timestamp;
-
    av_frame_unref(ctx->source);
 #if ENABLE_HW_ACCEL
    av_frame_unref(ctx->hw_source);
@@ -3920,6 +4231,9 @@ static int decode_video_frames(AVCodecContext *ctx)
             video_buffer_return_open_slot(VIDEO_BUFFER_STR, decoder_ctx);
             return -1;
          }
+         /* The copy carries the pixels only: the matrix, range and
+          * timestamps the frame is read with come from the decoded one */
+         av_frame_copy_props(decoder_ctx->hw_source, decoder_ctx->source);
       }
 #endif
 
@@ -4097,7 +4411,7 @@ static void decode_thread_seek(double time)
       avcodec_flush_buffers(SCTX_STR[subtitle_stream - 1]);
 #ifdef HAVE_SSA
    if (subtitle_stream && ASS_TRACK_STR[subtitle_stream - 1])
-      ass_flush_events(ASS_TRACK_STR[subtitle_stream - 1]);
+      ass_change_push(ASS_TRACK_STR[subtitle_stream - 1], NULL, 0, 0);
 #endif
 }
 
@@ -4316,9 +4630,9 @@ static void decode_thread(void *data)
 #ifdef HAVE_SSA
          for (i = 0; i < sub.num_rects; i++)
          {
-            slock_lock(ASS_LOCK_STR);
-            ass_flush_events(ass_track_active);
-            if (sub.rects[i]->ass && ass_track_active)
+            if (!ass_track_active)
+               continue;
+            if (sub.rects[i]->ass)
             {
                char dialogue_line[4096];
                
@@ -4329,9 +4643,10 @@ static void decode_thread(void *data)
                
                snprintf(dialogue_line, sizeof(dialogue_line), "Dialogue: %s", sub.rects[i]->ass);
                
-               ass_process_chunk(ass_track_active, dialogue_line, strlen(dialogue_line), start_time, duration);
+               ass_change_push(ass_track_active, dialogue_line, start_time, duration);
             }
-            slock_unlock(ASS_LOCK_STR);
+            else
+               ass_change_push(ass_track_active, NULL, 0, 0);
          }
 #endif
          avsubtitle_free(&sub);
@@ -4379,31 +4694,88 @@ static const char *vertex_source = GLSL(
       }
 );
 
-/* OpenGL ES note about main() -  Get format as GL_RGBA/GL_UNSIGNED_BYTE.
- * Assume little endian, so we get ARGB -> BGRA byte order, and
- * we have to swizzle to .BGR. */
+/* Each frame is RGB, or 4:2:0 planes converted here (uKind 1: Cb and
+ * Cr planes, 2: one interleaved CbCr plane; uChroma the share of the
+ * chroma plane the picture covers, short of 1 on an odd axis), with
+ * the matrix
+ * image_yuv_coefficients() gives in uYuv: R = c0 Y + c1 + c2 Cr,
+ * G = c0 Y + c1 + c3 Cb + c4 Cr, B = c0 Y + c1 + c5 Cb, chroma less
+ * 128/255.
+ *
+ * OpenGL ES note: RGB is uploaded as GL_RGBA/GL_UNSIGNED_BYTE. Assume
+ * little endian, so we get ARGB -> BGRA byte order, and we have to
+ * swizzle to .BGR. */
 #ifdef HAVE_OPENGLES
-static const char *fragment_source = GLSL(
-      varying vec2 vTex;
-      uniform sampler2D sTex0;
-      uniform sampler2D sTex1;
-      uniform float uMix;
-
-      void main() {
-         gl_FragColor = vec4(pow(mix(pow(texture2D(sTex0, vTex).bgr, vec3(2.2)), pow(texture2D(sTex1, vTex).bgr, vec3(2.2)), uMix), vec3(1.0 / 2.2)), 1.0);
-      }
-);
+#define FFMPEG_RGB_SWIZZLE bgr
 #else
-static const char *fragment_source = GLSL(
-      varying vec2 vTex;
-      uniform sampler2D sTex0;
-      uniform sampler2D sTex1;
-      uniform float uMix;
+#define FFMPEG_RGB_SWIZZLE rgb
+#endif
+#define FFMPEG_FRAGMENT(swizzle) GLSL( \
+      varying vec2 vTex; \
+      uniform sampler2D sTex0; \
+      uniform sampler2D sTex1; \
+      uniform sampler2D sU0; \
+      uniform sampler2D sV0; \
+      uniform sampler2D sU1; \
+      uniform sampler2D sV1; \
+      uniform float uMix; \
+      uniform float uKind0; \
+      uniform float uKind1; \
+      uniform vec3 uYuv0[2]; \
+      uniform vec3 uYuv1[2]; \
+      uniform vec2 uChroma0; \
+      uniform vec2 uChroma1; \
+      \
+      vec3 pixel(sampler2D t, sampler2D u, sampler2D v, float kind, \
+            vec3 m0, vec3 m1, vec2 cs) { \
+         vec4 s = texture2D(t, vTex); \
+         vec2 at = vTex * cs; \
+         vec4 c; \
+         float cr; \
+         float y; \
+         if (kind < 0.5) \
+            return s.swizzle; \
+         c  = texture2D(u, at); \
+         cr = (kind < 1.5 ? texture2D(v, at).r : c.a) - 0.5019608; \
+         y  = m0.x * s.r + m0.y; \
+         return clamp(vec3(y + m0.z * cr, \
+               y + m1.x * (c.r - 0.5019608) + m1.y * cr, \
+               y + m1.z * (c.r - 0.5019608)), 0.0, 1.0); \
+      } \
+      \
+      void main() { \
+         vec3 a = pixel(sTex0, sU0, sV0, uKind0, uYuv0[0], uYuv0[1], uChroma0); \
+         vec3 b = pixel(sTex1, sU1, sV1, uKind1, uYuv1[0], uYuv1[1], uChroma1); \
+         gl_FragColor = vec4(pow(mix(pow(a, vec3(2.2)), pow(b, vec3(2.2)), uMix), vec3(1.0 / 2.2)), 1.0); \
+      } \
+)
+#define FFMPEG_FRAGMENT_SWIZZLED(swizzle) FFMPEG_FRAGMENT(swizzle)
+static const char *fragment_source = FFMPEG_FRAGMENT_SWIZZLED(FFMPEG_RGB_SWIZZLE);
 
-      void main() {
-         gl_FragColor = vec4(pow(mix(pow(texture2D(sTex0, vTex).rgb, vec3(2.2)), pow(texture2D(sTex1, vTex).rgb, vec3(2.2)), uMix), vec3(1.0 / 2.2)), 1.0);
-     }
-);
+#ifdef HAVE_OPENGLES
+static bool ffmpeg_gles_has_unpack_row_length(void)
+{
+   const char *version = (const char*)glGetString(GL_VERSION);
+   const char *extensions, *match;
+   const char name[] = "GL_EXT_unpack_subimage";
+   unsigned major = 0;
+   if (!version)
+      return false;
+   if (sscanf(version, "OpenGL ES %u", &major) == 1 && major >= 3)
+      return true;
+   extensions = (const char*)glGetString(GL_EXTENSIONS);
+   if (!extensions)
+      return false;
+   match = extensions;
+   while ((match = strstr(match, name)) != NULL)
+   {
+      if ((match == extensions || match[-1] == ' ')
+            && (match[sizeof(name) - 1] == ' ' || !match[sizeof(name) - 1]))
+         return true;
+      match += sizeof(name) - 1;
+   }
+   return false;
+}
 #endif
 
 static void context_reset(void)
@@ -4430,6 +4802,9 @@ static void context_reset(void)
 #endif
       rglgen_resolve_symbols(HW_RENDER_STR.get_proc_address);
 
+#ifdef HAVE_OPENGLES
+   g_ctx.gles_unpack_row_length = ffmpeg_gles_has_unpack_row_length();
+#endif
    PROG_STR = glCreateProgram();
    vert = glCreateShader(GL_VERTEX_SHADER);
    frag = glCreateShader(GL_FRAGMENT_SHADER);
@@ -4446,21 +4821,40 @@ static void context_reset(void)
 
    glUniform1i(glGetUniformLocation(PROG_STR, "sTex0"), 0);
    glUniform1i(glGetUniformLocation(PROG_STR, "sTex1"), 1);
+   glUniform1i(glGetUniformLocation(PROG_STR, "sU0"), 2);
+   glUniform1i(glGetUniformLocation(PROG_STR, "sV0"), 3);
+   glUniform1i(glGetUniformLocation(PROG_STR, "sU1"), 4);
+   glUniform1i(glGetUniformLocation(PROG_STR, "sV1"), 5);
    VERTEX_LOC_STR = glGetAttribLocation(PROG_STR, "aVertex");
    TEX_LOC_STR    = glGetAttribLocation(PROG_STR, "aTexCoord");
    MIX_LOC_STR    = glGetUniformLocation(PROG_STR, "uMix");
+   g_ctx.kind_loc[0] = glGetUniformLocation(PROG_STR, "uKind0");
+   g_ctx.kind_loc[1] = glGetUniformLocation(PROG_STR, "uKind1");
+   g_ctx.yuv_loc[0]  = glGetUniformLocation(PROG_STR, "uYuv0");
+   g_ctx.yuv_loc[1]  = glGetUniformLocation(PROG_STR, "uYuv1");
+   g_ctx.chroma_loc[0] = glGetUniformLocation(PROG_STR, "uChroma0");
+   g_ctx.chroma_loc[1] = glGetUniformLocation(PROG_STR, "uChroma1");
 
    glUseProgram(0);
 
    for (i = 0; i < 2; i++)
    {
-      glGenTextures(1, &FRAMES_STR[i].tex);
-
-      glBindTexture(GL_TEXTURE_2D, FRAMES_STR[i].tex);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      GLuint *texs[3];
+      unsigned t;
+      texs[0] = &FRAMES_STR[i].tex;
+      texs[1] = &FRAMES_STR[i].tex_u;
+      texs[2] = &FRAMES_STR[i].tex_v;
+      for (t = 0; t < 3; t++)
+      {
+         glGenTextures(1, texs[t]);
+         glBindTexture(GL_TEXTURE_2D, *texs[t]);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      }
+      /* Nothing in them until a frame is: shown as RGB */
+      FRAMES_STR[i].kind = FFMPEG_FRAME_RGB;
 
 #if !defined(HAVE_OPENGLES)
       glGenBuffers(1, &FRAMES_STR[i].pbo);
@@ -4479,6 +4873,7 @@ static void context_reset(void)
    glBindBuffer(GL_ARRAY_BUFFER, 0);
    glBindTexture(GL_TEXTURE_2D, 0);
 }
+
 #endif
 
 void CORE_PREFIX(retro_unload_game)(void)
@@ -4508,8 +4903,12 @@ void CORE_PREFIX(retro_unload_game)(void)
       g_ctx.ecs_inited = false;
    }
 #ifdef HAVE_SSA
-   if (ASS_LOCK_STR)
-      slock_free(ASS_LOCK_STR);
+   /* the decode thread is joined: what it left is dropped */
+   ass_changes_run(false);
+#ifndef RETRO_ATOMIC_HAS_PTR
+   if (g_ctx.ass_lock)
+      slock_free(g_ctx.ass_lock);
+#endif
 #endif
 
    if (g_ctx.audio_decode_fifo_init)
@@ -4518,8 +4917,8 @@ void CORE_PREFIX(retro_unload_game)(void)
    free(g_ctx.run_audio_buffer);
    g_ctx.run_audio_buffer = NULL;
 
-#ifdef HAVE_SSA
-   ASS_LOCK_STR = NULL;
+#if defined(HAVE_SSA) && !defined(RETRO_ATOMIC_HAS_PTR)
+   g_ctx.ass_lock = NULL;
 #endif
 
    decode_audio_time_set(0.0);
@@ -4696,8 +5095,8 @@ bool CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
       }
       g_ctx.ecs_inited = true;
    }
-#ifdef HAVE_SSA
-   ASS_LOCK_STR         = slock_new();
+#if defined(HAVE_SSA) && !defined(RETRO_ATOMIC_HAS_PTR)
+   g_ctx.ass_lock       = slock_new();
 #endif
 
    DECODE_THREAD_DEAD_SET(0);

@@ -44,7 +44,9 @@
 #include "../input/input_types.h"
 
 #include "video_defines.h"
+#include "video_hdr_metadata.h"
 #include "video_views.h"
+#include "video_windows.h"
 
 #ifdef HAVE_MODELINE
 #include "video_crt_switch.h"
@@ -57,17 +59,17 @@
 
 #define MEASURE_FRAME_TIME_SAMPLES_COUNT (2 * 1024)
 
+/* Room for the window title, terminator included */
+#define VIDEO_WINDOW_TITLE_LEN            512
+
 #define VIDEO_SHADER_STOCK_BLEND          (GFX_MAX_SHADERS - 1)
-#define VIDEO_SHADER_MENU                 (GFX_MAX_SHADERS - 2)
-#define VIDEO_SHADER_MENU_2               (GFX_MAX_SHADERS - 3)
-#define VIDEO_SHADER_MENU_3               (GFX_MAX_SHADERS - 4)
-#define VIDEO_SHADER_MENU_4               (GFX_MAX_SHADERS - 5)
-#define VIDEO_SHADER_MENU_5               (GFX_MAX_SHADERS - 6)
-#define VIDEO_SHADER_MENU_6               (GFX_MAX_SHADERS - 7)
 #define VIDEO_SHADER_STOCK_HDR            (GFX_MAX_SHADERS - 8)
 #define VIDEO_SHADER_STOCK_NOBLEND_HDR    (GFX_MAX_SHADERS - 9)
 #define VIDEO_SHADER_STOCK_NOBLEND        (GFX_MAX_SHADERS - 10)
 #define VIDEO_SHADER_STOCK_BLEND_HDR      (GFX_MAX_SHADERS - 11)
+#define VIDEO_SHADER_XMB_PLASTIC          GFX_MAX_SHADERS
+#define VIDEO_SHADER_XMB_FONT_PLASTIC     (GFX_MAX_SHADERS + 1)
+#define VIDEO_SHADER_PROGRAM_COUNT        (GFX_MAX_SHADERS + 2)
 
 #ifndef MAX_EGLIMAGE_TEXTURES
 #define MAX_EGLIMAGE_TEXTURES 32
@@ -186,7 +188,11 @@ enum video_driver_state_flags
     * for video until a real frame comes */
    VIDEO_FLAG_FF_FRAME_OWED                       = (1 << 24),
    /* main_flags: a frameskip decision waits for its frame */
-   VIDEO_FLAG_FF_DECIDED                          = (1 << 25)
+   VIDEO_FLAG_FF_DECIDED                          = (1 << 25),
+   /* main_flags: frames go to video_null.frame, whichever driver
+    * is up (video_driver_set_stub_frame) */
+   VIDEO_FLAG_STUB_FRAME                          = (1 << 26),
+   VIDEO_FLAG_KEEP_VULKAN_SESSION                 = (1 << 27)
 };
 
 /* Driver pacing: the graphics driver releases each frame (NVIDIA
@@ -311,7 +317,6 @@ struct uniform_info
 typedef struct shader_backend
 {
    void *(*init)(void *data, const char *path);
-   void (*init_menu_shaders)(void *data);
    void (*deinit)(void *data);
 
    /* Set shader parameters. */
@@ -348,6 +353,10 @@ typedef struct shader_backend
 
    /* Human readable string. */
    const char *ident;
+   /* A borrowed preset drawing a viewer: zero restores core semantics. */
+   void (*set_media_source)(void *shader_data, unsigned dims);
+   /* Select precompiled viewer programs and upload sampling colour rows. */
+   bool (*set_media_colour)(void *shader_data, const float *rows);
 } shader_backend_t;
 
 typedef struct video_shader_ctx_params
@@ -498,12 +507,12 @@ enum video_frame_menu_flags
    VIDEO_MENU_FLAG_XMB_SHOW_TITLE_HEADER                        = (1u << 12),
    VIDEO_MENU_FLAG_XMB_VERTICAL_THUMBNAILS                      = (1u << 13),
    VIDEO_MENU_FLAG_TICKER_SMOOTH                                = (1u << 14),
-   VIDEO_MENU_FLAG_XMB_ENTRY_ICONS                              = (1u << 15),
-   VIDEO_MENU_FLAG_XMB_SWITCH_ICONS                             = (1u << 16),
-   VIDEO_MENU_FLAG_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME      = (1u << 17),
-   VIDEO_MENU_FLAG_OZONE_SCROLL_CONTENT_METADATA                = (1u << 18),
-   VIDEO_MENU_FLAG_SHOW_SUBLABELS_CURRENT_SELECTION_ONLY        = (1u << 19),
-   VIDEO_MENU_FLAG_DISABLE_SEARCH_BUTTON                        = (1u << 20),
+   VIDEO_MENU_FLAG_XMB_TITLE_ICONS                              = (1u << 15),
+   VIDEO_MENU_FLAG_XMB_ENTRY_ICONS                              = (1u << 16),
+   VIDEO_MENU_FLAG_XMB_SWITCH_ICONS                             = (1u << 17),
+   VIDEO_MENU_FLAG_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME      = (1u << 18),
+   VIDEO_MENU_FLAG_OZONE_SCROLL_CONTENT_METADATA                = (1u << 19),
+   VIDEO_MENU_FLAG_SHOW_SUBLABELS_CURRENT_SELECTION_ONLY        = (1u << 20),
    VIDEO_MENU_FLAG_PLAYLIST_SHOW_ENTRY_IDX                      = (1u << 21),
    VIDEO_MENU_FLAG_KIOSK_MODE_ENABLE                            = (1u << 22),
    VIDEO_MENU_FLAG_CONTENT_RUNTIME_LOG                          = (1u << 23),
@@ -511,14 +520,21 @@ enum video_frame_menu_flags
    VIDEO_MENU_FLAG_XMB_FONT_IS_DEFAULT                          = (1u << 25),
    VIDEO_MENU_FLAG_USE_PREFERRED_SYSTEM_COLOR_THEME             = (1u << 26),
    VIDEO_MENU_FLAG_SAVESTATE_THUMBNAIL_ENABLE                   = (1u << 27),
-   VIDEO_MENU_FLAG_SHOW_SUBLABELS                               = (1u << 28)
+   VIDEO_MENU_FLAG_SHOW_SUBLABELS                               = (1u << 28),
+   VIDEO_MENU_FLAG_XMB_RIBBON_BLOOM_ENABLE                      = (1u << 29),
+   VIDEO_MENU_FLAG_XMB_RIBBON_PARTICLES_ENABLE                  = (1u << 30)
 };
+/* Past what an enum constant may hold in C89 */
+#define VIDEO_MENU_FLAG_XMB_PLASTIC_EFFECT_ENABLE (1u << 31)
 
 typedef struct video_frame_menu_settings
 {
    const char *rgui_theme_preset;
    const char *dynamic_wallpapers_dir;
    const char *ozone_color_theme;
+   /* The message box's text this frame, NULL for none: the menu's
+    * own, or under the threaded wrapper the frame's copy */
+   const char *msgbox;
    unsigned rgui_color_theme;
    unsigned rgui_aspect_ratio;
    unsigned rgui_aspect_ratio_lock;
@@ -544,6 +560,8 @@ typedef struct video_frame_menu_settings
    int      xmb_title_margin;
    int      xmb_title_margin_horizontal_offset;
    uint32_t flags; /* enum video_frame_menu_flags */
+   bool     backdrop_blur;
+   bool     disable_search_button;
    /* Derived: whether path_menu_xmb_font is the FILE_PATH_UNKNOWN
     * placeholder, i.e. no custom menu font is configured. The path
     * itself stays out of the per-frame snapshot; the one frame-path
@@ -566,6 +584,15 @@ typedef struct video_frame_info
     * whichever thread it is on. */
    uint64_t driver_pacing_id;
    uint64_t recording_gpu_timestamp;
+   uint64_t recording_pyrowave_duration;
+   /* cpu_features_get_time_usec() as video_driver_frame() read it for
+    * this frame: what anything drawn with the frame animates by, on
+    * whichever thread draws it */
+   retro_time_t frame_time;
+   /* The CPU_FEATURES_MARK() frame_time is the instant of: a later
+    * instant is frame_time plus CPU_FEATURES_MARK_TO_USEC() of the span
+    * since, with no clock read for it where the perf counter is cheap */
+   retro_perf_tick_t frame_mark;
    void *recording_gpu;
    void *userdata;
    void *widgets_userdata;
@@ -633,6 +660,7 @@ typedef struct video_frame_info
    float font_msg_color_g;
    float font_msg_color_b;
    float xmb_alpha_factor;
+   float xmb_ribbon_opacity;
 
    struct
    {
@@ -648,6 +676,7 @@ typedef struct video_frame_info
       float x;
       float y;
       float scale;
+      float x_scale;
       /* Drop shadow color multiplier. */
       float drop_mod;
       /* Drop shadow alpha */
@@ -677,6 +706,12 @@ typedef struct video_frame_info
    bool video_wiiu_prefer_drc;
 #endif
    bool widgets_active;
+   /* The widgets are off and their pass draws only the camera's
+    * picture-in-picture (widgets_active is set for it) */
+   bool camera_pip_only;
+   /* gfx_widgets_visible() for this frame, answered once on the thread
+    * that draws the widgets: whether the frame carries any of them */
+   bool widgets_visible;
    bool notifications_hidden;
    bool menu_mouse_enable;
    bool input_menu_swap_ok_cancel_buttons;
@@ -715,6 +750,8 @@ typedef struct video_frame_info
    /* The scale the worker lays the widgets out at, worked out from the
     * settings as the frame is built */
    float widget_scale_factor;
+   /* video_driver_ui_display_aspect() as the frame is built */
+   float widget_display_aspect;
 #ifdef HAVE_OPENXR
    /* 1 + the host's token for the eyes the core drew this frame from,
     * given on the drawing thread before it is drawn; 0 for none */
@@ -753,9 +790,12 @@ typedef struct video_frame_info
    float hdr_menu_nits;
    float hdr_paper_white_nits;
    float hdr_max_nits;
+   /* Use Display Peak: a screen window's display gives its own */
+   bool hdr_use_display_peak;
    bool overlay_behind_menu;
    bool scan_subframes;
    bool shader_active;
+   bool media_shader_active;
    /* Ask the driver to keep a copy of what this frame put on screen,
     * so a later poke->present_last() can show it again without
     * re-rendering. Off unless a presenter is going to repeat frames. */
@@ -766,6 +806,10 @@ typedef struct video_frame_info
    bool gpu_recording;
    bool recording_gpu_pending;
    bool recording_gpu_capture;
+   bool recording_pyrowave;
+   bool recording_pyrowave_full_output;
+   bool recording_pyrowave_receive;
+   bool recording_pyrowave_clock_valid;
    /* Record Game Only: the driver reads the recording's frame back
     * before drawing any UI over it. */
    bool record_game_only;
@@ -773,11 +817,23 @@ typedef struct video_frame_info
    /* The threaded presenter is holding each push to the display's
     * vblank: the setting is on and the wrapper is running. */
    bool threaded_display_pacing;
+   /* ...and may hold on the display's vblank events instead of a
+    * timer: its setting is on, no variable refresh rate is in use,
+    * and the output is fullscreen. */
+   bool threaded_pacing_vblank;
    bool present_timing_from_display;
    /* This frame's views and where each is drawn. views.num_views is 0
     * when the frame is drawn whole. */
    video_views_map_t views;
    video_views_layout_t views_layout;
+   /* The screens' own windows: NULL while they are off or the driver
+    * has none. Owned by video_driver_state_t, or under the threaded
+    * wrapper by the frame's slot. */
+   const video_windows_frame_t *windows;
+   /* Each screen's placement from its menu rows, normalized. */
+   video_screen_xr_t headset_screens[RETRO_VIDEO_VIEWS_MAX];
+   /* The menu's own place, used once headset_menu_placed. */
+   video_screen_xr_t headset_menu;
    /* Headset output: the screens' distance and width in metres, where
     * they are kept (enum video_openxr_placement), and a count of
     * recenter requests the driver compares with the last it saw. */
@@ -785,6 +841,9 @@ typedef struct video_frame_info
    float headset_width;
    unsigned headset_placement;
    unsigned headset_recenter;
+   /* Edit mode's count of let-go grabs: a quad set planned with it
+    * shows them where the hands left them. */
+   unsigned headset_edit_seq;
    /* Each core frame shows for this many headset frames and waits for
     * them in place of the window's vsync; 0 while the window paces. */
    unsigned headset_interval;
@@ -792,8 +851,13 @@ typedef struct video_frame_info
    float headset_request_hz;
    unsigned screen_layout;
    bool stereo_swap_eyes;
+   bool headset_menu_placed;
+   /* An unplaced menu opens in front of screen 1, not at its spot. */
+   bool headset_menu_follow;
    /* The last frame sent again (paused, menu), not a new core frame. */
    bool frame_repeat;
+   /* Edit mode moves the headset's items: the menu's quad stays up. */
+   bool headset_editing;
    /* The tracked eyes' views, which the headset shows as its
     * projection; -1 while it shows none. */
    int headset_eye[2];
@@ -803,7 +867,8 @@ enum gfx_ctx_shared_kind
 {
    GFX_CTX_SHARED_NONE = 0,
    GFX_CTX_SHARED_EGL,
-   GFX_CTX_SHARED_GLX
+   GFX_CTX_SHARED_GLX,
+   GFX_CTX_SHARED_WGL
 };
 
 /* A second context in the window context's share group, for a thread
@@ -815,7 +880,7 @@ typedef struct gfx_ctx_shared_context
    enum gfx_ctx_shared_kind kind;
    void *display;          /* EGLDisplay, or the X Display */
    void *config;           /* EGLConfig, or GLXFBConfig */
-   void *context;          /* EGLContext, or GLXContext */
+   void *context;          /* EGLContext, GLXContext or HGLRC */
    void *surface;          /* EGL: its own pbuffer, NULL surfaceless */
    unsigned long drawable; /* GLX: its own pbuffer */
    unsigned visual_id;     /* GLX: the config's visual */
@@ -985,14 +1050,23 @@ typedef struct gfx_ctx_driver
    void (*release_current)(void *data);
 
    /* Optional, desktop GL: a context in the window context's share
-    * group (gfx_ctx_shared_context_t). New and free run on the video
-    * thread with the window's context current, and leave it so; bind
-    * and unbind run on the thread that uses the context, which never
-    * gets the window's surface. NULL where the driver has none. Placed
+    * group (gfx_ctx_shared_context_t). New and free run on a thread
+    * with a context of the group current - the video thread with the
+    * window's, or a hardware core's thread with the core's
+    * (RETRO_ENVIRONMENT_GET_HW_SHARED_CONTEXT_INTERFACE) - and leave it
+    * so; bind and unbind run on the thread that uses the context, which
+    * never gets the window's surface. NULL where the driver has none. Placed
     * last, as above. */
    bool (*shared_context_new)(void *data, gfx_ctx_shared_context_t *out);
    bool (*shared_context_bind)(gfx_ctx_shared_context_t *ctx, bool bind);
    void (*shared_context_free)(gfx_ctx_shared_context_t *ctx);
+   /* Optional: windows of their own for secondary screens, on the
+    * thread that runs the context. Placed last, as above. */
+   const gfx_ctx_window_driver_t *windows;
+   /* Optional, for a video driver with no present_immediate poke of
+    * its own: the same question, asked on the thread that runs the
+    * context. Placed last, as above. */
+   bool (*present_immediate)(void *data);
 } gfx_ctx_driver_t;
 
 typedef struct gfx_ctx_mode
@@ -1032,7 +1106,14 @@ enum video_device_api
    VIDEO_DEVICE_VULKAN,
    VIDEO_DEVICE_D3D11,
    VIDEO_DEVICE_D3D12,
-   VIDEO_DEVICE_METAL
+   VIDEO_DEVICE_METAL,
+   VIDEO_DEVICE_OPENGL
+};
+
+enum video_device_recording_cap
+{
+   VIDEO_DEVICE_CAP_ANDROID_CAPTURE_INTEROP = 1,
+   VIDEO_DEVICE_CAP_VULKAN_ENCODE = 2
 };
 
 typedef struct video_device_info
@@ -1045,14 +1126,24 @@ typedef struct video_device_info
    void *instance;
    void *physical_device;
    void *device;
-   /* D3D12's immutable render queue, borrowed with the device. */
+   /* Vulkan/D3D12 render queue, or D3D11 immediate context; borrowed. */
    void *queue;
+   /* Existing Vulkan queue serialization; cold render-owner jobs only. */
+   void *queue_lock;
+   /* Optional immutable recording device descriptor, owned by the renderer. */
+   const void *recording;
    retro_proc_address_t get_instance_proc_addr;
+   retro_proc_address_t (*get_gl_proc_address)(const char *name);
+   /* Render-owner jobs: enter frontend context, then restore core context. */
+   void (*bind_gl_context)(void *data, bool enter);
    /* The driver's queue family: an image the driver imports is either
     * exclusive to it or shared with it (concurrent). */
    unsigned queue_family;
+   /* API-specific final output format and precision, for cold capture setup. */
+   unsigned output_format, output_bit_depth;
    /* image_pixfmt bits import_texture takes; 0 when it takes none. */
    uint32_t import_formats;
+   uint32_t recording_caps;
 } video_device_info_t;
 
 /* A frame that lives on the driver's device; handles are given as
@@ -1089,10 +1180,33 @@ typedef struct video_frame_import
    unsigned crop_x, crop_y;
    /* The producer's, for a consumer that will not have the frame read
     * after all: signals @done in the driver's place. The driver never
-    * calls it. NULL: nothing to do. */
+    * calls it for a GPU frame. NULL: nothing to do. */
    void (*abandon)(void *owner, uint64_t done, uint64_t done_value);
    void *owner;
+   /* A frame in memory (@planar.planes[0] set, @image 0): 8-bit 4:2:0
+    * planes the producer lends, @planar.yuv its colour space. Only
+    * import_movie_frame takes one, from a driver listing
+    * IMAGE_PIXFMT_I420 in video_device_info_t::import_formats; @abandon
+    * is the planes' release, which that driver calls once its upload
+    * has copied them, when it returns DONE - for any other answer the
+    * caller releases or retries them, as it would a GPU frame. */
+   struct texture_planar planar;
 } video_frame_import_t;
+
+#define VIDEO_FRAME_IMPORT_IS_CPU(f) ((f)->planar.planes[0] != NULL)
+
+/* A mapping is valid until frame() consumes it; renew on the driver thread. */
+typedef struct video_frame_memory
+{
+   void *data;
+   size_t size;
+   size_t pitch; /* zero for linear storage with flexible row pitch */
+   unsigned width;
+   unsigned height;
+   enum retro_pixel_format format; /* UNKNOWN is permitted for linear storage. */
+   /* Optional: producer sets before exposing pixels; driver clears after retire. */
+   retro_atomic_int_t *cache_exposed;
+} video_frame_memory_t;
 
 typedef struct video_poke_interface
 {
@@ -1323,7 +1437,7 @@ typedef struct video_poke_interface
     * way up. All three are called on the driver's own thread.
     *
     * frame_mem_alloc maps @size bytes the CPU writes and the GPU reads,
-    * at least 64-byte aligned, names them in @id, sets @cached when
+    * at least 64-byte aligned (16 with frame_mem_map), names them in @id, sets @cached when
     * the CPU reads them back at cached speed, and @pitch_align to the
     * row pitch multiple frame() reads them at in place; NULL when it
     * has none.
@@ -1422,6 +1536,27 @@ typedef struct video_poke_interface
    bool (*driver_pacing_wait)(void *data, uint64_t frame_id,
          uint64_t next_id, unsigned max_wait_us);
    void (*driver_pacing_mark)(void *data, uint64_t frame_id, unsigned marker);
+   /* Cold owner-thread preparation; all results retain the source lease. */
+   enum video_texture_update (*prepare_import_texture)(void *data, uintptr_t id,
+         const video_frame_import_t *frame);
+   /* Optional renewable frame memory. Requires all three frame_mem callbacks.
+    * After alloc() or ready(), returns the current mapping. No GPU calls on
+    * the producer.
+    * All mappings in a pool must use the same pitch (zero permits any pitch). */
+   bool (*frame_mem_map)(void *data, uintptr_t id,
+         video_frame_memory_t *mapping);
+   /* Whether a present made now, with vsync off, goes straight to the
+    * scanout - it tears - rather than waiting for a vblank or a
+    * compositor. Called after a frame, on its thread. A driver that
+    * cannot tell leaves it NULL. */
+   bool (*present_immediate)(void *data);
+
+   /* The core's context_destroy has run and its library closes next:
+    * the driver lets go of whatever it holds of the core's, calling
+    * any teardown callback of the core's now, while its code is still
+    * loaded. The driver may present on, as after hw_context_destroying.
+    * The main thread calls it, or waits while the video thread runs it. */
+   void (*hw_context_destroyed)(void *data);
 } video_poke_interface_t;
 
 /* dims is the frame's size, VIDEO_SCALE_PACK'd; msg is for showing a
@@ -1440,6 +1575,12 @@ enum shader_load_state
    SHADER_LOAD_FAILED          /* Error - revert to previous or stock    */
 };
 
+/* The load belongs to two threads: the main thread, which starts it,
+ * ticks it and tells the menu, and the thread the video driver runs
+ * on, which builds the passes.  Without threaded video they are one
+ * thread.  With it, a step runs on the video thread between frames
+ * while busy is set, and the main thread reads nothing else of this
+ * while it is: the clear of busy is what publishes the step's writes. */
 typedef struct shader_load_deferred
 {
    enum shader_load_state state;
@@ -1449,6 +1590,18 @@ typedef struct shader_load_deferred
    unsigned               total_passes;
    void                  *driver_data;  /* driver-specific work state    */
    task_notify_t          done;         /* told once the load ends       */
+   void                  *precompile;   /* the passes compiling ahead    */
+   void                  *stepper;      /* the passes stepping on the task thread */
+   retro_atomic_int_t     busy;         /* a step runs on another thread */
+   retro_atomic_int_t     cancel;       /* the next step ends the load   */
+   /* The driver's own tasks building the load's passes: a cancel waits
+    * for none to be left before its step frees what they build into,
+    * and the driver's steps end the load only once none are. */
+   retro_atomic_int_t     builds;
+   /* Set by the driver's begin: its step may run on any thread but the
+    * finalizing one, since the chain is not on screen before that and
+    * a pass's objects are made at device level. */
+   bool                   step_any_thread;
 } shader_load_deferred_t;
 
 typedef struct video_driver
@@ -1585,6 +1738,9 @@ typedef struct video_driver
     * recording skip the BGR24 conversion. */
    bool (*read_viewport_bgrx)(void *data, uint8_t *buffer, bool is_idle,
          bool *bottom_up);
+
+   /* Software maxima may change within the initial input-scale capacity. */
+   bool max_geometry_in_place;
 } video_driver_t;
 
 #ifdef HAVE_OPENXR
@@ -1667,6 +1823,110 @@ bool video_driver_get_vr_controller_poses(
 bool video_driver_get_vr_frame_state(struct retro_vr_frame_state *out);
 #endif
 
+/* A window's bounds as the user left them, for its screen's settings */
+typedef struct video_window_bounds
+{
+   unsigned pos;
+   unsigned dims;
+   /* The screens of the window they are from */
+   unsigned screens;
+   /* The edit count of what it was made for at the last save, and at
+    * the last move */
+   unsigned edit;
+   unsigned pos_edit;
+   /* Count moves, and moves or resizes; 0 for none yet */
+   unsigned moves;
+   unsigned sizes;
+} video_window_bounds_t;
+
+/* A screen's own window's layout, as its renderer last published it;
+ * generation 0 for none */
+/* What a window's layout was laid out from: its frame's parameters,
+ * screens and size, and the generation of the frame's core map */
+typedef struct video_window_layout_key
+{
+   float single_aspect;
+   unsigned core_gen;
+   unsigned screens;
+   unsigned dims;
+   unsigned stereo_mode;
+   unsigned screen_layout;
+   unsigned rotation;
+   bool stretch;
+   bool swap_eyes;
+   bool scale_integer;
+} video_window_layout_key_t;
+
+typedef struct video_window_layout
+{
+   video_views_layout_t layout;
+   video_views_map_t core_map;
+   video_window_bounds_t bounds;
+   /* The frame's core map taken into core_map this lend, or NULL */
+   const video_views_map_t *core_lent;
+   /* layout's, while key_valid; core_map is of core_gen while
+    * core_valid */
+   video_window_layout_key_t key;
+   unsigned core_gen;
+   unsigned core_dims;
+   unsigned window_dims;
+   /* The display it was drawn on */
+   unsigned display;
+   /* The serial of the frame snapshot it was drawn from */
+   unsigned serial;
+   unsigned generation;
+   /* It had the keyboard focus */
+   bool focused;
+   bool key_valid;
+   bool core_valid;
+} video_window_layout_t;
+
+/* One window's published layouts, handed over by index as the window
+ * title is (see window_title_slot): the publisher fills a slot no
+ * reader holds and exchanges its index into 'published', the main
+ * thread exchanges it out and reads that slot until it takes another. */
+typedef struct video_window_layouts
+{
+   video_window_layout_t slot[3];
+   video_window_bounds_t bounds;  /* the publisher's */
+   retro_atomic_int_t published;  /* slot + 1; 0: nothing new */
+   unsigned next;                 /* the publisher's: slot to fill */
+   unsigned last;                 /* the publisher's: slot + 1 */
+   unsigned focus;                /* the publisher's: focused generation */
+   unsigned held;                 /* the main thread's: slot + 1 */
+   unsigned bounds_moves;         /* the main thread's: last taken */
+   unsigned bounds_sizes;
+   /* The main thread's: the serial of the snapshot that last asked
+    * for the window differently; a layout drawn before it is not
+    * shown */
+   unsigned from;
+} video_window_layouts_t;
+
+/* The platform's displays, handed over by index as the window layouts
+ * are: the UI thread fills a slot no reader holds and exchanges its
+ * index into 'published'; the app thread takes it at its frame. */
+typedef struct video_window_displays
+{
+   video_window_display_t slot[3][VIDEO_WINDOW_DISPLAYS_MAX];
+   unsigned count[3];
+   retro_atomic_int_t published;  /* slot + 1; 0: nothing new */
+   unsigned next;                 /* the publisher's: slot to fill */
+   unsigned last;                 /* the publisher's: slot + 1 */
+   unsigned held;                 /* the app thread's: slot + 1 */
+   bool pending[3];               /* no list yet, one is coming */
+} video_window_displays_t;
+
+/* The app thread's route for a redraw, which may run on the video
+ * thread: video_window_displays_t's three slots */
+typedef struct video_windows_routes
+{
+   video_windows_route_t slot[3];
+   retro_atomic_int_t published;  /* slot + 1; 0: nothing new */
+   unsigned next;                 /* the app thread's: slot to fill */
+   unsigned last;                 /* the app thread's: slot + 1 */
+   unsigned held;                 /* the redraw's: slot + 1 */
+} video_windows_routes_t;
+
 /* Slots of video_driver_state_t::vp_params_bits in use. The array has
  * headroom above this so a parameter can be added without moving
  * anything after it; the count is what the publish and the read walk.
@@ -1718,6 +1978,10 @@ typedef struct
    gfx_ctx_driver_t current_video_context;               /* ptr alignment */
    struct retro_hw_render_callback hw_render;            /* ptr alignment */
    struct rarch_dir_shader_list dir_shader_list;         /* ptr alignment */
+   /* VIDEO_CACHE_KEEPER of a thread whose retires leave the cached frame
+    * be: drawing a filter into lent memory, in which it never lies.
+    * Without threads the one thread is keeper 1 */
+   retro_atomic_size_t frame_cache_keeper;
 #ifdef HAVE_THREADS
    /* Whether the threaded video wrapper is installed. Its own storage
     * rather than a bit in ::flags, because the video thread reads it
@@ -1750,7 +2014,6 @@ typedef struct
    /* Used for 15-bit -> 16-bit conversions that take place before
     * being passed to video driver. */
    video_pixel_scaler_t *scaler_ptr;
-   video_driver_frame_t frame_bak;  /* ptr alignment */
 
    void *current_display_server_data;
 
@@ -1771,6 +2034,16 @@ typedef struct
    uintptr_t display_userdata;
    uintptr_t display;
    uintptr_t window;
+   /* The window title's lengths; see window_title_slot_buf */
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+   /* Written with each slot, before its publish */
+   size_t window_title_slot_len[3];
+#else
+   size_t window_title_len;
+#ifdef HAVE_THREADS
+   size_t window_title_lent_len;
+#endif
+#endif
 
    /* VIDEO_FLAG_* bits. Atomic: read with relaxed loads anywhere,
     * modified only through video_driver_modify_disp_flags(), whose
@@ -1795,6 +2068,10 @@ typedef struct
     * with, and a read-modify-write of that word on the main thread
     * races such a read. */
    retro_atomic_int_t crt_switching_active;
+
+   /* Initial software-frame capacity, in pixels on each axis; zero opts out. */
+   unsigned max_geometry_capacity;
+   enum retro_pixel_format max_geometry_format;
 
 #ifdef HAVE_VIDEO_FILTER
    unsigned state_scale;
@@ -1829,6 +2106,8 @@ typedef struct
     * copy. Written on the main thread at overlay load, read on
     * whichever thread scales the viewport. */
    retro_atomic_int_t overlay_vp_seq;
+   /* video_driver_set_overlay_on_touch_screen()'s, for the input driver */
+   retro_atomic_int_t overlay_touch_screen;
 
    retro_atomic_int_t overlay_vp_bits[4];
 #endif
@@ -1854,6 +2133,18 @@ typedef struct
     * axis, clamped, since a viewport past 65535 is beyond what any
     * driver here allocates. */
    unsigned scale_dims;
+   /* The window title's words; see window_title_slot_buf */
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+   retro_atomic_int_t window_title_slot;
+   /* Producer-owned (main thread): the slot the next publish fills,
+    * and the slot the previous publish used. */
+   unsigned window_title_next_slot;
+   unsigned window_title_last_slot;
+   /* Consumer-owned: (slot + 1) of the lend, or 0 */
+   int window_title_held;
+#else
+   retro_atomic_int_t window_title_update;
+#endif
    /* Microseconds between the last two frames handed to the video
     * driver, for the shader chains' FrameTimeDelta. Written once per
     * frame in video_driver_frame() from the reading that path already
@@ -1894,40 +2185,40 @@ typedef struct
    gfx_ctx_flags_t deferred_flag_data;          /* uint32_t alignment */
 
    char cli_shader_path[PATH_MAX_LENGTH];
-   char window_title[512];
-   char window_title_prev[512];
+   char window_title_prev[VIDEO_WINDOW_TITLE_LEN];
    /* A new window title waits for the thread that draws. Where the
     * atomics have an exchange (RETRO_ATOMIC_HAS_PTR marks the same
     * backends that carry it) it crosses through a three-slot buffer
-    * published by index, so the frame path allocates nothing.
-    * window_title_slot holds (slot + 1), or 0 for empty. The main
-    * thread fills a free slot and publishes it with an exchange;
-    * video_driver_get_window_title() exchanges the word back to 0
-    * and copies the slot out. Three slots make the protocol correct
+    * published by index, so the frame path allocates and copies
+    * nothing. window_title_slot holds (slot + 1), or 0 for empty. The
+    * main thread assembles the title straight into a free slot and
+    * publishes it with an exchange;
+    * video_driver_lend_window_title() exchanges the word back to 0
+    * and lends the slot itself. Three slots make the protocol correct
     * without any timing assumption: at any moment at most one slot
-    * is published and at most one is held by a consumer mid-copy
-    * (the consumer takes sequentially, so it holds only the slot it
-    * exchanged out last). The producer's exchange tells it which is
-    * which - a nonzero return is the untaken previous publish (the
-    * consumer cannot be holding it, so it is free to reuse); a zero
-    * return means the consumer took the previous publish and may
-    * still be copying it, so the producer writes the remaining
-    * third slot. The held slot is therefore never rewritten, no
-    * matter how long the copy stalls. One word flips per publish and
-    * per take, no allocation, no lock; window_title is main-thread
-    * scratch. On the one backend without the exchange the old
-    * protocol stands: window_title is shared, rewritten and copied
-    * under display_lock, with window_title_update as the pending bit
-    * read first so a frame with no new title takes no lock. */
+    * is published and at most one is held by the consumer (it holds
+    * only the slot it exchanged out last, until it takes again). The
+    * producer's exchange tells it which is which - a nonzero return
+    * is the untaken previous publish (the consumer cannot be holding
+    * it, so it is free to reuse); a zero return means the consumer
+    * took the previous publish and still holds that slot, so the
+    * producer writes the remaining third. The held slot is therefore
+    * never rewritten, however long the consumer keeps the lend. One
+    * word flips per publish and per take, no allocation, no lock.
+    * On the one backend without the exchange the lock protocol
+    * stands: window_title is shared and rewritten under display_lock,
+    * window_title_update is the pending bit read first so a frame
+    * with no new title takes no lock, and the consumer copies it
+    * into window_title_lent, which it owns. Without threads one
+    * thread builds and draws, and window_title is lent directly. */
 #if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
-   char window_title_slot_buf[3][512];
-   retro_atomic_int_t window_title_slot;
-   /* Producer-owned (main thread): the slot the next publish fills,
-    * and the slot the previous publish used. */
-   unsigned window_title_next_slot;
-   unsigned window_title_last_slot;
+   char window_title_slot_buf[3][VIDEO_WINDOW_TITLE_LEN];
+#else
+   char window_title[VIDEO_WINDOW_TITLE_LEN];
+#ifdef HAVE_THREADS
+   char window_title_lent[VIDEO_WINDOW_TITLE_LEN];
 #endif
-   retro_atomic_int_t window_title_update;
+#endif
    char gpu_api_version_string[128];
    char title_buf[64];
    char cached_driver_id[32];
@@ -1945,6 +2236,10 @@ typedef struct
    unsigned driver_pacing_interval_us;
    uint8_t driver_pacing_mode;
    uint8_t driver_pacing_reason;
+   /* Skip Duplicate Frames: the core frames left before the runloop
+    * stops pacing for skipped repeats, rearmed by each one skipped.
+    * Main thread. */
+   uint8_t dupe_skip_hold;
 
    bool threaded;
 
@@ -1976,14 +2271,41 @@ typedef struct
     * video_driver_frame() writes them on the main thread; the video
     * thread's redraw of the cached frame only reads them. */
    video_views_map_t views;
+   /* Split Frame Into Screens' map for a core without one, from its
+    * last frame */
+   video_views_map_t views_split;
    video_views_map_t views_core;
    video_views_map_t views_frame;
    video_views_layout_t views_layout;
+   /* What views_layout was laid out from, main thread: the parameters
+    * (map pointing at views_core, custom_vp at views_layout_custom) and
+    * views_core's generation */
+   video_views_layout_params_t views_layout_key;
+   video_views_rect_t views_layout_custom;
+   /* What the map in use (views or views_split) last snapshotted from */
+   const video_views_map_t *views_snap_map;
+   float views_split_aspect;
    unsigned views_frame_dims;
+   /* Bumped whenever views or views_split changes, and views_core_gen
+    * whenever views_core does; main thread */
+   unsigned views_gen;
+   unsigned views_core_gen;
+   unsigned views_layout_gen;
+   unsigned views_snap_gen;
+   unsigned views_snap_core;
+   unsigned views_snap_dims;
+   unsigned views_split_mode;
+   unsigned views_split_gap;
+   unsigned views_split_core;
    /* The view count the driver instance was last told. */
    unsigned views_driver_count;
    /* The status video_driver_views_status_changed() last saw. */
    unsigned views_status_seen;
+   /* The keys above hold: the snapshot's, the split's, the layout's */
+   bool views_snap_valid;
+   bool views_snap_ok;
+   bool views_split_valid;
+   bool views_layout_valid;
    bool views_presented;
    /* The driver drew frames with the map whole
     * (GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK), so touch, overlays and the
@@ -1994,6 +2316,8 @@ typedef struct
    /* enum video_headset_view: the Headset View hotkey's choice, reset
     * when content closes. */
    unsigned headset_view;
+   /* Edit mode's let-go grabs, counted, main thread. */
+   unsigned headset_edit_seq;
    /* The headset's runtime asked RetroArch to exit (OpenXR EXITING). */
    retro_atomic_int_t headset_exit;
    /* Headset pacing, main thread, never saved: the headset's measured
@@ -2012,8 +2336,79 @@ typedef struct
    double headset_notice_fps;
    unsigned headset_notice_hz;
    bool headset_vsync;
+   bool headset_editing;
    /* Set while video_driver_cached_frame() sends the last frame again. */
    bool frame_repeat;
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Each secondary's published layouts */
+   video_window_layouts_t window_layouts[RETRO_VIDEO_VIEWS_MAX - 1];
+   video_window_displays_t window_displays;
+   /* The screens' own windows: this frame's snapshot, and the screens
+    * a close attached until video_driver_restore_windows() and its
+    * count; main thread. */
+   video_windows_frame_t windows;
+#ifdef HAVE_THREADS
+   /* The video thread's redraw of the cached frame fills its own. */
+   video_windows_frame_t windows_redraw;
+#endif
+   /* The main thread's last route, and the redraw's copy of it,
+    * handed over when it changes */
+   video_windows_route_t windows_route;
+   video_windows_routes_t windows_routes;
+   /* RetroArch's moves between displays; app thread */
+   video_windows_host_t windows_host;
+   /* Each UI layer's target as this frame laid it out, and the next */
+   video_window_ui_target_t windows_ui[VIDEO_WINDOW_UI_LAYERS];
+   /* When a UI layer's window was first wanted and had not shown; 0
+    * for none */
+   retro_time_t windows_ui_asked;
+   /* The Presentation's display windows_ui_asked counts for, or a
+    * desktop screen window's (VIDEO_WINDOWS_UI_WINDOW_KEY()) */
+   unsigned windows_ui_display;
+   /* The last video_driver_window_generation(); never reset, so a
+    * replacement window never reuses one. */
+   retro_atomic_int_t window_generation;
+   /* Screens video_driver_attach_windows() and
+    * video_driver_close_windows() sent back, for the next frame */
+   retro_atomic_int_t windows_failed;
+   retro_atomic_int_t windows_closed;
+   /* Each screen's edit count in the frame of its last close, as a
+    * VIDEO_WINDOWS_FAILED_TAG() */
+   retro_atomic_int_t windows_closed_edit[RETRO_VIDEO_VIEWS_MAX];
+   unsigned windows_forced_attached;
+   unsigned windows_closed_attached;
+   unsigned windows_restore;
+   unsigned windows_retry;
+   /* Each screen's video_window_settings_t::edit */
+   unsigned windows_edit[RETRO_VIDEO_VIEWS_MAX];
+#ifdef HAVE_MENU
+   /* A bit a screen: rows a take changed, and of them those that had
+    * no size before, until the menu reads them; main thread */
+   unsigned windows_rows_moved;
+   unsigned windows_rows_sized;
+#endif
+   /* A bit a window id: those the last snapshot wanted, 0 while
+    * windows are off; main thread */
+   unsigned windows_wanted;
+   /* The serial of the snapshot the driver draws: the video thread's
+    * under the wrapper */
+   unsigned windows_drawn;
+#ifdef ANDROID
+   /* Any thread sets it, the app thread takes it: the next frame sends
+    * Java the whole set, changed or not */
+   retro_atomic_int_t windows_blank_resend;
+   video_windows_blank_t windows_blank;
+#endif
+#endif
+   /* The main window's HDR values as its driver was given them, its
+    * display's video_hdr_display_state then, and whether a core's HDR
+    * frames hold the mode; app thread */
+   video_hdr_values_t hdr_main;
+   unsigned hdr_main_cap;
+   /* Set where the driver asked for hdr_main: it has an HDR path */
+   retro_atomic_int_t hdr_main_read;
+   bool hdr_main_set;
+   bool hdr_main_held;
 } video_driver_state_t;
 
 typedef struct video_frame_delay_auto
@@ -2145,8 +2540,8 @@ bool video_driver_cached_frame_info(
  * callback returns, so keep it short -- but note that ordinary
  * frame publishing is never blocked by a reader.
  *
- * If every hazard slot is busy the callback is invoked with
- * data == NULL rather than waiting.
+ * If every hazard slot is busy or retirement races the read, the
+ * callback is invoked with data == NULL rather than waiting.
  */
 void video_driver_cached_frame_read(
       void *userdata,
@@ -2221,6 +2616,8 @@ void video_driver_cached_frame_invalidate(void);
  * Safe from any thread.
  */
 void video_driver_cached_frame_retire(void);
+/* Bounded frame-path retirement; false leaves the mapping valid for readers. */
+bool video_driver_cached_frame_try_retire(const void *data, size_t size);
 
 bool video_driver_is_hw_context(void);
 
@@ -2244,6 +2641,15 @@ const void *video_driver_convert_xrgb2101010(
       video_driver_state_t *video_st,
       const void *data, unsigned dims,
       size_t in_pitch, size_t *out_pitch);
+
+void video_driver_convert_xrgb2101010_into(void *output,
+      const void *data, unsigned dims, size_t in_pitch, size_t out_pitch);
+
+/* True holds a driver loan and the cached-frame keeper through frame(). */
+bool video_driver_convert_frame(video_driver_state_t *video_st,
+      const video_poke_interface_t *poke, void *driver_data,
+      enum retro_pixel_format format, const void **data,
+      unsigned dims, unsigned *pitch, bool allow_lend);
 
 /**
  * config_get_video_driver_options:
@@ -2269,7 +2675,18 @@ void video_driver_show_mouse(bool state);
 #ifdef HAVE_OVERLAY
 bool video_driver_get_overlay_interface(
       const video_overlay_interface_t **iface, void **iface_data);
+/* Whether placement can put the overlay on a built-in touch panel
+ * (VIDEO_WINDOW_UI_OVERLAY): the windows driver is up on a platform
+ * that places (VIDEO_WINDOWS_PLACED). */
+bool video_driver_overlay_has_touch_screen(void);
 #endif
+/* The overlay is drawn across a touch panel this frame, or no longer
+ * is: said by placement for a screen window's UI layer
+ * (VIDEO_WINDOW_UI_OVERLAY). */
+void video_driver_set_overlay_on_touch_screen(bool on);
+/* Whether the overlay is on the driver's own touch screen, that
+ * screen's touches being the overlay's. False without an overlay. */
+bool video_driver_overlay_on_touch_screen(void);
 
 void *video_driver_get_ptr(void);
 
@@ -2288,6 +2705,20 @@ void video_driver_shader_deferred_tick(void);
  * when no load is in progress. A caller still waiting is told it was
  * superseded. */
 bool video_shader_deferred_notify(retro_task_callback_t cb, void *user_data);
+
+/* Ends the deferred shader load in progress, if any: the chain built so
+ * far is freed on the driver's thread before this returns, the chain
+ * on screen stays, and a caller waiting on the load is told @why. */
+void video_driver_shader_deferred_cancel(const char *why);
+
+/* Once the driver has begun a deferred load: its passes start
+ * compiling ahead on the task thread, when there is one. */
+void video_driver_shader_deferred_start(shader_load_deferred_t *d);
+
+/* On the thread that builds chains, before a step: the passes the
+ * worker has finished are listed for the step to take; with @end, the
+ * load is over and what was listed for it is let go. */
+void video_driver_shader_deferred_take(shader_load_deferred_t *d, bool end);
 
 bool video_driver_set_rotation(unsigned rotation);
 
@@ -2357,6 +2788,23 @@ bool video_driver_views_status_changed(void);
 /* The size the menu and widgets lay out at: the output size, or one
  * eye's UI size when views are drawn side by side or top-bottom. */
 unsigned video_driver_get_ui_dims(void);
+
+/* Any thread: the size frame @video_info draws UI layer @layer at: its
+ * target's when drawn in another window, else the main window's UI
+ * size */
+unsigned video_frame_ui_layer_dims(const video_frame_info_t *video_info,
+      unsigned layer);
+
+/* App thread: the window UI layer @layer lays out for this frame, 0
+ * for the main window */
+unsigned video_driver_get_ui_layer_window(unsigned layer);
+
+/* App thread: the size UI layer @layer lays out at this frame */
+unsigned video_driver_get_ui_layer_dims(unsigned layer);
+
+/* Main thread: width over height of the screen the output fills when
+ * its pixels are not square (a CRT at a super resolution), or 0. */
+float video_driver_ui_display_aspect(void);
 /* Main thread: the layout the last frame presented a core's views
  * with, or NULL when it was drawn whole. */
 const video_views_layout_t *video_driver_get_views_layout(void);
@@ -2367,11 +2815,11 @@ const video_views_layout_t *video_driver_get_views_layout(void);
 void video_driver_views_layout_flat(const video_views_map_t *map,
       unsigned dims, bool window, video_views_layout_t *out);
 #ifdef _3DS
-/* A bottom screen touch, -0x7fff to 0x7fff across it, to the core's
- * pointer in its packed frame, while it shows the core's screens;
- * -0x8000 off them. False, with @res_x and @res_y as they were, when it
- * shows none. */
-bool ctr_views_touch(int16_t x, int16_t y, int16_t *res_x, int16_t *res_y);
+/* A bottom screen touch at pixel @x, @y to the core's pointer in its
+ * packed frame, while placement shows screens there (window 1's
+ * published layout); -0x8000 off them. False, with @res_x and @res_y as
+ * they were, when it shows none. */
+bool ctr_views_touch(int x, int y, int16_t *res_x, int16_t *res_y);
 #endif
 #ifdef WIIU
 /* A GamePad touch, -0x7fff to 0x7fff across its screen, to the core's
@@ -2394,6 +2842,14 @@ void video_driver_headset_recenter(void);
  * video_headset_view and return it; VIDEO_HEADSET_VIEW_LAST, unchanged,
  * without a presenting headset. */
 unsigned video_driver_headset_view_toggle(void);
+/* Main thread: flips Blank Unused Screens for the running content, sets
+ * @blanked to whether unused panels are covered now and @covered to how
+ * many there are to cover; false, with nothing changed, without content
+ * or off Android. */
+bool video_driver_blank_unused_toggle(bool *blanked, unsigned *covered);
+/* Main thread: the headset's edit mode, on or off, and its count of
+ * let-go grabs, for the next frame snapshot. */
+void video_driver_headset_edit(bool editing, unsigned seq);
 /* Any thread: the headset's runtime asked RetroArch to exit. */
 void video_driver_headset_exit_request(void);
 
@@ -2421,6 +2877,45 @@ float video_driver_get_aspect_ratio(void);
 /* The aspect ratio, as the bits of the float in an atomic word. A
  * union, not a cast through a pointer, so it stays inside what the
  * standard allows and MSVC's aliasing rules. */
+
+/* Core frames a skipped repeat keeps the runloop's dupe-skip pacing on
+ * for: long enough to span the gaps between repeats down to 1 in 8. */
+#define VIDEO_DUPE_SKIP_HOLD 8
+
+#ifdef HAVE_THREADS
+#define VIDEO_CACHE_KEEPER ((size_t)sthread_get_current_thread_id())
+#else
+#define VIDEO_CACHE_KEEPER ((size_t)1)
+#endif
+
+/* Where a software filter draws: memory the driver lends, read back at
+ * cached speed as filters may, in the format and size of the frames it
+ * makes. NULL when there is none; *pitch is then left alone. */
+static INLINE void *video_driver_filter_lend(
+      const video_poke_interface_t *poke, void *driver_data,
+      unsigned dims, unsigned bpp, unsigned *pitch)
+{
+   struct retro_framebuffer fb;
+   if (     !poke || !poke->get_current_software_framebuffer || !driver_data)
+      return NULL;
+   fb.data         = NULL;
+   fb.width        = VIDEO_SCALE_W(dims);
+   fb.height       = VIDEO_SCALE_H(dims);
+   fb.pitch        = 0;
+   fb.format       = RETRO_PIXEL_FORMAT_UNKNOWN;
+   fb.access_flags = RETRO_MEMORY_ACCESS_READ | RETRO_MEMORY_ACCESS_WRITE;
+   fb.memory_flags = 0;
+   if (     !poke->get_current_software_framebuffer(driver_data, &fb)
+         || !fb.data
+         || !(fb.memory_flags & RETRO_MEMORY_TYPE_CACHED)
+         || fb.format != (bpp == sizeof(uint32_t)
+            ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565)
+         || fb.pitch < (size_t)fb.width * bpp)
+      return NULL;
+   *pitch = (unsigned)fb.pitch;
+   return fb.data;
+}
+
 static INLINE float video_driver_aspect_ratio_of(
       const retro_atomic_int_t *bits)
 {
@@ -2499,6 +2994,8 @@ bool video_monitor_fps_statistics(double *refresh_rate,
  * coordinates based on viewport info. If report_oob is true,
  * -0x8000 will be returned for the coordinate which is offscreen,
  * otherwise offscreen coordinate is clamped to 0x7fff / -0x7fff.
+ * A window whose views layout shows no screen gives @res_pos -0x8000
+ * either way.
  *
  * Returns: true (1) if successful, false if video driver doesn't support
  * viewport info.
@@ -2562,8 +3059,17 @@ void *video_driver_get_menu_framebuffer(unsigned dims, bool rgb32,
  * REFUSED under the thread wrapper, which takes imports as nodes
  * (VIDEO_THREAD_ASYNC_IMPORT). Main thread. */
 bool video_driver_get_device(video_device_info_t *info);
+
+#ifdef HAVE_GFX_WIDGETS
+/* Whether the video driver draws a widget pass, whether or not the
+ * widgets are on: the camera's picture-in-picture is drawn in it. */
+bool video_driver_widgets_supported(void);
+#endif
 struct video_hw_frame;
 bool video_driver_movie_refresh(void *user, const struct video_hw_frame *frame);
+/* The same for a frame in memory (video_hw_frame_t::planes): NULL asks
+ * whether the driver takes such frames now. */
+bool video_driver_movie_planes(void *user, const struct video_hw_frame *frame);
 void video_driver_movie_clear(void);
 
 enum video_texture_update video_driver_texture_import(uintptr_t *id,
@@ -2609,13 +3115,33 @@ void video_driver_cache_context_ack_set(void);
  * restart - and the core has to be reset after all. True for a core
  * that holds none. */
 void video_driver_hw_render_interface_note(const struct retro_hw_render_interface *iface);
+
+/* RETRO_ENVIRONMENT_GET_HW_SHARED_CONTEXT_INTERFACE's answer: NULL when the
+ * core's context is not OpenGL or the context driver cannot make contexts
+ * in its share group. */
+const struct retro_hw_shared_context_interface
+      *video_driver_hw_shared_context_interface(void);
 bool video_driver_hw_render_interface_kept(void);
+/* Which of a GL driver's contexts a hardware core renders in: its own,
+ * shared with the driver's (@shared), or the driver's. Called by the
+ * driver once its context is up. When the context was kept across a
+ * restart but the core now renders in the other one, the objects it
+ * kept are not there: the kept-context acknowledgement is withdrawn, so
+ * the core is reset after all. */
+void video_driver_hw_context_shared_note(bool shared);
+/* The decision itself: the context the core rendered in before
+ * (-1 for none known, 0 the driver's, 1 its own) and the one now. */
+bool video_driver_hw_context_moved(int before, bool shared);
 bool video_driver_cache_context_ack_test(void);
 void video_driver_cache_context_ack_clear(void);
 
 void video_driver_reinit(int flags);
 
-size_t video_driver_get_window_title(char *s, size_t len);
+/* Lends the window title published since the last call, or with
+ * @held the one lent last when none is new; NULL when there is none.
+ * Called by the thread that draws only. The string stays valid until
+ * that thread's next call, and @len (may be NULL) is its length. */
+const char *video_driver_lend_window_title(size_t *len, bool held);
 
 bool *video_driver_get_threaded(void);
 
@@ -2715,6 +3241,14 @@ bool video_context_driver_presentable(void);
  * running on the thread that owns it. */
 bool video_context_driver_presentable_direct(void);
 
+/* The context's present_immediate, false where it has none; for the
+ * thread that owns the context. */
+bool video_context_driver_present_immediate_direct(void);
+
+void video_context_driver_bind_hw_render(bool enable);
+
+void video_context_driver_release_current(void);
+
 void video_context_driver_destroy(gfx_ctx_driver_t *ctx_driver);
 
 enum gfx_ctx_api video_context_driver_get_api(void);
@@ -2731,6 +3265,9 @@ void video_shader_driver_set_parameter(struct video_shader *live_shader,
       unsigned index, float value);
 
 float video_driver_get_refresh_rate(void);
+
+/* The frame rate the core declared, 0 before one did */
+float video_driver_get_core_hz(void);
 
 /**
  * video_driver_get_window_refresh_rate:
@@ -2795,6 +3332,68 @@ float video_driver_get_hdr_max_nits(void);
  * driver's own fixed value, unchanged. */
 float video_driver_hdr_metadata_peak(float driver_value);
 
+/* @key's values, a slot's own over Video > HDR's as the running config
+ * has them (overrides included); NULL or "" gives Video > HDR's. Reads
+ * settings only. */
+void video_driver_hdr_resolve(const settings_t *settings, const char *key,
+      video_hdr_values_t *out);
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* App thread: @key's slot; with @create, a free one or else the lowest
+ * whose display is not in @displays, its values Default; -1 for none */
+int video_driver_hdr_display_slot(settings_t *settings, const char *key,
+      const video_window_display_t *displays, unsigned count, bool create);
+#endif
+
+/* The main window's values as its driver was given them, set on the app
+ * thread. The mode changes in a driver's lifetime only to one its
+ * swapchain serves as made (video_driver_set_hdr_main_serves()), which
+ * the frames hand on; the video thread reads the brightness only at
+ * driver init, while the app thread waits. A call records that the
+ * running driver has an HDR path */
+const video_hdr_values_t *video_driver_hdr_main(void);
+
+/* App thread: the main window's values, as a driver init takes them */
+void video_driver_hdr_main_adopt(void);
+
+/* App thread: brightness goes to the running driver at once, and a
+ * mode its swapchain serves as made; true where the mode changed to
+ * another or the display's HDR capability changed and the driver has
+ * an HDR path, for the caller to restart video with CMD_EVENT_REINIT
+ * and DRIVER_VIDEO_AND_INPUT_MASK */
+bool video_driver_hdr_main_update(void);
+
+/* App thread, each frame: video_driver_hdr_main_update() when anything
+ * it goes by moved since it last ran (a new display list, an HDR
+ * setting, the driver's findings), or while a reinit it asked for is
+ * still to be made; false at once otherwise */
+bool video_driver_hdr_main_poll(void);
+
+/* Any thread, the driver at each main swapchain it makes: the modes
+ * asked (bit n for mode n) that would make it again; 0, as at each
+ * driver init, for none known */
+void video_driver_set_hdr_main_serves(unsigned serves);
+
+/* App thread: Video > HDR is offered: the main output does HDR, or a
+ * listed display does, or a screen window's surface lists HDR */
+bool video_driver_hdr_menu_offered(void);
+
+/* Any thread: whether any screen window's surface lists an HDR pair;
+ * false again at each driver init */
+void video_driver_set_window_hdr_seen(bool seen);
+
+/* App thread: a listed display's resolved mode is HDR; with no list,
+ * the main window's */
+bool video_driver_hdr_any_display_on(void);
+
+/* Any thread: what the main window's display was found to show, a
+ * video_hdr_display_state; UNKNOWN again at each driver init */
+void video_driver_set_hdr_display(unsigned state);
+unsigned video_driver_hdr_display(void);
+
+/* A core may send HDR10_2101010 frames: wanted mode > 0, latch not SDR */
+bool video_driver_hdr10_source_allowed(void);
+
 /* The GPU index to use for 'api' out of the devices in 'list'.
  *
  * An index alone is a position in a list that a driver update, a BIOS
@@ -2806,6 +3405,9 @@ float video_driver_hdr_metadata_peak(float driver_value);
  */
 int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
       struct string_list *list);
+
+/* Remember an explicit choice from this API's current device list. */
+void video_driver_gpu_index_select(enum gfx_ctx_api api, int index);
 
 struct string_list* video_driver_get_gpu_api_devices(enum gfx_ctx_api api);
 
@@ -2833,6 +3435,9 @@ void video_driver_free_internal(void);
  * Returns: pointer to hardware framebuffer object, otherwise 0.
  **/
 uintptr_t video_driver_get_current_framebuffer(void);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_hw_get_current_framebuffer_t
+   video_driver_get_current_framebuffer_slot[];
 
 retro_proc_address_t video_driver_get_proc_address(const char *sym);
 
@@ -2883,6 +3488,8 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
  **/
 void video_driver_frame(const void *data, unsigned width,
       unsigned height, size_t pitch);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_video_refresh_t video_driver_frame_slot[];
 
 /**
  * video_driver_ff_frameskip_decide:
@@ -2915,6 +3522,7 @@ extern video_driver_t video_ps2;
 extern video_driver_t video_ctr;
 extern video_driver_t video_gcm;
 extern video_driver_t video_switch;
+extern video_driver_t video_deko3d;
 extern video_driver_t video_d3d8;
 extern video_driver_t video_d3d9_cg;
 extern video_driver_t video_d3d9_hlsl;
@@ -2978,6 +3586,7 @@ extern const gfx_ctx_driver_t gfx_ctx_emscripten;
 extern const gfx_ctx_driver_t gfx_ctx_emscripten_webgl;
 extern const gfx_ctx_driver_t gfx_ctx_opendingux_fbdev;
 extern const gfx_ctx_driver_t gfx_ctx_khr_display;
+extern const gfx_ctx_driver_t gfx_ctx_switch_vk;
 extern const gfx_ctx_driver_t gfx_ctx_gdi;
 extern const gfx_ctx_driver_t gfx_ctx_fpga;
 extern const gfx_ctx_driver_t gfx_ctx_sixel;
@@ -2989,6 +3598,11 @@ extern const gfx_ctx_driver_t gfx_ctx_null;
 
 extern const shader_backend_t gl_glsl_backend;
 extern const shader_backend_t gl_cg_backend;
+
+/* The screens' windows a driver left up that the next did not take go.
+ * On the thread of the context: after a driver's init, and once the
+ * last driver is gone. */
+void video_driver_release_kept_windows(void);
 
 RETRO_END_DECLS
 

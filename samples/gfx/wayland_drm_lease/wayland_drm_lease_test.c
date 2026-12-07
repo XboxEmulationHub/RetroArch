@@ -51,15 +51,26 @@
  *    its copy, writing to that end does not raise EPIPE.
  * 3. The global present with no connectors, and the global absent
  *    altogether, are each reported, and neither is an error.
+ * 4. Where the compositor offers wlroots output management, the mode
+ *    list is there on the first call after init, whether the heads
+ *    come with the bind or a while after it; a manager that never
+ *    lists a head holds init up for a bounded time only.
+ * 5. Where the compositor offers xdg-output, the output's logical
+ *    size (the desktop after the compositor's scale) is reported
+ *    through DISPLAY_METRIC_LOGICAL_WIDTH/HEIGHT on the first call
+ *    after init, with or without output management; without
+ *    xdg-output those metrics are refused, never made up.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <math.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 #include <pthread.h>
 
 #include <boolean.h>
@@ -68,6 +79,8 @@
 #include <wayland-server-core.h>
 
 #include "drm-lease-v1-server-protocol.h"
+#include "wlr-output-management-unstable-v1-server-protocol.h"
+#include "xdg-output-unstable-v1-server-protocol.h"
 
 #include "../../../gfx/video_display_server.h"
 #include "../../../gfx/common/wayland_drm_lease.h"
@@ -109,6 +122,10 @@ LOG_FN(RARCH_WARN)
 LOG_FN(RARCH_ERR)
 LOG_FN(RARCH_DBG)
 
+/* dispserv_wl.c's, as the context calls them */
+unsigned gfx_ctx_wl_connector_code(const char *name);
+void gfx_ctx_wl_window_connector_set(unsigned code);
+
 static bool log_saw(const char *needle)
 {
    int i;
@@ -138,6 +155,8 @@ struct comp
    bool                 released;
    bool                 client_gone;
    bool                 device_bound;
+   struct wl_resource  *wlr_mgr;
+   struct wl_event_source *wlr_timer;
    bool                 grant;      /* answer a request, or refuse it */
    bool                 revoke;     /* ...then take it back again */
    char                 requested[64];
@@ -307,6 +326,245 @@ static void device_bind(struct wl_client *client, void *data,
    wp_drm_lease_device_v1_send_done(res);
 }
 
+/* ---- wlroots output management ---- */
+
+enum wlr_offer
+{
+   WLR_NONE = 0,
+   WLR_HEADS_AT_BIND,  /* the head comes with the bind */
+   WLR_HEADS_LATER,    /* the bind is answered empty, the head later */
+   WLR_NO_HEADS,       /* the bind is answered empty, and stays so */
+   WLR_TWO_HEADS       /* two heads with the bind, the second with
+                        * three modes to the first's two */
+};
+
+static enum wlr_offer wlr_offer;
+
+/* Heads and modes are released by the client from version 3 */
+static void wlr_res_destroy(struct wl_client *client,
+      struct wl_resource *resource)
+{
+   wl_resource_destroy(resource);
+}
+
+static const struct zwlr_output_head_v1_interface wlr_head_impl = {
+   wlr_res_destroy
+};
+static const struct zwlr_output_mode_v1_interface wlr_mode_impl = {
+   wlr_res_destroy
+};
+
+static void wlr_mgr_create_configuration(struct wl_client *client,
+      struct wl_resource *resource, uint32_t id, uint32_t serial)
+{
+   wl_resource_create(client, &zwlr_output_configuration_v1_interface,
+         wl_resource_get_version(resource), id);
+}
+
+static void wlr_mgr_stop(struct wl_client *client,
+      struct wl_resource *resource) { }
+
+static const struct zwlr_output_manager_v1_interface wlr_mgr_impl = {
+   wlr_mgr_create_configuration,
+   wlr_mgr_stop
+};
+
+static void wlr_send_named_head(struct wl_resource *mgr,
+      const char *name, int nmodes)
+{
+   static const int32_t mhz[3] = { 60000, 50000, 30000 };
+   int i;
+   struct wl_client   *client = wl_resource_get_client(mgr);
+   uint32_t            ver    = wl_resource_get_version(mgr);
+   struct wl_resource *head   = wl_resource_create(client,
+         &zwlr_output_head_v1_interface, ver, 0);
+   struct wl_resource *cur    = NULL;
+
+   wl_resource_set_implementation(head, &wlr_head_impl, NULL, NULL);
+   zwlr_output_manager_v1_send_head(mgr, head);
+   zwlr_output_head_v1_send_name(head, name);
+   for (i = 0; i < nmodes; i++)
+   {
+      struct wl_resource *mode = wl_resource_create(client,
+            &zwlr_output_mode_v1_interface, ver, 0);
+      wl_resource_set_implementation(mode, &wlr_mode_impl, NULL, NULL);
+      zwlr_output_head_v1_send_mode(head, mode);
+      zwlr_output_mode_v1_send_size(mode, 1920, 1080);
+      zwlr_output_mode_v1_send_refresh(mode, mhz[i]);
+      if (!cur)
+         cur = mode;
+   }
+   zwlr_output_head_v1_send_enabled(head, 1);
+   zwlr_output_head_v1_send_current_mode(head, cur);
+}
+
+static void wlr_send_head(struct wl_resource *mgr)
+{
+   wlr_send_named_head(mgr, "DP-1", 2);
+}
+
+static int wlr_heads_later(void *data)
+{
+   if (comp.wlr_mgr)
+   {
+      wlr_send_head(comp.wlr_mgr);
+      zwlr_output_manager_v1_send_done(comp.wlr_mgr, 2);
+   }
+   return 0;
+}
+
+static void wlr_mgr_gone(struct wl_resource *resource)
+{
+   if (comp.wlr_mgr == resource)
+      comp.wlr_mgr = NULL;
+}
+
+static void wlr_mgr_bind(struct wl_client *client, void *data,
+      uint32_t version, uint32_t id)
+{
+   struct wl_resource *mgr = wl_resource_create(client,
+         &zwlr_output_manager_v1_interface, version, id);
+   if (!mgr)
+      return;
+   wl_resource_set_implementation(mgr, &wlr_mgr_impl, NULL, wlr_mgr_gone);
+   comp.wlr_mgr = mgr;
+   if (wlr_offer == WLR_HEADS_AT_BIND)
+      wlr_send_head(mgr);
+   else if (wlr_offer == WLR_TWO_HEADS)
+   {
+      wlr_send_named_head(mgr, "DP-1", 2);
+      wlr_send_named_head(mgr, "HDMI-A-1", 3);
+   }
+   zwlr_output_manager_v1_send_done(mgr, 1);
+   /* Later than the client's roundtrips, sooner than its waits end */
+   if (wlr_offer == WLR_HEADS_LATER)
+   {
+      comp.wlr_timer = wl_event_loop_add_timer(
+            wl_display_get_event_loop(comp.dpy), wlr_heads_later, NULL);
+      if (comp.wlr_timer)
+         wl_event_source_timer_update(comp.wlr_timer, 30);
+   }
+}
+
+/* ---- an output, and xdg-output's view of it ---- */
+
+/* A 2560x1440 panel at 1.5x: 1707x960 of desktop */
+#define OUT_MODE_W    2560
+#define OUT_MODE_H    1440
+#define OUT_LOGICAL_W 1707
+#define OUT_LOGICAL_H 960
+
+static bool out_offer;  /* a wl_output global */
+static bool xdg_offer;  /* ...and an xdg-output manager for it */
+
+/* Two outputs as a desktop of two monitors has them: the first as
+ * above, the second a 1920x1080 panel at 1x running 50 Hz */
+typedef struct
+{
+   const char *name;
+   int mode_w, mode_h, mhz, mm_w, mm_h, logical_w, logical_h;
+} test_output_t;
+static const test_output_t test_outputs[2] = {
+   { "DP-1",     OUT_MODE_W, OUT_MODE_H, 60000, 597, 336,
+                 OUT_LOGICAL_W, OUT_LOGICAL_H },
+   { "HDMI-A-1", 1920,       1080,       50000, 527, 296, 1920, 1080 }
+};
+static bool two_outputs;           /* offer test_outputs[1] as well */
+static int  remove_second_after;   /* ms; 0: never */
+static struct wl_global *second_global;
+static struct wl_event_source *remove_timer;
+
+static void out_handle_release(struct wl_client *client,
+      struct wl_resource *resource)
+{
+   wl_resource_destroy(resource);
+}
+
+static const struct wl_output_interface out_impl = {
+   out_handle_release,
+};
+
+static void out_bind(struct wl_client *client, void *data,
+      uint32_t version, uint32_t id)
+{
+   const test_output_t *t  = data ? (const test_output_t*)data
+                                  : &test_outputs[0];
+   struct wl_resource *out = wl_resource_create(client,
+         &wl_output_interface, version, id);
+   if (!out)
+      return;
+   wl_resource_set_implementation(out, &out_impl, (void*)t, NULL);
+   wl_output_send_geometry(out, 0, 0, t->mm_w, t->mm_h,
+         WL_OUTPUT_SUBPIXEL_UNKNOWN, "Test", "Panel",
+         WL_OUTPUT_TRANSFORM_NORMAL);
+   wl_output_send_mode(out,
+         WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+         t->mode_w, t->mode_h, t->mhz);
+   if (version >= 4)
+      wl_output_send_name(out, t->name);
+   if (version >= 2)
+   {
+      wl_output_send_scale(out, 2);
+      wl_output_send_done(out);
+   }
+}
+
+static void xdg_res_destroy(struct wl_client *client,
+      struct wl_resource *resource)
+{
+   wl_resource_destroy(resource);
+}
+
+static const struct zxdg_output_v1_interface xdg_out_impl = {
+   xdg_res_destroy,
+};
+
+static void xdg_mgr_get_output(struct wl_client *client,
+      struct wl_resource *resource, uint32_t id,
+      struct wl_resource *output)
+{
+   int version = wl_resource_get_version(resource);
+   const test_output_t *t = (const test_output_t*)
+      wl_resource_get_user_data(output);
+   struct wl_resource *xo = wl_resource_create(client,
+         &zxdg_output_v1_interface, version, id);
+   if (!xo)
+      return;
+   if (!t)
+      t = &test_outputs[0];
+   wl_resource_set_implementation(xo, &xdg_out_impl, NULL, NULL);
+   zxdg_output_v1_send_logical_position(xo, 0, 0);
+   zxdg_output_v1_send_logical_size(xo, t->logical_w, t->logical_h);
+   /* From version 3 wl_output.done ends the batch, not xdg_output's */
+   if (version < 3)
+      zxdg_output_v1_send_done(xo);
+   else if (wl_resource_get_version(output) >= 2)
+      wl_output_send_done(output);
+}
+
+static const struct zxdg_output_manager_v1_interface xdg_mgr_impl = {
+   xdg_res_destroy,
+   xdg_mgr_get_output,
+};
+
+static void xdg_mgr_bind(struct wl_client *client, void *data,
+      uint32_t version, uint32_t id)
+{
+   struct wl_resource *mgr = wl_resource_create(client,
+         &zxdg_output_manager_v1_interface, version, id);
+   if (mgr)
+      wl_resource_set_implementation(mgr, &xdg_mgr_impl, NULL, NULL);
+}
+
+/* The second monitor unplugged */
+static int remove_second(void *data)
+{
+   if (second_global)
+      wl_global_destroy(second_global);
+   second_global = NULL;
+   return 0;
+}
+
 static void *comp_thread(void *arg)
 {
    wl_display_run(comp.dpy);
@@ -328,6 +586,27 @@ static bool comp_start(int nconn, bool offer_global)
       return false;
    if (offer_global && !wl_global_create(comp.dpy,
             &wp_drm_lease_device_v1_interface, 1, NULL, device_bind))
+      return false;
+   if (wlr_offer != WLR_NONE && !wl_global_create(comp.dpy,
+            &zwlr_output_manager_v1_interface, 4, NULL, wlr_mgr_bind))
+      return false;
+   if (out_offer && !wl_global_create(comp.dpy,
+            &wl_output_interface, 4, (void*)&test_outputs[0], out_bind))
+      return false;
+   second_global = NULL;
+   remove_timer  = NULL;
+   if (two_outputs && !(second_global = wl_global_create(comp.dpy,
+            &wl_output_interface, 4, (void*)&test_outputs[1], out_bind)))
+      return false;
+   if (two_outputs && remove_second_after > 0)
+   {
+      if (!(remove_timer = wl_event_loop_add_timer(
+                  wl_display_get_event_loop(comp.dpy), remove_second, NULL)))
+         return false;
+      wl_event_source_timer_update(remove_timer, remove_second_after);
+   }
+   if (xdg_offer && !wl_global_create(comp.dpy,
+            &zxdg_output_manager_v1_interface, 3, NULL, xdg_mgr_bind))
       return false;
 
    setenv("WAYLAND_DISPLAY", comp.socket, 1);
@@ -376,6 +655,13 @@ static void finish(void *serv)
       dispserv_wl.destroy(serv);
    comp_stop();
    pthread_join(comp_tid, NULL);
+   if (comp.wlr_timer)
+      wl_event_source_remove(comp.wlr_timer);
+   if (remove_timer)
+      wl_event_source_remove(remove_timer);
+   remove_timer = NULL;
+   /* A client whose hangup the loop had not read yet is still listed */
+   wl_display_destroy_clients(comp.dpy);
    wl_display_destroy(comp.dpy);
    if (comp.fd_write >= 0)
       close(comp.fd_write);
@@ -466,6 +752,381 @@ static void test_no_global(void)
    finish(serv);
 }
 
+/* ---- the output modes, right after init ---- */
+
+static double ms_since(const struct timespec *t0)
+{
+   struct timespec t1;
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   return (t1.tv_sec - t0->tv_sec) * 1000.0
+        + (t1.tv_nsec - t0->tv_nsec) / 1000000.0;
+}
+
+/* Runs inside wl_display_run(): once it has, a terminate is seen */
+static bool comp_running;
+
+static void comp_mark_running(void *data)
+{
+   __atomic_store_n(&comp_running, true, __ATOMIC_RELEASE);
+}
+
+/* init, then the list at once, as a refresh rate switch made at
+ * startup asks for it; no other call in between */
+static void wlr_case(const char *title, enum wlr_offer offer,
+      bool want_list)
+{
+   void *serv;
+   void *list;
+   unsigned len = 0;
+   double took;
+   struct timespec t0;
+
+   printf("\n-- %s --\n", title);
+   log_count = 0;
+   wlr_offer = offer;
+   if (!comp_start(0, false))
+   {
+      printf("[FAIL] could not start the test compositor\n");
+      exit(1);
+   }
+   comp_running = false;
+   wl_event_loop_add_idle(wl_display_get_event_loop(comp.dpy),
+         comp_mark_running, NULL);
+   pthread_create(&comp_tid, NULL, comp_thread, NULL);
+   while (!__atomic_load_n(&comp_running, __ATOMIC_ACQUIRE))
+      usleep(1000);
+
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   serv = dispserv_wl.init();
+   took = ms_since(&t0);
+   list = serv ? dispserv_wl.get_resolution_list(serv, &len) : NULL;
+
+   check("the display server came up", serv != NULL);
+   if (want_list)
+      check("the first call after init lists the head's two modes",
+            list && len == 2);
+   else
+      check("there is nothing to list", !list && !len);
+   check("init was held up for a bounded time only", took < 1000.0);
+   free(list);
+
+   finish(serv);
+   wlr_offer = WLR_NONE;
+}
+
+static void test_wlr_heads_at_bind(void)
+{
+   wlr_case("output management, the head with the bind",
+         WLR_HEADS_AT_BIND, true);
+}
+
+static void test_wlr_heads_later(void)
+{
+   wlr_case("output management, the head after the bind",
+         WLR_HEADS_LATER, true);
+}
+
+static void test_wlr_no_heads(void)
+{
+   wlr_case("output management that never lists a head",
+         WLR_NO_HEADS, false);
+}
+
+/* What video_display_server_has_refresh_rate() answers from a built
+ * list, written as it was before servers answered in place */
+static bool list_has_rate(const video_display_config_t *l, unsigned n,
+      unsigned dims, float hz)
+{
+   unsigned i;
+   for (i = 0; i < n; i++)
+      if (     l[i].dims == dims
+            && (     (double)l[i].refreshrate == floor(hz)
+                  || fabsf(l[i].refreshrate_float - hz) < 0.06f))
+         return true;
+   return false;
+}
+
+/* The display server's in-place answer and the list's agree on the
+ * window's head for every listed size and one unlisted, across
+ * 20-250 Hz in hundredths */
+static bool rate_answers_match(void *serv)
+{
+   unsigned i, n = 0, found = 0;
+   video_display_config_t *l = (video_display_config_t*)
+      dispserv_wl.get_resolution_list(serv, &n);
+   if (!l)
+      return false;
+   for (i = 0; i <= n; i++)
+   {
+      int c;
+      unsigned dims = i < n ? l[i].dims : VIDEO_SCALE_PACK(1234, 567);
+      for (c = 2000; c <= 25000; c++)
+      {
+         float hz = (float)c / 100.0f;
+         bool want = list_has_rate(l, n, dims, hz);
+         if (want != dispserv_wl.has_refresh_rate(serv, dims, hz))
+         {
+            printf("   %ux%u at %.2f Hz: list %d\n",
+                  VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), hz, want);
+            free(l);
+            return false;
+         }
+         found += want;
+      }
+   }
+   free(l);
+   return found > 0;
+}
+
+/* Modes are listed for the output the window is on, as the context
+ * tells it by connector, not for the first one; with none told, or
+ * one the compositor does not list, for the first */
+static void test_wlr_window_head(void)
+{
+   void *serv;
+   unsigned len_first = 0, len_window = 0, len_back = 0, len_gone = 0;
+   void *list;
+
+   printf("\n-- output management, the window on the second head --\n");
+   log_count = 0;
+   wlr_offer = WLR_TWO_HEADS;
+   if (!comp_start(0, false))
+   {
+      printf("[FAIL] could not start the test compositor\n");
+      exit(1);
+   }
+   comp_running = false;
+   wl_event_loop_add_idle(wl_display_get_event_loop(comp.dpy),
+         comp_mark_running, NULL);
+   pthread_create(&comp_tid, NULL, comp_thread, NULL);
+   while (!__atomic_load_n(&comp_running, __ATOMIC_ACQUIRE))
+      usleep(1000);
+
+   serv = dispserv_wl.init();
+   check("the display server came up", serv != NULL);
+
+   gfx_ctx_wl_window_connector_set(0);
+   list = serv ? dispserv_wl.get_resolution_list(serv, &len_first) : NULL;
+   free(list);
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("HDMI-A-1"));
+   list = serv ? dispserv_wl.get_resolution_list(serv, &len_window) : NULL;
+   free(list);
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("DP-1"));
+   list = serv ? dispserv_wl.get_resolution_list(serv, &len_back) : NULL;
+   free(list);
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("DP-9"));
+   list = serv ? dispserv_wl.get_resolution_list(serv, &len_gone) : NULL;
+   free(list);
+
+   /* Whether a rate is listed, answered in place from the window's
+    * head: 30 Hz is only HDMI-A-1's */
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("HDMI-A-1"));
+   check("the window's head answers rates in place as its list does",
+         serv && dispserv_wl.has_refresh_rate
+         && rate_answers_match(serv));
+   check("30 Hz is listed on HDMI-A-1", serv
+         && dispserv_wl.has_refresh_rate(serv,
+            VIDEO_SCALE_PACK(1920, 1080), 30.0f));
+   check("49.95 Hz is the 50 Hz mode", serv
+         && dispserv_wl.has_refresh_rate(serv,
+            VIDEO_SCALE_PACK(1920, 1080), 49.95f));
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("DP-1"));
+   check("DP-1 answers as its list does too",
+         serv && rate_answers_match(serv));
+   check("30 Hz is not listed on DP-1", serv
+         && !dispserv_wl.has_refresh_rate(serv,
+            VIDEO_SCALE_PACK(1920, 1080), 30.0f));
+   check("nor is a size no head has", serv
+         && !dispserv_wl.has_refresh_rate(serv,
+            VIDEO_SCALE_PACK(1280, 720), 60.0f));
+   gfx_ctx_wl_window_connector_set(0);
+
+   check("with no window output, the first head's two modes",
+         len_first == 2);
+   check("with the window on HDMI-A-1, that head's three modes",
+         len_window == 3);
+   check("moved back to DP-1, its two modes", len_back == 2);
+   check("on a connector the compositor does not list, the first's",
+         len_gone == 2);
+
+   finish(serv);
+   wlr_offer = WLR_NONE;
+}
+
+/* ---- the window's output among several ---- */
+
+static bool metric_is(void *serv, enum display_metric_types type, float want)
+{
+   float v = 0.0f;
+   return dispserv_wl.get_metrics(serv, type, &v) && v == want;
+}
+
+/* Metrics, the refresh rate and the output size are the output the
+ * window is on, not the first bound; with none told, one not listed,
+ * or the window's monitor unplugged, the first's */
+static void test_window_output_metrics(void)
+{
+   void *serv;
+   unsigned dims = 0;
+   int i;
+   bool fell_back = false;
+
+   printf("\n-- two outputs, the window on the second --\n");
+   log_count           = 0;
+   out_offer           = true;
+   xdg_offer           = true;
+   two_outputs         = true;
+   remove_second_after = 400;
+   if (!comp_start(0, false))
+   {
+      printf("[FAIL] could not start the test compositor\n");
+      exit(1);
+   }
+   comp_running = false;
+   wl_event_loop_add_idle(wl_display_get_event_loop(comp.dpy),
+         comp_mark_running, NULL);
+   pthread_create(&comp_tid, NULL, comp_thread, NULL);
+   while (!__atomic_load_n(&comp_running, __ATOMIC_ACQUIRE))
+      usleep(1000);
+
+   serv = dispserv_wl.init();
+   check("the display server came up", serv != NULL);
+   if (!serv)
+      exit(1);
+
+   gfx_ctx_wl_window_connector_set(0);
+   check("no window output: the first's pixel width",
+         metric_is(serv, DISPLAY_METRIC_PIXEL_WIDTH, 2560.0f));
+   check("no window output: the first's logical width",
+         metric_is(serv, DISPLAY_METRIC_LOGICAL_WIDTH, OUT_LOGICAL_W));
+
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("HDMI-A-1"));
+   check("on HDMI-A-1: its pixel size",
+            metric_is(serv, DISPLAY_METRIC_PIXEL_WIDTH,  1920.0f)
+         && metric_is(serv, DISPLAY_METRIC_PIXEL_HEIGHT, 1080.0f));
+   check("on HDMI-A-1: its physical size",
+            metric_is(serv, DISPLAY_METRIC_MM_WIDTH,  527.0f)
+         && metric_is(serv, DISPLAY_METRIC_MM_HEIGHT, 296.0f));
+   check("on HDMI-A-1: its logical size",
+            metric_is(serv, DISPLAY_METRIC_LOGICAL_WIDTH,  1920.0f)
+         && metric_is(serv, DISPLAY_METRIC_LOGICAL_HEIGHT, 1080.0f));
+   check("on HDMI-A-1: its refresh rate",
+         dispserv_wl.get_refresh_rate(serv) == 50.0f);
+   dispserv_wl.get_video_output_size(serv, &dims, NULL, 0);
+   check("on HDMI-A-1: its output size",
+         dims == VIDEO_SCALE_PACK(1920, 1080));
+
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("DP-1"));
+   check("back on DP-1: its pixel width and rate",
+            metric_is(serv, DISPLAY_METRIC_PIXEL_WIDTH, 2560.0f)
+         && dispserv_wl.get_refresh_rate(serv) == 60.0f);
+
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("DP-9"));
+   check("on an output not listed: the first's",
+         metric_is(serv, DISPLAY_METRIC_PIXEL_WIDTH, 2560.0f));
+
+   /* The window's monitor goes away: the first's, and nothing read
+    * from what was released */
+   gfx_ctx_wl_window_connector_set(gfx_ctx_wl_connector_code("HDMI-A-1"));
+   for (i = 0; i < 300 && !fell_back; i++)
+   {
+      fell_back = metric_is(serv, DISPLAY_METRIC_PIXEL_WIDTH, 2560.0f);
+      if (!fell_back)
+         usleep(10000);
+   }
+   check("HDMI-A-1 unplugged: the first's again", fell_back);
+   check("and the refresh rate follows",
+         dispserv_wl.get_refresh_rate(serv) == 60.0f);
+   gfx_ctx_wl_window_connector_set(0);
+
+   finish(serv);
+   out_offer           = false;
+   xdg_offer           = false;
+   two_outputs         = false;
+   remove_second_after = 0;
+}
+
+/* ---- the output's logical size ---- */
+
+static void logical_case(const char *title, bool offer_xdg,
+      enum wlr_offer offer)
+{
+   void *serv;
+   void *list;
+   unsigned len = 0;
+   float w      = 0.0f;
+   float h      = 0.0f;
+   bool have_w;
+   bool have_h;
+   double took;
+   struct timespec t0;
+
+   printf("\n-- %s --\n", title);
+   log_count = 0;
+   wlr_offer = offer;
+   out_offer = true;
+   xdg_offer = offer_xdg;
+   if (!comp_start(0, false))
+   {
+      printf("[FAIL] could not start the test compositor\n");
+      exit(1);
+   }
+   comp_running = false;
+   wl_event_loop_add_idle(wl_display_get_event_loop(comp.dpy),
+         comp_mark_running, NULL);
+   pthread_create(&comp_tid, NULL, comp_thread, NULL);
+   while (!__atomic_load_n(&comp_running, __ATOMIC_ACQUIRE))
+      usleep(1000);
+
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   serv   = dispserv_wl.init();
+   took   = ms_since(&t0);
+   /* Read straight after init, with no event dispatched in between */
+   have_w = serv && dispserv_wl.get_metrics(serv,
+         DISPLAY_METRIC_LOGICAL_WIDTH,  &w);
+   have_h = serv && dispserv_wl.get_metrics(serv,
+         DISPLAY_METRIC_LOGICAL_HEIGHT, &h);
+   list   = (serv && offer != WLR_NONE)
+      ? dispserv_wl.get_resolution_list(serv, &len) : NULL;
+
+   check("the display server came up", serv != NULL);
+   if (offer_xdg)
+   {
+      check("the logical width is the desktop's",
+            have_w && w == (float)OUT_LOGICAL_W);
+      check("the logical height is the desktop's",
+            have_h && h == (float)OUT_LOGICAL_H);
+   }
+   else
+      check("without xdg-output there is no logical size",
+            !have_w && !have_h);
+   if (offer != WLR_NONE)
+      check("the head's modes are listed too", list && len == 2);
+   check("init was held up for a bounded time only", took < 1000.0);
+   free(list);
+
+   finish(serv);
+   wlr_offer = WLR_NONE;
+   out_offer = false;
+   xdg_offer = false;
+}
+
+static void test_logical_size(void)
+{
+   logical_case("xdg-output, the logical size", true, WLR_NONE);
+}
+
+static void test_logical_size_with_management(void)
+{
+   logical_case("xdg-output beside output management", true,
+         WLR_HEADS_LATER);
+}
+
+static void test_no_logical_size(void)
+{
+   logical_case("an output without xdg-output", false, WLR_NONE);
+}
+
 /* ---- the lease itself ---- */
 
 /* Bring the compositor up without the display server: the lease
@@ -490,6 +1151,13 @@ static void lease_comp_stop(void)
    wayland_drm_lease_release();
    comp_stop();
    pthread_join(comp_tid, NULL);
+   if (comp.wlr_timer)
+      wl_event_source_remove(comp.wlr_timer);
+   if (remove_timer)
+      wl_event_source_remove(remove_timer);
+   remove_timer = NULL;
+   /* A client whose hangup the loop had not read yet is still listed */
+   wl_display_destroy_clients(comp.dpy);
    wl_display_destroy(comp.dpy);
    if (comp.fd_write >= 0)
       close(comp.fd_write);
@@ -647,6 +1315,16 @@ int main(int argc, char **argv)
    test_two_connectors();
    test_global_without_connectors();
    test_no_global();
+
+   test_wlr_heads_at_bind();
+   test_wlr_heads_later();
+   test_wlr_no_heads();
+   test_wlr_window_head();
+   test_window_output_metrics();
+
+   test_logical_size();
+   test_logical_size_with_management();
+   test_no_logical_size();
 
    test_lease_acquire_and_release();
    test_lease_monitor_index();

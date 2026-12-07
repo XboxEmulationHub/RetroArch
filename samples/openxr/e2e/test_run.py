@@ -22,6 +22,18 @@ class GlLanes(unittest.TestCase):
             [{k: v for k, v in c.items() if k != 'check'} for c in run.CASES])
         self.gl_cases = run.gl_cases()
 
+    def test_custom_selection(self):
+        names = ['custom-' + k for k in ('offset', 'rotation', 'hidden',
+                 'recenter', 'menu', 'tracked', 'repeat')]
+        selected, error = run.select(names, False, False)
+        self.assertIsNone(error)
+        self.assertEqual([c['name'] for c in selected], names)
+        for lane, driver, context in run.GL_LANES:
+            wanted = [lane + '-' + n for n in names]
+            selected, error = run.select(wanted, True, False)
+            self.assertIsNone(error)
+            self.assertEqual([c['name'] for c in selected], wanted)
+
     def test_names(self):
         names = [c['name'] for c in self.gl_cases]
         self.assertEqual(len(set(names)), len(names))
@@ -107,7 +119,43 @@ class GlLanes(unittest.TestCase):
     def test_extra_cases_gl_only(self):
         names = {c['name'] for c in run.CASES}
         self.assertTrue(all(c['name'] not in names for c in run.GL_EXTRA))
-        self.assertEqual(len(run.CASES), 139)
+        self.assertEqual(len(run.CASES), 214)
+
+    def test_edit_lanes(self):
+        names = [c['name'] for c in self.gl_cases]
+        for n in ('edit-grab', 'edit-reset', 'edit-menu-front',
+                  'edit-follow', 'edit-no-map', 'edit-fallback'):
+            self.assertIn('glcore-egl-' + n, names)
+        for n in ('edit-grab', 'edit-reset', 'edit-outlines'):
+            self.assertIn('gl-egl-' + n, names)
+        self.assertIn('glcore-egl-edit-beam', names)
+        self.assertIn('gl-egl-edit-beam', names)
+        self.assertNotIn('glcore-glx-edit-beam', names)
+        self.assertIn('laser-beam-always', [c['name'] for c in run.CASES])
+        self.assertIn('gl-glx-edit-grab', names)
+        self.assertIn('glcore-glx-edit-command', names)
+        self.assertNotIn('glcore-glx-edit-reset', names)
+        self.assertNotIn('gl-egl-edit-menu-front', names)
+        self.assertNotIn('gl-egl-edit-menu-size', names)
+        self.assertNotIn('glcore-egl-edit-tilt', names)
+        self.assertIn('glcore-egl-edit-choose', names)
+        self.assertIn('gl-egl-edit-choose', names)
+        self.assertNotIn('glcore-glx-edit-choose', names)
+        self.assertNotIn('glcore-egl-edit-handle-first', names)
+        self.assertIn('glcore-egl-edit-snap', names)
+        self.assertIn('gl-egl-edit-snap', names)
+        self.assertIn('glcore-egl-edit-tag', names)
+        self.assertIn('gl-egl-edit-tag', names)
+        self.assertNotIn('glcore-glx-edit-tag', names)
+        self.assertIn('glcore-egl-edit-tag-narrow', names)
+        self.assertIn('gl-egl-edit-tag-narrow', names)
+        self.assertIn('glcore-egl-edit-back', names)
+        self.assertIn('gl-egl-edit-back', names)
+        selected, error = run.select(['edit-grab', 'edit-pause'], False,
+                                     False)
+        self.assertIsNone(error)
+        self.assertEqual([c['name'] for c in selected],
+                         ['edit-grab', 'edit-pause'])
 
 
 class Select(unittest.TestCase):
@@ -132,6 +180,98 @@ class Select(unittest.TestCase):
         cases, error = run.select([], True, True)
         self.assertIsNone(cases)
         self.assertIn('Vulkan', error)
+
+
+class Menu(unittest.TestCase):
+    VIDEO = ('MENU Video\nPATH Main Menu > Settings > Video\n'
+             '0\tOutput\t\n1\tThreading\t\n2\tHeadset\t\n'
+             'SELECTED 1\nCOUNT 5\nMORE 3\n')
+    REST = ('MENU Video\n3\tScaling\t\n4\tVertical Sync (VSync)\tON\n'
+            'SELECTED 1\nCOUNT 5\n')
+
+    def answers(self, replies):
+        sent = []
+
+        def query(cmd):
+            sent.append(cmd)
+            return replies.get(cmd, '')
+        return sent, query
+
+    def test_rows(self):
+        self.assertEqual(run.menu_rows(self.VIDEO),
+                         ('Video', [(0, 'Output'), (1, 'Threading'),
+                                    (2, 'Headset')], 3))
+        self.assertEqual(run.menu_rows(self.REST),
+                         ('Video', [(3, 'Scaling'),
+                                    (4, 'Vertical Sync (VSync)')], None))
+        self.assertEqual(run.menu_rows('CLOSED\n'), ('', [], None))
+
+    def test_row_by_label(self):
+        sent, query = self.answers({'MENU show from 0': self.VIDEO,
+                                    'MENU a 2': 'MENU Headset\n'})
+        self.assertIsNone(run.menu_act('a Headset', query))
+        self.assertEqual(sent, ['MENU show from 0', 'MENU a 2'])
+
+    def test_row_on_a_later_page(self):
+        sent, query = self.answers({'MENU show from 0': self.VIDEO,
+                                    'MENU show from 3': self.REST,
+                                    'MENU select 4': self.REST})
+        self.assertIsNone(run.menu_act('select Vertical Sync (VSync)', query))
+        self.assertEqual(sent, ['MENU show from 0', 'MENU show from 3',
+                                'MENU select 4'])
+
+    def test_no_such_row(self):
+        sent, query = self.answers({'MENU show from 0': self.VIDEO,
+                                    'MENU show from 3': self.REST})
+        error = run.menu_act('a Headsets', query)
+        for word in ('Headsets', 'Video', 'Output', 'Threading', 'Headset',
+                     'Scaling', 'Vertical Sync (VSync)'):
+            self.assertIn(repr(word), error)
+        self.assertEqual(sent, ['MENU show from 0', 'MENU show from 3'])
+
+    def test_no_label(self):
+        sent, query = self.answers({'MENU b': 'MENU Main Menu\n'})
+        self.assertIsNone(run.menu_act('b', query))
+        self.assertEqual(sent, ['MENU b'])
+
+    def test_refused(self):
+        closed = 'MENU ERROR the menu is closed: MENU open opens it\n'
+        sent, query = self.answers({'MENU b': closed,
+                                    'MENU show from 0': 'CLOSED\n'})
+        self.assertIn('the menu is closed', run.menu_act('b', query))
+        self.assertIn('CLOSED', run.menu_act('a Settings', query))
+        self.assertIn('no answer', run.menu_act('up', query))
+        self.assertEqual(sent, ['MENU b', 'MENU show from 0', 'MENU up'])
+
+    def test_first_of_two_rows(self):
+        twice = ('MENU Input\n0\tPort 1\t...\n1\tBinds\t...\n'
+                 '2\tBinds\t...\nSELECTED 0\nCOUNT 3\n')
+        sent, query = self.answers({'MENU show from 0': twice,
+                                    'MENU a 1': twice})
+        self.assertIsNone(run.menu_act('a Binds', query))
+        self.assertEqual(sent, ['MENU show from 0', 'MENU a 1'])
+
+    def test_value_is_not_a_label(self):
+        drivers = ('MENU Drivers\n0\tMenu\trgui\n1\trgui\tchecked\n'
+                   'SELECTED 0\nCOUNT 2\n')
+        self.assertEqual(run.menu_rows(drivers),
+                         ('Drivers', [(0, 'Menu'), (1, 'rgui')], None))
+        sent, query = self.answers({'MENU show from 0': drivers,
+                                    'MENU a 1': drivers})
+        self.assertIsNone(run.menu_act('a rgui', query))
+        self.assertEqual(sent, ['MENU show from 0', 'MENU a 1'])
+
+    def test_message_is_not_paging(self):
+        self.assertEqual(
+            run.menu_rows('MENU Quit\nMESSAGE MORE 7\n0\tQuit\t\n'
+                          'SELECTED 0\nCOUNT 1\n'),
+            ('Quit', [(0, 'Quit')], None))
+
+    def test_lines_end_at_newline_only(self):
+        self.assertEqual(
+            run.menu_rows('MENU A\x0bB\n0\tUp\x1cDown\tC\u2028D\n'
+                          '1\tLast\t\nSELECTED 0\nCOUNT 2\n'),
+            ('A\x0bB', [(0, 'Up\x1cDown'), (1, 'Last')], None))
 
 
 class Capture(unittest.TestCase):

@@ -46,7 +46,7 @@
 /* Required for OpenDingux IPU filter + refresh
  * rate settings */
 #if defined(DINGUX)
-#include "dingux/dingux_utils.h"
+#include "os/dingux/dingux_utils.h"
 #endif
 
 /* Required for 'show inputs on overlay' setting */
@@ -346,6 +346,11 @@
 #define DEFAULT_WINDOW_AUTO_WIDTH_MAX  1920
 #define DEFAULT_WINDOW_AUTO_HEIGHT_MAX 1080
 
+/* Fitting the window to the display overrides the sizes above */
+#define DEFAULT_WINDOW_FIT_DISPLAY false
+#define DEFAULT_WINDOW_FIT_ASPECT_RATIO_IDX ASPECT_RATIO_FULL
+#define DEFAULT_WINDOW_FIT_MARGIN 64
+
 /* Fullscreen resolution. A value of 0 uses the desktop
  * resolution. */
 #if defined(DINGUX)
@@ -418,7 +423,12 @@
 #define MAXIMUM_SCANLINE_SYNC_OFFSET 3000
 
 /* Vulkan specific */
+#if defined(__PSL1GHT__) || defined(__PS3__)
+/* RSX keeps the core behind each flip with two: lowest input latency */
+#define DEFAULT_MAX_SWAPCHAIN_IMAGES 2
+#else
 #define DEFAULT_MAX_SWAPCHAIN_IMAGES 3
+#endif
 #define MINIMUM_MAX_SWAPCHAIN_IMAGES 2
 #define MAXIMUM_MAX_SWAPCHAIN_IMAGES 4
 
@@ -566,11 +576,28 @@
  * times. Off: the fixed-timer pacing threaded video always had. */
 #define DEFAULT_VIDEO_THREADED_DISPLAY_PACING false
 
+/* With display pacing, vsync off and a present that tears: release
+ * each core frame on the display's vblank events instead of a timer.
+ * Off: the timer. */
+#define DEFAULT_VIDEO_THREADED_PACING_VBLANK false
+
+/* Leave a frame the core marks as a repeat unpresented, so the display
+ * sees the content's own frame rate. Off: every repeat is presented. */
+#define DEFAULT_VIDEO_SKIP_DUPE_FRAMES false
+
 /* The Direct3D 9 drivers on a Direct3D9Ex device: a window presented
  * through the flip model, and the frame latency settings honoured.
  * Off: the discard swap effect and the runtime's own queue, as before. */
 #define DEFAULT_VIDEO_D3D9EX_PRESENT false
 
+/* Screens a core sends as views may go to a window or display of their
+ * own. Android puts them on a second display when there is one, the 3DS
+ * on its bottom screen. */
+#if defined(ANDROID) || defined(_3DS)
+#define DEFAULT_VIDEO_WINDOWS_ENABLE true
+#else
+#define DEFAULT_VIDEO_WINDOWS_ENABLE false
+#endif
 
 
 #if defined(HAVE_THREADS)
@@ -631,6 +658,10 @@
 /* Enable use of shaders */
 #define DEFAULT_SHADER_ENABLE true
 
+/* Which compiler builds slang passes in a build that carries both
+ * rslc and the system's glslang + SPIRV-Cross: 0 rslc, 1 glslang. */
+#define DEFAULT_VIDEO_SHADER_COMPILER 0
+
 /* When enabled, shaders compile one pass per frame instead of
  * stalling for the entire preset.  Disable to force the legacy
  * synchronous (blocking) shader load path. */
@@ -677,6 +708,17 @@
 #define DEFAULT_VIDEO_SHADER_PRESET_SAVE_REFERENCE_ENABLE true
 
 #define DEFAULT_SHADER_DELAY 0
+
+/* Slang passes see this size as the first pass's SourceSize instead of
+ * the frame's, so resolution-sensitive shaders treat a large frame like
+ * a small one. */
+#define DEFAULT_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION false
+#define DEFAULT_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_WIDTH 320
+#define DEFAULT_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_HEIGHT 240
+#define MIN_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_WIDTH 150
+#define MAX_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_WIDTH 1920
+#define MIN_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_HEIGHT 100
+#define MAX_VIDEO_SHADER_SIMULATED_INPUT_RESOLUTION_HEIGHT 1440
 
 /* Only scale in integer steps.
  * The base size depends on system-reported geometry and aspect ratio.
@@ -771,6 +813,10 @@
 #define DEFAULT_INPUT_OVERLAY_X_OFFSET_PORTRAIT 0.0f
 #define DEFAULT_INPUT_OVERLAY_Y_OFFSET_PORTRAIT 0.0f
 
+/* Draw the overlay on a touch screen of the device's own, apart from
+ * the game's display, where the video driver has one */
+#define DEFAULT_OVERLAY_TOUCH_SCREEN true
+
 #if defined(RARCH_MOBILE)
 #define DEFAULT_OVERLAY_AUTO_ROTATE true
 #else
@@ -861,12 +907,14 @@
 #define DEFAULT_SETTINGS_SHOW_FILE_BROWSER true
 #define DEFAULT_SETTINGS_SHOW_FRAME_THROTTLE true
 #define DEFAULT_SETTINGS_SHOW_RECORDING true
+#define DEFAULT_SETTINGS_SHOW_CAMERA true
 #define DEFAULT_SETTINGS_SHOW_ONSCREEN_DISPLAY true
 #define DEFAULT_SETTINGS_SHOW_USER_INTERFACE true
 #define DEFAULT_SETTINGS_SHOW_AI_SERVICE true
 #define DEFAULT_SETTINGS_SHOW_ACCESSIBILITY true
 #define DEFAULT_SETTINGS_SHOW_POWER_MANAGEMENT true
 #define DEFAULT_SETTINGS_SHOW_ACHIEVEMENTS true
+#define DEFAULT_SETTINGS_SHOW_BLUETOOTH true
 #define DEFAULT_SETTINGS_SHOW_NETWORK true
 #define DEFAULT_SETTINGS_SHOW_PLAYLISTS true
 #define DEFAULT_SETTINGS_SHOW_USER true
@@ -943,6 +991,8 @@
 #define DEFAULT_MENU_SHOW_SUBLABELS_CURRENT_SELECTION_ONLY false
 #define DEFAULT_MENU_SHOW_CONFIRM true
 #define DEFAULT_MENU_DYNAMIC_WALLPAPER_ENABLE true
+
+#define DEFAULT_MENU_SCROLL_QUICK true
 #define DEFAULT_MENU_SCROLL_FAST false
 #define DEFAULT_MENU_SCROLL_DELAY 256
 
@@ -964,6 +1014,7 @@
 #endif
 
 #define DEFAULT_MENU_INSERT_DISK_RESUME true
+#define DEFAULT_MENU_AUTO_INSERT_DISK true
 
 #define DEFAULT_QUIT_ON_CLOSE_CONTENT QUIT_ON_CLOSE_CONTENT_DISABLED
 
@@ -971,7 +1022,12 @@
  * will display a screensaver after SCREENSAVER_TIMEOUT
  * seconds of inactivity. A timeout of zero disables
  * the screensaver */
+#if defined(WEBOS)
+/* OLED TVs: blank an idle menu after 3 minutes */
+#define DEFAULT_MENU_SCREENSAVER_TIMEOUT 180
+#else
 #define DEFAULT_MENU_SCREENSAVER_TIMEOUT 0
+#endif
 
 #if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
 /* When menu screensaver is enabled, specifies
@@ -984,7 +1040,7 @@
 #define DEFAULT_CONTENT_SHOW_HISTORY true
 #define DEFAULT_CONTENT_SHOW_FAVORITES true
 #define DEFAULT_CONTENT_SHOW_FAVORITES_FIRST false
-#ifdef HAVE_IMAGEVIEWER
+#if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
 #define DEFAULT_CONTENT_SHOW_IMAGES true
 #endif
 #define DEFAULT_CONTENT_SHOW_MUSIC false
@@ -1019,6 +1075,7 @@
 #define DEFAULT_XMB_VERTICAL_FADE_FACTOR           100
 #define DEFAULT_XMB_SHOW_HORIZONTAL_LIST           true
 #define DEFAULT_XMB_SHOW_TITLE_HEADER              true
+#define DEFAULT_XMB_TITLE_ICONS                    true
 #define DEFAULT_XMB_ENTRY_ICONS                    true
 #define DEFAULT_XMB_SWITCH_ICONS                   true
 #define DEFAULT_XMB_CURRENT_MENU_ICON              1
@@ -1026,6 +1083,7 @@
 #define DEFAULT_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET 0
 #define MAXIMUM_XMB_TITLE_MARGIN                   12
 #define DEFAULT_XMB_ALPHA_FACTOR                   90
+#define DEFAULT_XMB_RIBBON_OPACITY                 100
 
 #define DEFAULT_MENU_FONT_COLOR_RED 255
 #define DEFAULT_MENU_FONT_COLOR_GREEN 255
@@ -1037,6 +1095,9 @@
 #endif
 #define DEFAULT_XMB_ICON_THEME XMB_ICON_THEME_MONOCHROME
 #define DEFAULT_XMB_THEME XMB_THEME_ELECTRIC_BLUE
+#define DEFAULT_XMB_PLASTIC_EFFECT_ENABLE false
+#define DEFAULT_XMB_RIBBON_BLOOM_ENABLE false
+#define DEFAULT_XMB_RIBBON_PARTICLES_ENABLE false
 
 #if defined(HAVE_LAKKA) || defined(__arm__) || defined(__PPC64__) || defined(__ppc64__) || defined(__powerpc64__) || defined(__powerpc__) || defined(__ppc__) || defined(__POWERPC__)
 #define DEFAULT_XMB_SHADOWS_ENABLE false
@@ -1051,9 +1112,9 @@
 #define DEFAULT_MENU_HEADER_OPACITY 1.000f
 
 #if (defined(HAVE_OPENGLES2) && !defined(__EMSCRIPTEN__)) || (defined(__MACH__)  && defined(MAC_OS_X_VERSION_MAX_ALLOWED) && (MAC_OS_X_VERSION_MAX_ALLOWED < 101200))
-#define DEFAULT_MENU_SHADER_PIPELINE 1
+#define DEFAULT_MENU_SHADER_PIPELINE XMB_SHADER_PIPELINE_SIMPLE_RIBBON
 #else
-#define DEFAULT_MENU_SHADER_PIPELINE 2
+#define DEFAULT_MENU_SHADER_PIPELINE XMB_SHADER_PIPELINE_RIBBON
 #endif
 
 #define DEFAULT_SHOW_ADVANCED_SETTINGS true
@@ -1146,8 +1207,18 @@
 
 #define DEFAULT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY 80
 #define DEFAULT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY 50
+/* How the overlay's D-pad and face buttons read a touch: the way its
+ * centre lies (OVERLAY_CONTACT_METHOD_VECTOR), as they always have */
+#define DEFAULT_OVERLAY_DPAD_METHOD 0
+#define DEFAULT_OVERLAY_ABXY_METHOD 0
+#define DEFAULT_OVERLAY_CONTACT_SCALE 100
 
+#ifdef HAVE_LIBNX
+#define DEFAULT_MENU_SWAP_OK_CANCEL_BUTTONS false
+#else
 #define DEFAULT_MENU_SWAP_OK_CANCEL_BUTTONS true
+#endif
+
 #define DEFAULT_MENU_SWAP_SCROLL_BUTTONS false
 #define DEFAULT_MENU_SINGLECLICK_PLAYLISTS false
 #define DEFAULT_MENU_ALLOW_TABS_BACK true
@@ -1325,6 +1396,12 @@
 /* Display a notification when applying an
  * IPS/BPS/UPS/Xdelta patch file */
 #define DEFAULT_NOTIFICATION_SHOW_PATCH_APPLIED true
+
+#ifdef HAVE_CORE_SIGNING_TEST_KEY
+/* Display the reminder that this build trusts
+ * a test signing key */
+#define DEFAULT_NOTIFICATION_SHOW_CORE_SIGNING_TEST_KEY true
+#endif
 
 /* Display a notification when loading an
  * input remap file */
@@ -1619,6 +1696,15 @@
 /* Allow players to pause */
 #define DEFAULT_NETPLAY_ALLOW_PAUSING false
 
+/* Sync both analog sticks of joypad ports. Clients older than
+ * netplay protocol 8 cannot join a host with this on. */
+#define DEFAULT_NETPLAY_ANALOG_JOYPADS true
+
+/* Wait for every player's input instead of guessing and rewinding.
+ * Cores whose states are too large or not deterministic enough to
+ * rewind on play lockstep whatever this says. */
+#define DEFAULT_NETPLAY_LOCKSTEP false
+
 /* Allow connections in slave mode */
 #define DEFAULT_NETPLAY_ALLOW_SLAVES true
 
@@ -1750,6 +1836,23 @@
  * what it was; VIDEO_DRIVER_PACING_ON or VIDEO_DRIVER_PACING_BOOST to use it. */
 #define DEFAULT_VIDEO_DRIVER_PACING 0
 
+/* Temporal Upscaler: off; VIDEO_TEMPORAL_UPSCALER_DLSS, _FSR or _XESS
+ * runs that upscaler where its library is found. */
+#define DEFAULT_VIDEO_TEMPORAL_UPSCALER 0
+#define DEFAULT_VIDEO_TEMPORAL_UPSCALER_QUALITY 0
+#define DEFAULT_VIDEO_TEMPORAL_UPSCALER_PRESET 0
+#define DEFAULT_VIDEO_TEMPORAL_UPSCALER_SHARPNESS 0
+/* DLSS Neural Rendering: off; the model's own defaults (skin structure
+ * -5 follows local structure) */
+#define DEFAULT_VIDEO_DLSS_NR_ENABLE false
+#define DEFAULT_VIDEO_DLSS_NR_PRESET 0
+#define DEFAULT_VIDEO_DLSS_NR_STYLE 0
+#define DEFAULT_VIDEO_DLSS_NR_INTENSITY 100
+#define DEFAULT_VIDEO_DLSS_NR_LOCAL_STRUCTURE 100
+#define DEFAULT_VIDEO_DLSS_NR_LOCAL_TONE 100
+#define DEFAULT_VIDEO_DLSS_NR_SKIN_STRUCTURE -5
+#define DEFAULT_VIDEO_DLSS_NR_AUTO_MASK true
+
 /* The menu runs at the display's refresh rate while content is loaded */
 #define DEFAULT_MENU_FRAME_RATE MENU_FRAME_RATE_DISPLAY
 
@@ -1848,6 +1951,8 @@
 #define DEFAULT_PLAYLIST_USE_FILENAME false
 
 #define DEFAULT_PLAYLIST_ALLOW_NON_PNG false
+
+#define DEFAULT_PLAYLIST_THUMBNAIL_OTHER_REGIONS false
 
 /* Show Menu start-up screen on boot. */
 #define DEFAULT_MENU_SHOW_START_SCREEN true
@@ -1997,6 +2102,8 @@
 #endif
 #define DEFAULT_INPUT_POLL_TYPE_BEHAVIOR 2
 #define DEFAULT_INPUT_HOTKEY_BLOCK_DELAY 5
+/* Off: the hotkey enabler reaches the game as it is pressed */
+#define DEFAULT_INPUT_HOTKEY_TAP_DELAY 0
 #define DEFAULT_INPUT_HOTKEY_DEVICE_MERGE false
 #define DEFAULT_INPUT_HOTKEY_FOLLOWS_PLAYER1 false
 
@@ -2017,7 +2124,10 @@
 #define DEFAULT_MENU_TIMEDATE_ENABLE true
 #endif
 #define DEFAULT_MENU_TIMEDATE_STYLE          MENU_TIMEDATE_STYLE_YMD_HM
+#define DEFAULT_MENU_TIMEDATE_MODE           MENU_TIMEDATE_MODE_MANUAL
+#define DEFAULT_MENU_TIMEDATE_12HOUR         false
 #define DEFAULT_MENU_TIMEDATE_DATE_SEPARATOR MENU_TIMEDATE_DATE_SEPARATOR_HYPHEN
+#define DEFAULT_MENU_BACKDROP_BLUR true
 #define DEFAULT_MENU_REMEMBER_SELECTION      MENU_REMEMBER_SELECTION_ALWAYS
 #define DEFAULT_MENU_STARTUP_PAGE            MENU_STARTUP_PAGE_MAIN_MENU
 #endif
@@ -2045,6 +2155,8 @@
 #define DEFAULT_DESKTOP_MENU_THUMBNAIL_TYPE 0       /* 0 boxart, 1 screenshot, 2 title, 3 logo */
 #define DEFAULT_DESKTOP_MENU_SUGGEST_LOADED_CORE_FIRST false
 #define DEFAULT_DESKTOP_MENU_SAVE_LAST_TAB false
+#define DEFAULT_DESKTOP_MENU_TOGGLE_CYCLE false
+#define DEFAULT_DESKTOP_MENU_QUICK_MENU_OPACITY 1.0f
 #define DEFAULT_DESKTOP_MENU_LAST_TAB 0
 #define DEFAULT_DESKTOP_MENU_SAVE_GEOMETRY false
 #define DEFAULT_DESKTOP_MENU_SAVE_DOCK_POSITIONS false
@@ -2117,7 +2229,7 @@
 
 /* Defines the strength of rumble effects
  * on OpenDingux devices */
-#if defined(DINGUX) && defined(HAVE_LIBSHAKE)
+#if defined(DINGUX) && defined(__linux__)
 #define DEFAULT_RUMBLE_GAIN 50
 #else
 #define DEFAULT_RUMBLE_GAIN 100
@@ -2249,6 +2361,8 @@
 #endif
 #elif defined(WIIU)
 #define DEFAULT_BUILDBOT_SERVER_URL "http://buildbot.libretro.com/nightly/nintendo/wiiu/latest/"
+#elif defined(__SWITCH2__)
+#define DEFAULT_BUILDBOT_SERVER_URL "http://buildbot.libretro.com/nightly/nintendo/switch2/libounce/latest/"
 #elif defined(HAVE_LIBNX)
 #define DEFAULT_BUILDBOT_SERVER_URL "http://buildbot.libretro.com/nightly/nintendo/switch/libnx/latest/"
 #elif defined(_3DS)
@@ -2277,13 +2391,14 @@
 
 #define DEFAULT_AI_SERVICE_URL "http://localhost:4404/"
 
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_WEBMPLAYER)
+#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_WEBMPLAYER) \
+      || (defined(HAVE_MENU) && (defined(HAVE_RMP4) || defined(HAVE_RWEBM)))
 #define DEFAULT_BUILTIN_MEDIAPLAYER_ENABLE true
 #else
 #define DEFAULT_BUILTIN_MEDIAPLAYER_ENABLE false
 #endif
 
-#if defined(HAVE_IMAGEVIEWER)
+#if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
 #define DEFAULT_BUILTIN_IMAGEVIEWER_ENABLE true
 #else
 #define DEFAULT_BUILTIN_IMAGEVIEWER_ENABLE false

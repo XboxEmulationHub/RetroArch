@@ -29,10 +29,8 @@ SOURCES_C := \
 	../../../audio/drivers_resampler/cc_resampler.c \
 	../../../audio/drivers_resampler/cc_resampler_int16.c \
 	../../../audio/audio_stretch.c \
-	../../../audio/audio_pipeline_stretch.c \
 	../../../audio/audio_speed_lpf.c \
 	../../../audio/audio_upmix.c \
-	../../../audio/audio_binaural.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path.c \
@@ -63,7 +61,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/compat/fopen_utf8.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c
 
-CFLAGS += -Wall $(INCDIRS)
+CFLAGS += -O1 -Wall $(INCDIRS)
 CFLAGS += -I../wasapi_exclusive_pacing -DHAVE_WASAPI -DHAVE_RAC3 -DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_MENU \
 	-DHAVE_CC_RESAMPLER -DHAVE_NEAREST_RESAMPLER -DHAVE_CONFIGFILE -DHAVE_REWIND -D_GNU_SOURCE
 LDFLAGS += -lm -lpthread

@@ -57,7 +57,11 @@
 
 #include "video_shader_parse.h"
 
-#if defined(HAVE_SLANG) && defined(HAVE_SPIRV_CROSS)
+#ifdef HAVE_PYROWAVE
+#include "../record/record_pyrowave_receiver.h"
+#endif
+
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 #include "drivers_shader/glslang_util.h"
 #include "drivers_shader/slang_process.h"
 #endif
@@ -727,6 +731,14 @@ static bool video_shader_parse_pass(config_file_t *conf,
    else
       pass->filter = RARCH_FILTER_UNSPEC;
 
+   /* Only the first pass reads the core's frame, so it is the one
+    * told the simulated size unless the preset says otherwise. */
+   pass->use_simulated_res = (i == 0);
+   _len  = strlcpy_lit(shader_var, "use_simulated_res", sizeof(shader_var));
+   strlcpy(shader_var + _len, formatted_num, sizeof(shader_var) - _len);
+   if (config_get_bool(conf, shader_var, &tmp_bool))
+      pass->use_simulated_res = tmp_bool;
+
    /* Wrapping mode */
    _len  = strlcpy_lit(shader_var, "wrap_mode", sizeof(shader_var));
    strlcpy(shader_var + _len, formatted_num, sizeof(shader_var) - _len);
@@ -827,6 +839,8 @@ static bool video_shader_parse_pass(config_file_t *conf,
          scale->type_x = RARCH_SCALE_VIEWPORT;
       else if (memcmp(scale_type_x, "absolute", 9) == 0)
          scale->type_x = RARCH_SCALE_ABSOLUTE;
+      else if (memcmp(scale_type_x, "original", 9) == 0)
+         scale->type_x = RARCH_SCALE_ORIGINAL;
       else
       {
          RARCH_ERR("[Shaders] Invalid attribute: \"%s\".\n", scale_type_x);
@@ -842,6 +856,8 @@ static bool video_shader_parse_pass(config_file_t *conf,
          scale->type_y = RARCH_SCALE_VIEWPORT;
       else if (!strcmp(scale_type_y, "absolute"))
          scale->type_y = RARCH_SCALE_ABSOLUTE;
+      else if (!strcmp(scale_type_y, "original"))
+         scale->type_y = RARCH_SCALE_ORIGINAL;
       else
       {
          RARCH_ERR("[Shaders] Invalid attribute: \"%s\".\n", scale_type_y);
@@ -1025,32 +1041,6 @@ static bool video_shader_parse_textures(config_file_t *conf,
 }
 
 /**
- * video_shader_parse_find_parameter:
- * @param params
- * Shader parameter handle.
- * @param num_params
- * Number of shader params in @params.
- * param id
- * Identifier to search for.
- *
- * Finds a shader parameter with identifier @id in @params..
- *
- * @return Handle to shader parameter if successful, otherwise NULL.
- **/
-static struct video_shader_parameter *video_shader_parse_find_parameter(
-      struct video_shader_parameter *params,
-      unsigned num_params, const char *id)
-{
-   unsigned i;
-   for (i = 0; i < num_params; i++)
-   {
-      if (string_is_equal(params[i].id, id))
-         return &params[i];
-   }
-   return NULL;
-}
-
-/**
  * video_shader_resolve_parameters:
  * @conf              : Preset file to read from.
  * @shader            : Shader passes handle.
@@ -1113,13 +1103,23 @@ static bool video_shader_cache_path(enum video_shader_cache_kind kind,
    switch (kind)
    {
       case VIDEO_SHADER_CACHE_SPIRV:
+      case VIDEO_SHADER_CACHE_VULKAN_PIPELINE:
          {
             settings_t *settings = config_get_ptr();
             if (!settings || !*settings->paths.directory_cache)
                return false;
-            fill_pathname_join_special(dir,
-                  settings->paths.directory_cache, "spirv", dir_len);
-            suffix = ".spirv";
+            if (kind == VIDEO_SHADER_CACHE_SPIRV)
+            {
+               fill_pathname_join_special(dir,
+                     settings->paths.directory_cache, "spirv", dir_len);
+               suffix = ".spirv";
+            }
+            else
+            {
+               fill_pathname_join_special(dir,
+                     settings->paths.directory_cache, "vkpipeline", dir_len);
+               suffix = ".bin";
+            }
          }
          break;
       case VIDEO_SHADER_CACHE_ORBIS_BINARY:
@@ -1342,7 +1342,7 @@ void video_shader_resolve_parameters(struct video_shader *shader)
    RARCH_DBG("[Shaders] Finding parameters in shader passes (#pragma parameter)...\n");
 #endif
 
-#if defined(HAVE_SLANG) && defined(HAVE_SPIRV_CROSS)
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
    {
       /* One include cache for the whole walk.  Every pass is expanded
        * here to harvest its '#pragma parameter' lines, and the passes
@@ -1573,6 +1573,8 @@ static const char *video_shader_scale_type_to_str(enum gfx_scale_type type)
          return "viewport";
       case RARCH_SCALE_ABSOLUTE:
          return "absolute";
+      case RARCH_SCALE_ORIGINAL:
+         return "original";
       default:
          break;
    }
@@ -1709,6 +1711,14 @@ static bool video_shader_write_root_preset(const struct video_shader *shader,
       _len = strlcpy_lit(key, "mipmap_input", sizeof(key));
       strlcpy(key + _len, formatted_num, sizeof(key) - _len);
       config_set_string(conf, key, pass->mipmap ? "true" : "false");
+
+      if (pass->use_simulated_res != (i == 0))
+      {
+         _len = strlcpy_lit(key, "use_simulated_res", sizeof(key));
+         strlcpy(key + _len, formatted_num, sizeof(key) - _len);
+         config_set_string(conf, key,
+               pass->use_simulated_res ? "true" : "false");
+      }
 
       if (pass->filter != RARCH_FILTER_UNSPEC)
       {
@@ -1992,7 +2002,7 @@ static bool video_shader_write_referenced_preset(
       const struct video_shader *shader,
       const char *path_to_save)
 {
-   size_t i;
+   size_t i, config_dir_len;
    char *buf;
    char *config_dir;
    char *path_to_ref;
@@ -2026,6 +2036,7 @@ static bool video_shader_write_referenced_preset(
 
    fill_pathname_application_special(config_dir, DIR_MAX_LENGTH,
          APPLICATION_SPECIAL_DIRECTORY_CONFIG);
+   config_dir_len = strlen(config_dir);
 
    if (!*shader->loaded_preset_path)
    {
@@ -2075,7 +2086,7 @@ static bool video_shader_write_referenced_preset(
    }
 
    if (      string_is_equal(path_to_ref, path_to_save_conformed)
-         || !strncmp(config_dir, path_to_ref, strlen(config_dir)))
+         || !strncmp(config_dir, path_to_ref, config_dir_len))
    {
       if (ref_conf->references)
       {
@@ -2206,6 +2217,15 @@ static bool video_shader_write_referenced_preset(
          {
 #ifdef DEBUG
             RARCH_WARN("[Shaders] Pass %u mipmap", i);
+#endif
+            continue_saving_ref = false;
+         }
+
+         if (continue_saving_ref
+               && pass->use_simulated_res != root_pass->use_simulated_res)
+         {
+#ifdef DEBUG
+            RARCH_WARN("[Shaders] Pass %u use_simulated_res", i);
 #endif
             continue_saving_ref = false;
          }
@@ -2590,94 +2610,82 @@ static bool video_shader_override_values(config_file_t *override_conf,
    return return_val;
 }
 
-static bool video_shader_combine_shaders(
-      struct video_shader *combined_shader,
-      struct video_shader *first_shader,
-      struct video_shader *second_shader)
+/* Appends second's passes, LUTs and parameters to first, in place.
+ * Parameters come from the two resolved lists: a value the second
+ * preset sets wins, and a parameter owned by a pass past the limit
+ * is left out with its pass. */
+static void video_shader_append_shader(struct video_shader *first,
+      const struct video_shader *second)
 {
-   size_t i, j;
+   unsigned i, j;
+   unsigned base = first->passes;
+   unsigned kept = 0;
 
-   for (i = 0; i < first_shader->passes && i < GFX_MAX_SHADERS; i++)
-   {
-      combined_shader->pass[i] = first_shader->pass[i];
-      combined_shader->passes += 1;
-   }
-   for (i = 0;
-        i < second_shader->passes && first_shader->passes + i < GFX_MAX_SHADERS;
-        i++)
-   {
-      combined_shader->pass[first_shader->passes + i] = second_shader->pass[i];
-      combined_shader->passes += 1;
-   }
+   if (base < GFX_MAX_SHADERS)
+      kept = MIN(second->passes, GFX_MAX_SHADERS - base);
 
-   combined_shader->hdr_mode = combined_shader->passes == first_shader->passes
-      ? first_shader->hdr_mode :
-      (combined_shader->passes == first_shader->passes + second_shader->passes
-         ? second_shader->hdr_mode : 0);
+   for (i = 0; i < kept; i++)
+      first->pass[base + i] = second->pass[i];
+   first->passes = base + kept;
 
-   for (i = 0; i < first_shader->luts && i < GFX_MAX_TEXTURES; i++)
+   /* The second preset's first pass now reads the first preset's
+    * output, not the core's frame. */
+   if (kept)
    {
-      strlcpy(combined_shader->lut[i].id,
-               first_shader->lut[i].id,
-               sizeof(combined_shader->lut[i].id));
-      strlcpy(combined_shader->lut[i].path,
-               first_shader->lut[i].path,
-               sizeof(combined_shader->lut[i].path));
-      combined_shader->luts += 1;
+      first->pass[base].use_simulated_res = false;
+      first->hdr_mode = (kept == second->passes) ? second->hdr_mode : 0;
    }
 
-   for (i = 0; i < second_shader->luts; i++)
+   for (i = 0; i < second->luts; i++)
    {
-      bool b_name_in_list = false;
-      if (combined_shader->luts >= GFX_MAX_TEXTURES)
+      bool found = false;
+      if (first->luts >= GFX_MAX_TEXTURES)
          break;
-      for (j = 0; j < combined_shader->luts; j++)
+      for (j = 0; j < first->luts; j++)
       {
-         if (strncmp(second_shader->lut[i].id, combined_shader->lut[j].id, 64) == 0)
+         if (!strncmp(second->lut[i].id, first->lut[j].id,
+                  sizeof(first->lut[j].id)))
          {
-            b_name_in_list = true;
+            found = true;
             break;
          }
       }
-      if (!b_name_in_list)
-      {
-         strlcpy(combined_shader->lut[combined_shader->luts].id,
-                  second_shader->lut[i].id,
-                  sizeof(combined_shader->lut[combined_shader->luts].id));
-         strlcpy(combined_shader->lut[combined_shader->luts].path,
-                  second_shader->lut[i].path,
-                  sizeof(combined_shader->lut[combined_shader->luts].path));
-         combined_shader->luts += 1;
-      }
+      if (!found)
+         first->lut[first->luts++] = second->lut[i];
    }
 
-   video_shader_resolve_parameters(combined_shader);
-
-   /* Step through the parameters in the shader and see if the parameter is in either of the shaders */
-   for (i = 0; i < combined_shader->num_parameters; i++)
+   for (i = 0; i < second->num_parameters; i++)
    {
-      struct video_shader_parameter *param;
+      const struct video_shader_parameter *src = &second->parameters[i];
+      struct video_shader_parameter *dst       = NULL;
 
-      /* Check the original shader */
-      param = video_shader_parse_find_parameter(
-               first_shader->parameters,
-               first_shader->num_parameters,
-               combined_shader->parameters[i].id);
-      if (param)
-         video_shader_param_set(&combined_shader->parameters[i],
-               video_shader_param_get(param));
+      if (src->pass < 0 || (unsigned)src->pass >= kept)
+         continue;
 
-      /* Check the shader to append */
-      param = video_shader_parse_find_parameter(
-               second_shader->parameters,
-               second_shader->num_parameters,
-               combined_shader->parameters[i].id);
-      if (param)
-         video_shader_param_set(&combined_shader->parameters[i],
-               video_shader_param_get(param));
+      for (j = 0; j < first->num_parameters; j++)
+      {
+         if (string_is_equal(first->parameters[j].id, src->id))
+         {
+            dst = &first->parameters[j];
+            break;
+         }
+      }
+
+      if (!dst)
+      {
+         if (first->num_parameters >= GFX_MAX_PARAMETERS)
+            continue;
+         dst          = &first->parameters[first->num_parameters++];
+         dst->pass    = src->pass + (int)base;
+         dst->minimum = src->minimum;
+         dst->initial = src->initial;
+         dst->maximum = src->maximum;
+         dst->step    = src->step;
+         strlcpy(dst->id,   src->id,   sizeof(dst->id));
+         strlcpy(dst->desc, src->desc, sizeof(dst->desc));
+      }
+      video_shader_param_set(dst, video_shader_param_get(src));
    }
-
-   return true;
 }
 
 /**
@@ -2898,6 +2906,16 @@ end:
    config_file_free(conf);
    config_file_free(root_conf);
    free(path_to_ref);
+
+   if (ret)
+   {
+      const settings_t *settings = config_get_ptr();
+      unsigned w = settings->uints.video_shader_simulated_input_resolution_width;
+      unsigned h = settings->uints.video_shader_simulated_input_resolution_height;
+      shader->sim_source_dims    = 0;
+      if (settings->bools.video_shader_simulated_input_resolution && w && h)
+         shader->sim_source_dims = VIDEO_SCALE_PACK(w, h);
+   }
 
    return ret;
 }
@@ -4036,27 +4054,20 @@ bool video_shader_combine_preset_and_apply(
    char combined_preset_name[NAME_MAX_LENGTH];
    const char *preset_ext                = video_shader_get_preset_extension(type);
    struct video_shader *shader_to_append;
-   struct video_shader *combined_shader;
+   struct video_shader *combined;
    size_t _len;
 
-   if (!preset_ext || !preset_path || !temp_dir)
+   if (!preset_ext || !preset_path || !temp_dir || !menu_shader)
       return false;
 
    shader_to_append = (struct video_shader*) calloc(1, sizeof(*shader_to_append));
-   combined_shader  = (struct video_shader*) calloc(1, sizeof(*combined_shader));
-
-   if (!shader_to_append || !combined_shader)
-   {
-      free(shader_to_append);
-      free(combined_shader);
+   if (!shader_to_append)
       return false;
-   }
 
    combined_preset_path = (char*)malloc(PATH_MAX_LENGTH);
    if (!combined_preset_path)
    {
       free(shader_to_append);
-      free(combined_shader);
       return false;
    }
 
@@ -4066,14 +4077,22 @@ bool video_shader_combine_preset_and_apply(
 
    video_shader_load_preset_into_shader(preset_path, shader_to_append);
 
+   /* Combined into whichever comes first. The menu's struct is filled
+    * again from the driver or from the written preset right after. */
    if (prepend)
-      video_shader_combine_shaders(combined_shader, shader_to_append, menu_shader);
+   {
+      video_shader_append_shader(shader_to_append, menu_shader);
+      combined = shader_to_append;
+   }
    else
-      video_shader_combine_shaders(combined_shader, menu_shader, shader_to_append);
+   {
+      video_shader_append_shader(menu_shader, shader_to_append);
+      combined = menu_shader;
+   }
 
    /* We save to the always changing retroarch.slangp, retroarch.glsp...
       then load it so that it is similar to Apply Preset */
-   video_shader_write_preset(combined_preset_path, combined_shader, false);
+   video_shader_write_preset(combined_preset_path, combined, false);
 
 #ifdef HAVE_MENU
    ret = menu_shader_manager_set_preset(menu_shader, type, combined_preset_path, true);
@@ -4082,7 +4101,6 @@ bool video_shader_combine_preset_and_apply(
 #endif
 
    free(shader_to_append);
-   free(combined_shader);
    free(combined_preset_path);
 
    return ret;
@@ -4121,14 +4139,13 @@ bool video_shader_apply_shader(
    char msg[NAME_MAX_LENGTH];
    video_driver_state_t *video_st = video_state_get_ptr();
    runloop_state_t *runloop_st    = runloop_state_get_ptr();
-   const char      *core_name     = runloop_st->system.info.library_name;
    const char      *preset_file   = NULL;
 #ifdef HAVE_MENU
    struct video_shader *shader    = menu_shader_get();
 #endif
 
-   /* Disallow loading shaders when no core is loaded */
-   if (!core_name || !*core_name)
+   /* Fullscreen media can use the live video driver without a core. */
+   if (!video_st->current_video || !video_st->data)
       return false;
 
    if (preset_path && *preset_path)
@@ -4136,48 +4153,35 @@ bool video_shader_apply_shader(
             settings->paths.directory_video_shader);
 
    /* ---- Deferred (per-frame) path ----
-    * Skip when threaded video is active: the tick runs on the main
-    * thread but gl3_frame() runs on the video thread, so they would
-    * race on the filter_chain pointer.
+    * The passes are built one per frame on the thread the driver runs
+    * on - the video thread under threaded video, through the wrapper -
+    * while the chain on screen stays up.
     * Disabled on Android: untested on mobile GPU drivers.
     * Can be disabled at runtime via video_shader_deferred_loading. */
    if (  video_st->current_video
       && video_st->current_video->shader_load_begin
       && video_st->current_video->shader_load_step
-      && !video_st->threaded
       && settings->bools.video_shader_deferred_loading
       && preset_path && *preset_path)
    {
       shader_load_deferred_t *d = &video_st->shader_deferred;
 
-      /* Cancel any in-progress deferred load */
-      if (d->state == SHADER_LOAD_COMPILING)
-      {
-         /* Let the driver clean up the partial chain.
-          * Set current_pass past total and state to FAILED so
-          * step() skips compilation and goes to cleanup. */
-         if (d->driver_data
-               && video_st->current_video->shader_load_step)
-         {
-            d->current_pass = d->total_passes;
-            d->state        = SHADER_LOAD_FAILED;
-            video_st->current_video->shader_load_step(
-                  video_st->data, d);
-         }
-         d->state       = SHADER_LOAD_IDLE;
-         d->driver_data = NULL;
-         task_notify_fire(&d->done, d->preset_path,
-               "Replaced by another shader load.");
-      }
+      if (     retro_atomic_load_acquire_int(&d->busy)
+            || d->state == SHADER_LOAD_COMPILING)
+         video_driver_shader_deferred_cancel("Replaced by another shader load.");
 
-      d->type         = (unsigned)type;
-      d->current_pass = 0;
+      d->type            = (unsigned)type;
+      d->current_pass    = 0;
+      d->step_any_thread = false;
       strlcpy(d->preset_path, preset_path, sizeof(d->preset_path));
 
+      if (!video_st->threaded)
+         video_driver_shader_deferred_take(d, true);
       if (video_st->current_video->shader_load_begin(
                video_st->data, d))
       {
          d->state = SHADER_LOAD_COMPILING;
+         video_driver_shader_deferred_start(d);
 
          /* Store the runtime preset path early so hotkey
           * cycling and auto-preset logic see it immediately */
@@ -4346,8 +4350,9 @@ const char *video_shader_get_current_shader_preset(void)
    if (video_shader_delay && !runloop_st->shader_delay_timer.timer_end)
       return NULL;
 
-   /* Disallow loading auto-shaders when no core is loaded */
-   if (!core_name || !*core_name)
+   /* Explicit presets also serve built-in media without a content core. */
+   if ((!core_name || !*core_name) && !*video_st->cli_shader_path
+         && !*runloop_st->runtime_shader_preset_path)
       return NULL;
 
    if (*runloop_st->runtime_shader_preset_path)
@@ -4370,7 +4375,7 @@ const char *video_shader_get_current_shader_preset(void)
                sizeof(runloop_st->runtime_shader_preset_path));
       else
       {
-         if (auto_shaders_enable) /* sets runtime_shader_preset_path */
+         if (auto_shaders_enable && core_name && *core_name)
          {
             if (video_shader_load_auto_shader_preset(
                      settings->paths.directory_video_shader,

@@ -238,6 +238,43 @@ static void test_init_deinit_cycles(void)
    }
 }
 
+static bool shown(const char *msg)
+{
+   size_t i;
+   dispgfx_widget_t *p_dispwidget = dispwidget_get_ptr();
+
+   for (i = 0; i < p_dispwidget->current_msgs_size; i++)
+      if (     p_dispwidget->current_msgs[i]
+            && p_dispwidget->current_msgs[i]->msg
+            && !strcmp(p_dispwidget->current_msgs[i]->msg, msg))
+         return true;
+   return false;
+}
+
+/* A message queued but not shown yet when the video driver goes. */
+static void test_queued_across_reinit(void)
+{
+   gfx_widgets_deinit(false);
+   if (!widgets_up())
+      return;
+   push("queued, persisting", NULL, 0);
+   gfx_widgets_deinit(true);
+   if (!widgets_up())
+      return;
+   pump(1);
+   CHECK(shown("queued, persisting"),
+         "a queued message was lost in a reinit that keeps the widgets");
+
+   push("queued, not persisting", NULL, 0);
+   gfx_widgets_deinit(false);
+   if (!widgets_up())
+      return;
+   pump(1);
+   CHECK(!shown("queued, not persisting"),
+         "a queued message outlived widgets that do not persist");
+   gfx_widgets_deinit(false);
+}
+
 /* An icon draw carries its size to the display driver as one packed
  * word. Asymmetric dimensions, so a transposition cannot pass. */
 extern unsigned stub_draw_dims;
@@ -317,6 +354,110 @@ static void test_worker_deinit(void)
    video_state_get_ptr()->thread_wrapper_active = false;
 }
 
+/* The worker animates the widgets by the time the frame carries, which
+ * video_driver_frame() read for it, and reads no clock of its own */
+extern retro_time_t stub_widgets_anim_time;
+extern unsigned stub_clock_reads;
+
+static void test_worker_frame_time(void)
+{
+   static video_frame_info_t frame;
+
+   video_state_get_ptr()->thread_wrapper_active = true;
+   CHECK(widgets_up(), "worker widgets initialize");
+   memset(&frame, 0, sizeof(frame));
+   frame.dims                = VIDEO_SCALE_PACK(960, 540);
+   frame.widget_scale_factor = 1.0f;
+   frame.widget_dir_assets   = "/tmp/nonexistent-assets";
+   frame.widget_path_font    = "";
+   frame.menu_ticker_speed   = 1.0f;
+   frame.frame_time          = 123456789;
+   stub_widgets_anim_time    = 0;
+   stub_clock_reads          = 0;
+   gfx_widgets_worker_step(&frame, "", 0);
+   CHECK(stub_widgets_anim_time == frame.frame_time,
+         "the worker animates by the frame's time");
+   CHECK(stub_clock_reads == 0, "the worker step reads no clock");
+   gfx_widgets_deinit(false);
+   video_state_get_ptr()->thread_wrapper_active = false;
+}
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+extern bool stub_win32_modal_active;
+
+static void test_modal_scale(void)
+{
+   static video_frame_info_t frame;
+   dispgfx_widget_t *widgets = dispwidget_get_ptr();
+
+   video_state_get_ptr()->thread_wrapper_active = true;
+   CHECK(widgets_up(), "modal widgets initialize");
+   memset(&frame, 0, sizeof(frame));
+   frame.dims                = VIDEO_SCALE_PACK(960, 540);
+   frame.widget_scale_factor = 1.0f;
+   frame.widget_dir_assets   = "/tmp/nonexistent-assets";
+   frame.widget_path_font    = "";
+   frame.menu_ticker_speed   = 1.0f;
+   stub_win32_modal_active   = true;
+   gfx_widgets_worker_step(&frame, "", 0);
+   CHECK(widgets->last_scale_factor == 1.0f,
+         "first modal frame initializes its scale");
+
+   frame.dims                = VIDEO_SCALE_PACK(1280, 720);
+   frame.widget_scale_factor = 1.5f;
+   gfx_widgets_worker_step(&frame, "", 0);
+   CHECK(widgets->last_video_dims == frame.dims,
+         "modal layout follows the window dimensions");
+   CHECK(widgets->last_scale_factor == 1.0f,
+         "modal resize preserves the initialized scale");
+
+   stub_win32_modal_active = false;
+   gfx_widgets_worker_step(&frame, "", 0);
+   CHECK(widgets->last_scale_factor == 1.5f,
+         "modal release applies the final scale");
+   gfx_widgets_deinit(false);
+   video_state_get_ptr()->thread_wrapper_active = false;
+}
+#endif
+
+extern int stub_media_startup_token;
+extern unsigned stub_widget_flushes;
+
+static void test_media_startup(void)
+{
+   unsigned before;
+   CHECK(widgets_up(), "startup widgets initialize");
+   before = stub_widget_flushes;
+   stub_media_startup_token = 2;
+   pump(1);
+   stub_media_startup_token = 3;
+   pump(1);
+   CHECK(stub_widget_flushes == before, "startup widgets remain hidden");
+   stub_media_startup_token = 0;
+   pump(1);
+   CHECK(stub_widget_flushes > before, "widgets resume after startup");
+   gfx_widgets_deinit(false);
+}
+
+static void test_layout_dims(void)
+{
+   const float crt = 4.0f / 3.0f;
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(2560, 240), crt)
+         == VIDEO_SCALE_PACK(320, 240), "a super resolution lays out at 4:3");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(1920, 224), crt)
+         == VIDEO_SCALE_PACK(299, 224), "whatever its line count");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(2560, 480), crt)
+         == VIDEO_SCALE_PACK(640, 480), "or an interlaced one");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(256, 224), crt)
+         == VIDEO_SCALE_PACK(256, 224), "a native mode is left alone");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(384, 224), crt)
+         == VIDEO_SCALE_PACK(384, 224), "a wide native mode too");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(1920, 1080), crt)
+         == VIDEO_SCALE_PACK(1920, 1080), "a 16:9 panel is left alone");
+   CHECK(gfx_widgets_layout_dims(VIDEO_SCALE_PACK(2560, 240), 0.0f)
+         == VIDEO_SCALE_PACK(2560, 240), "no aspect, no change");
+}
+
 int main(void)
 {
    task_queue_init(false, NULL);
@@ -324,8 +465,15 @@ int main(void)
    test_titles();
    test_queue_overflow();
    test_init_deinit_cycles();
+   test_queued_across_reinit();
    test_icon_draw_size();
    test_worker_deinit();
+   test_worker_frame_time();
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   test_modal_scale();
+#endif
+   test_media_startup();
+   test_layout_dims();
 
    printf("pushes=%d frames=%d\n", pushes, iterations);
 

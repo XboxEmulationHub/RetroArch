@@ -54,8 +54,12 @@
 #include "../../tasks/tasks_internal.h"
 #include "../input_driver.h"
 #include "../common/sony_pad_output.h"
+#include "../common/input_ignore_devices.h"
+#include "../common/win_pad_ident.h"
+#include "../common/hid_sjoy_output.h"
 #include "../common/output_writer.h"
 #include "../common/sony_pad_motion.h"
+#include <features/features_cpu.h>
 #include "../../verbosity.h"
 
 /* ------------------------------------------------------------------ */
@@ -148,9 +152,10 @@ typedef struct winraw_joypad_joypad_data
    uint16_t            num_hats;
    USAGE               btn_usage_min;
 
-   int16_t             axes[RAWINPUT_MAX_AXES];        /* 16 bytes */
-   uint8_t             hats[RAWINPUT_MAX_HATS];        /*  4 bytes */
-   bool                buttons[RAWINPUT_MAX_BUTTONS];  /* 128 bytes */
+   /* the buttons, the hats' four directions and the axes as the reads
+    * answer them: lent to the frontend's readers between two polls
+    * where the reports are parsed in the poll, nothing copied */
+   input_pad_view_t    view;
 
    /* --- Cold fields (accessed only at device add/remove) ---------- */
    PHIDP_PREPARSED_DATA preparsed;   /* HID preparsed data (opaque blob) */
@@ -174,11 +179,23 @@ typedef struct winraw_joypad_joypad_data
    /* Which of XInput's pads this is, or -1 for one read from raw
     * input. See winraw_joypad_xinput_rescan(). */
    int8_t              xuser;
+   /* A DualShock 4's or DualSense's Bluetooth address, read from either
+    * link; 0 for any other pad */
+   uint64_t            link_addr;
    uint8_t             motion_model; /* enum sony_pad_model, or none    */
    uint8_t             motion_on;    /* bit 0 accelerometer, 1 gyroscope */
    bool                motion_seen;  /* a report has had them            */
    sony_pad_motion_t   motion;
 } winraw_joypad_joypad_data_t;
+
+#define WINRAW_BUTTON(pad, i)        BIT256_GET((pad)->view.buttons, (i))
+#define WINRAW_SET_BUTTON(pad, i, on) do { if (on) \
+   BIT256_SET((pad)->view.buttons, (i)); \
+   else BIT256_CLEAR((pad)->view.buttons, (i)); } while (0)
+/* hat @h's four bits: up, down, left, right from the low one */
+#define WINRAW_HAT(pad, h)  (((pad)->view.hats >> ((h) * 4)) & 0xf)
+#define WINRAW_SET_HAT(pad, h, bits) ((pad)->view.hats = (uint16_t)( \
+   ((pad)->view.hats & ~(0xf << ((h) * 4))) | (((bits) & 0xf) << ((h) * 4))))
 
 /* ------------------------------------------------------------------ */
 /* Static globals                                                      */
@@ -186,6 +203,11 @@ typedef struct winraw_joypad_joypad_data
 
 /* TODO/FIXME - static globals */
 static winraw_joypad_joypad_data_t winraw_joypad_pads[MAX_USERS];
+/* A pad's other link - its cable, while it is on Bluetooth too - not
+ * read while the first is there, and the pad's when it goes */
+static HANDLE winraw_joypad_twin[MAX_USERS];
+/* the slot the next pad added takes: a twin taking over */
+static int winraw_joypad_slot_wanted = -1;
 /* the motion sensors a core has asked of each port (bit 0 the
  * accelerometer, 1 the gyroscope): kept while pads come and go */
 static uint8_t winraw_joypad_motion_want[MAX_USERS];
@@ -193,10 +215,8 @@ static unsigned winraw_joypad_pad_count          = 0;
 static HWND     winraw_joypad_msg_window         = NULL;
 static bool     winraw_joypad_initialised        = false;
 
-/* Read by the poll (see the note above winraw_joypad_joypad_poll()):
- * whether it is, the thread the window was then made on, and whether
- * making it failed. */
-static bool     winraw_joypad_by_poll            = false;
+/* The thread the window was made on (see the note above
+ * winraw_joypad_poll_window_up()), and whether making it failed. */
 static DWORD    winraw_joypad_window_tid         = 0;
 static bool     winraw_joypad_window_failed      = false;
 /* Polls since the window's own messages were last looked for. */
@@ -223,7 +243,6 @@ static unsigned long winraw_joypad_reports_taken;
 static unsigned long winraw_joypad_reports_parsed;
 
 /* winraw_input.c */
-extern bool winraw_raw_input_polled(void);
 extern void winraw_queue_read(void);
 extern void winraw_queue_claim_thread(bool claim);
 
@@ -397,6 +416,21 @@ typedef DWORD (WINAPI *winraw_xinput_set_state_t)(DWORD, winraw_xinput_vibration
 
 /* a device to write to: a Sony pad open for writing, with what its
  * reports are to look like, or one of XInput's pads */
+/* A DualShock 3 on Sony's own driver, sixaxis.sys, or on DsHidMini in
+ * its mode that stands in for it, sends no input reports: its state is
+ * feature report 0, asked for. The thread asks every few milliseconds
+ * and hands the newest to the poll through three buffers; the pad's
+ * lights and motors are that driver's commands, in output report 0.
+ * A DualShock 3 is tried this way until its reports come anyway, or
+ * the first ask fails - Windows' own HID driver, which has not started
+ * the pad, has no report 0. */
+#define WINRAW_SIXAXIS_LEN      64
+#define WINRAW_SIXAXIS_EVERY_US 4000
+#define WINRAW_SIXAXIS_TRYING   0
+#define WINRAW_SIXAXIS_READING  1
+#define WINRAW_SIXAXIS_DONE     2
+#define WINRAW_SIXAXIS_FRESH    4
+
 typedef struct
 {
    bool     xinput;     /* an XInput pad; the rest is a Sony pad's    */
@@ -406,6 +440,13 @@ typedef struct
    bool     bluetooth;
    bool     v2;         /* DualSense: the newer way of the motors     */
    USHORT   report_len; /* the length Windows wants of a write        */
+   /* a DualShock 3, read through feature report 0 */
+   bool     sixaxis;
+   uint8_t  sixaxis_state;   /* WINRAW_SIXAXIS_*                      */
+   USHORT   feature_len;
+   /* a PlayStation adapter's port, its report placed by Windows */
+   PHIDP_PREPARSED_DATA sjoy_pp;
+   hid_sjoy_output_t sjoy;
 } winraw_joypad_out_dev_t;
 
 /* "close what you hold", in a pad's inbox */
@@ -428,10 +469,21 @@ typedef struct
     * report, loaded by the thread to tell which of XInput's pads this
     * is. */
    retro_atomic_int_t buttons;
+   /* a DualShock 3's feature reports: the thread writes one buffer
+    * and the poll reads another, swapping with the one in between,
+    * WINRAW_SIXAXIS_FRESH set while it is newer than the poll's */
+   uint8_t feat[3][WINRAW_SIXAXIS_LEN];
+   retro_atomic_int_t feat_middle;
+   int feat_write;      /* the thread's */
+   int feat_read;       /* the poll's   */
+   /* its input reports came after all, said by the poll */
+   retro_atomic_int_t raw_seen;
    /* the driver's own: a device was handed over for this pad; and it
-    * is an XInput pad, whose buttons are to be published */
+    * is an XInput pad, whose buttons are to be published; and a
+    * DualShock 3 that may be read through its feature report */
    bool present;
    bool xinput;
+   bool sixaxis;
    int  player_asked;   /* the player last stored for the thread     */
    /* the thread's own */
    winraw_joypad_out_dev_t *dev;
@@ -450,6 +502,11 @@ static winraw_xinput_set_state_t winraw_xinput_set_state;
 static int                       winraw_xinput_taken[WINRAW_XINPUT_PADS];
 /* the thread: input/common/output_writer.h's */
 static input_output_writer_t *winraw_joypad_out_writer;
+/* the driver's: DualShock 3s that may be read through their feature
+ * report, looked at by the poll while there are any */
+static unsigned winraw_joypad_sixaxis_count;
+/* the thread's: when the next feature reports are asked for */
+static retro_time_t winraw_joypad_sixaxis_due;
 /* counted for the log; the thread's while it runs */
 static unsigned long       winraw_joypad_out_writes;
 
@@ -565,19 +622,140 @@ static bool winraw_xinput_write(unsigned slot, winraw_joypad_out_dev_t *dev,
    return false;
 }
 
+/* One request to the device, given up after a while: the length
+ * moved, or -1. */
+static int winraw_joypad_out_io(HANDLE handle, DWORD ioctl,
+      uint8_t *buf, DWORD len)
+{
+   OVERLAPPED ov;
+   DWORD moved = 0;
+   BOOL ok     = FALSE;
+
+   memset(&ov, 0, sizeof(ov));
+   if (!(ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL)))
+      return -1;
+   ok = ioctl
+      ? DeviceIoControl(handle, ioctl, buf, len, buf, len, &moved, &ov)
+      : WriteFile(handle, buf, len, &moved, &ov);
+   if (!ok && GetLastError() == ERROR_IO_PENDING)
+   {
+      if (WaitForSingleObject(ov.hEvent, WINRAW_JOYPAD_OUT_TIMEOUT_MS)
+            != WAIT_OBJECT_0)
+         CancelIo(handle);
+      ok = GetOverlappedResult(handle, &ov, &moved, TRUE);
+   }
+   CloseHandle(ov.hEvent);
+   return ok ? (int)moved : -1;
+}
+
+/* IOCTL_HID_GET_FEATURE: HidD_GetFeature's, on a handle opened for
+ * overlapped requests, which HidD_GetFeature is not made for */
+#define WINRAW_IOCTL_HID_GET_FEATURE 0x000B0192
+
+/* The thread's: the pad's state, asked for, handed to the poll. */
+static void winraw_joypad_sixaxis_read(winraw_joypad_out_t *out,
+      winraw_joypad_out_dev_t *dev, unsigned slot)
+{
+   int old;
+   uint8_t *buf = out->feat[out->feat_write];
+
+   if (retro_atomic_load_acquire_int(&out->raw_seen))
+   {
+      dev->sixaxis_state = WINRAW_SIXAXIS_DONE;
+      RARCH_LOG("[RawInput Joypad] The DualShock 3 in slot %u sends its"
+            " reports: read as any controller.\n", slot);
+      return;
+   }
+   memset(buf, 0, dev->feature_len);
+   if (winraw_joypad_out_io(dev->handle, WINRAW_IOCTL_HID_GET_FEATURE,
+            buf, dev->feature_len) < 0 || buf[0] != 0)
+   {
+      if (dev->sixaxis_state == WINRAW_SIXAXIS_TRYING)
+      {
+         dev->sixaxis_state = WINRAW_SIXAXIS_DONE;
+         RARCH_LOG("[RawInput Joypad] The DualShock 3 in slot %u has no"
+               " state to ask for: its driver is not Sony's.\n", slot);
+      }
+      return;
+   }
+   if (dev->sixaxis_state == WINRAW_SIXAXIS_TRYING)
+   {
+      dev->sixaxis_state = WINRAW_SIXAXIS_READING;
+      RARCH_LOG("[RawInput Joypad] The DualShock 3 in slot %u is on Sony's"
+            " driver, or one standing in for it: its state is asked for"
+            " every %u ms.\n", slot, WINRAW_SIXAXIS_EVERY_US / 1000);
+   }
+   old = retro_atomic_exchange_int(&out->feat_middle,
+         out->feat_write | WINRAW_SIXAXIS_FRESH);
+   out->feat_write = old & 3;
+}
+
+/* That driver's command in output report 0: 1 the lights, 2 the
+ * motors. */
+static bool winraw_joypad_sixaxis_write(const winraw_joypad_out_dev_t *dev,
+      uint8_t command, const uint8_t *args, size_t n)
+{
+   uint8_t buf[WINRAW_SIXAXIS_LEN];
+   DWORD len = dev->report_len >= 9 && dev->report_len <= sizeof(buf)
+      ? dev->report_len : 49;
+
+   memset(buf, 0, sizeof(buf));
+   buf[1] = command;
+   memcpy(buf + 5, args, n);
+   return winraw_joypad_out_io(dev->handle, 0, buf, len) >= 0;
+}
+
+/* The motors, from 0 to 255 the large one and on or off the small;
+ * and the lights: the player's from 1, or all out for none. */
+static bool winraw_joypad_sixaxis_out(const winraw_joypad_out_dev_t *dev,
+      int want, int sent, int player, int sent_player)
+{
+   bool ok = true;
+   if (want != sent)
+   {
+      uint8_t motors[4];
+      motors[0] = 0xff;   /* how long the small one runs: until told */
+      motors[1] = (((unsigned)want >> 16) & 0xFFFF) ? 1 : 0;
+      motors[2] = 0xff;
+      motors[3] = (uint8_t)(((unsigned)want & 0xFFFF) >> 8);
+      ok = winraw_joypad_sixaxis_write(dev, 2, motors, sizeof(motors));
+   }
+   if (player && player != sent_player)
+   {
+      /* LED 4 first: 0 off, 1 on */
+      uint8_t lights[4] = { 0, 0, 0, 0 };
+      if (player > 0)
+         lights[3 - ((player - 1) % 4)] = 1;
+      ok = winraw_joypad_sixaxis_write(dev, 1, lights, sizeof(lights)) && ok;
+   }
+   return ok;
+}
+
 static bool winraw_joypad_out_write(const winraw_joypad_out_dev_t *dev,
       int want, int player)
 {
    uint8_t buf[1024];
-   OVERLAPPED ov;
-   DWORD written = 0;
    bool ok       = false;
-   size_t report = sony_pad_output_report(buf, sizeof(buf),
-         (enum sony_pad_model)dev->model, dev->bluetooth, dev->v2,
-         (uint8_t)(((unsigned)want & 0xFFFF) >> 8),
-         (uint8_t)((((unsigned)want >> 16) & 0xFFFF) >> 8),
-         player);
-   size_t len    = report;
+   size_t report = 0;
+   size_t len;
+
+   if (dev->sjoy_pp)
+   {
+      if (     dev->report_len <= sizeof(buf)
+            && hid_sjoy_output_report(&dev->sjoy, dev->sjoy_pp, buf,
+               dev->report_len,
+               (uint8_t)(((unsigned)want & 0xFFFF) >> 8),
+               (uint8_t)((((unsigned)want >> 16) & 0xFFFF) >> 8),
+               HidP_SetUsageValue, HidP_SetUsageValueArray))
+         report = dev->report_len;
+   }
+   else
+      report = sony_pad_output_report(buf, sizeof(buf),
+            (enum sony_pad_model)dev->model, dev->bluetooth, dev->v2,
+            (uint8_t)(((unsigned)want & 0xFFFF) >> 8),
+            (uint8_t)((((unsigned)want >> 16) & 0xFFFF) >> 8),
+            player);
+   len = report;
 
    if (!report)
       return false;
@@ -591,21 +769,7 @@ static bool winraw_joypad_out_write(const winraw_joypad_out_dev_t *dev,
     * up after a while and not waited on for as long as Windows
     * would: the other pads' writes, and the driver stopping, wait
     * behind it. */
-   memset(&ov, 0, sizeof(ov));
-   ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-   if (ov.hEvent)
-   {
-      if (WriteFile(dev->handle, buf, (DWORD)len, &written, &ov))
-         ok = true;
-      else if (GetLastError() == ERROR_IO_PENDING)
-      {
-         if (WaitForSingleObject(ov.hEvent, WINRAW_JOYPAD_OUT_TIMEOUT_MS)
-               != WAIT_OBJECT_0)
-            CancelIo(dev->handle);
-         ok = GetOverlappedResult(dev->handle, &ov, &written, TRUE) != 0;
-      }
-      CloseHandle(ov.hEvent);
-   }
+   ok = winraw_joypad_out_io(dev->handle, 0, buf, (DWORD)len) >= 0;
    if (ok)
       return true;
    /* some links take an output report only as a control request, and
@@ -621,6 +785,8 @@ static void winraw_joypad_out_dev_free(winraw_joypad_out_dev_t *dev)
       return;
    if (!dev->xinput)
       CloseHandle(dev->handle);
+   if (dev->sjoy_pp)
+      HidD_FreePreparsedData(dev->sjoy_pp);
    free(dev);
 }
 
@@ -641,6 +807,12 @@ static void winraw_joypad_out_drop(winraw_joypad_out_t *out)
             if (out->dev->xuser >= 0)
                winraw_xinput_taken[out->dev->xuser] = -1;
          }
+      }
+      else if (out->dev->sixaxis)
+      {
+         /* sent only to one that was on Sony's driver */
+         if (out->sent)
+            winraw_joypad_sixaxis_out(out->dev, 0, out->sent, 0, 0);
       }
       else if (out->sent)
          winraw_joypad_out_write(out->dev, 0, out->sent_player);
@@ -672,7 +844,26 @@ static void winraw_joypad_out_run(void *unused, bool quit)
             out->dev = (winraw_joypad_out_dev_t*)msg;
       }
 
-      if (out->dev && !quit)
+      if (out->dev && out->dev->sixaxis && !quit)
+      {
+         int want   = retro_atomic_load_acquire_int(&out->want);
+         int player = retro_atomic_load_acquire_int(&out->player);
+         if (     out->dev->sixaxis_state != WINRAW_SIXAXIS_DONE
+               && cpu_features_get_time_usec() >= winraw_joypad_sixaxis_due)
+            winraw_joypad_sixaxis_read(out, out->dev, i);
+         /* written only to a pad that is Sony's driver's */
+         if (     out->dev->sixaxis_state == WINRAW_SIXAXIS_READING
+               && (want != out->sent || (player && player != out->sent_player)))
+         {
+            if (winraw_joypad_sixaxis_out(out->dev, want, out->sent,
+                     player, out->sent_player))
+               winraw_joypad_out_writes++;
+            out->sent        = want;
+            if (player)
+               out->sent_player = player;
+         }
+      }
+      else if (out->dev && !quit)
       {
          int want   = retro_atomic_load_acquire_int(&out->want);
          int player = retro_atomic_load_acquire_int(&out->player);
@@ -710,6 +901,28 @@ static void winraw_joypad_out_run(void *unused, bool quit)
       if (quit)
          winraw_joypad_out_drop(out);
    }
+   if (winraw_joypad_sixaxis_due <= cpu_features_get_time_usec())
+      winraw_joypad_sixaxis_due = cpu_features_get_time_usec()
+         + WINRAW_SIXAXIS_EVERY_US;
+}
+
+/* The thread's, before it waits: how long until the next feature
+ * reports are asked for, while a DualShock 3 is read that way. */
+static int winraw_joypad_out_timeout(void *unused)
+{
+   unsigned i;
+   retro_time_t now;
+   (void)unused;
+   for (i = 0; i < MAX_USERS; i++)
+      if (     winraw_joypad_out[i].dev && winraw_joypad_out[i].dev->sixaxis
+            && winraw_joypad_out[i].dev->sixaxis_state
+               != WINRAW_SIXAXIS_DONE)
+         break;
+   if (i == MAX_USERS)
+      return -1;
+   now = cpu_features_get_time_usec();
+   return winraw_joypad_sixaxis_due > now
+      ? (int)((winraw_joypad_sixaxis_due - now + 999) / 1000) : 0;
 }
 
 /* A pad has gone, or its slot is to hold another: the thread is told
@@ -721,8 +934,11 @@ static void winraw_joypad_out_close(unsigned slot)
 
    if (!out->present)
       return;
+   if (out->sixaxis)
+      winraw_joypad_sixaxis_count--;
    out->present = false;
    out->xinput  = false;
+   out->sixaxis = false;
    old = retro_atomic_exchange_ptr(&out->inbox, WINRAW_JOYPAD_OUT_CLOSE);
    /* a device handed over and never taken is still the driver's */
    if (old && old != WINRAW_JOYPAD_OUT_CLOSE)
@@ -737,15 +953,16 @@ static void winraw_joypad_out_close(unsigned slot)
 static bool winraw_joypad_out_start(void)
 {
    if (!winraw_joypad_out_writer)
-      winraw_joypad_out_writer = input_output_writer_new(
-            winraw_joypad_out_run, NULL);
+      winraw_joypad_out_writer = input_output_writer_new_timed(
+            winraw_joypad_out_run, winraw_joypad_out_timeout, NULL);
    return winraw_joypad_out_writer != NULL;
 }
 
 /* A pad has arrived: if it is one there is a rumble report for, its
  * device is opened for writing and handed to the thread. */
 static void winraw_joypad_out_open(unsigned slot,
-      uint16_t vid, uint16_t pid, const char *path, USHORT report_len)
+      uint16_t vid, uint16_t pid, const char *path, USHORT report_len,
+      USHORT feature_len)
 {
    void *old;
    winraw_joypad_out_dev_t *dev;
@@ -753,10 +970,14 @@ static void winraw_joypad_out_open(unsigned slot,
    enum sony_pad_model model = sony_pad_model(vid, pid);
    /* Windows marks the HID device of a pad it drives through XInput
     * with "IG_" in its path */
-   bool xinput               = path
-      && (strstr(path, "IG_") || strstr(path, "ig_"));
+   bool xinput               = win_pad_path_is_xinput(path);
+   /* a DualShock 3 with a feature report the size of its state */
+   bool sixaxis              = vid == 0x054C && pid == 0x0268
+      && feature_len >= 49 && feature_len <= WINRAW_SIXAXIS_LEN;
+   bool sjoy                 = hid_sjoy_rumbles(vid, pid);
 
-   if ((model == SONY_PAD_NONE && !xinput) || !path || !*path)
+   if (     (model == SONY_PAD_NONE && !xinput && !sixaxis && !sjoy)
+         || !path || !*path)
       return;
    if (!(dev = (winraw_joypad_out_dev_t*)calloc(1, sizeof(*dev))))
       return;
@@ -780,11 +1001,26 @@ static void winraw_joypad_out_open(unsigned slot,
          free(dev);
          return;
       }
-      dev->model      = (uint8_t)model;
-      dev->report_len = report_len;
-      dev->bluetooth  =
-            strstr(path, "00001124-0000-1000-8000-00805f9b34fb") != NULL
-         || strstr(path, "00001124-0000-1000-8000-00805F9B34FB") != NULL;
+      dev->model       = (uint8_t)model;
+      dev->report_len  = report_len;
+      dev->sixaxis     = sixaxis;
+      dev->feature_len = feature_len;
+      if (sjoy)
+      {
+         HIDP_CAPS caps;
+         if (     !HidD_GetPreparsedData(dev->handle, &dev->sjoy_pp)
+               || HidP_GetCaps(dev->sjoy_pp, &caps) != HIDP_STATUS_SUCCESS
+               || !hid_sjoy_output_setup(&dev->sjoy, dev->sjoy_pp,
+                  caps.NumberOutputValueCaps, HidP_GetValueCaps))
+         {
+            RARCH_LOG("[RawInput Joypad] Rumble: the adapter in slot %u"
+                  " (%04X:%04X) has no rumble report (%u bytes out).\n",
+                  slot, vid, pid, (unsigned)report_len);
+            winraw_joypad_out_dev_free(dev);
+            return;
+         }
+      }
+      dev->bluetooth  = win_pad_path_is_bluetooth(path);
    }
 
    if (!xinput && model == SONY_PAD_DUALSENSE)
@@ -812,6 +1048,14 @@ static void winraw_joypad_out_open(unsigned slot,
       RARCH_LOG("[RawInput Joypad] Rumble: the controller in slot %u is an"
             " XInput pad; it is rumbled through XInput, from the driver's"
             " own thread.\n", slot);
+   else if (sixaxis)
+      RARCH_LOG("[RawInput Joypad] The controller in slot %u is a DualShock"
+            " 3: its state is asked for if its reports do not come.\n",
+            slot);
+   else if (sjoy)
+      RARCH_LOG("[RawInput Joypad] Rumble: the controller in slot %u is on"
+            " a PlayStation adapter (%04X:%04X); it is written to from the"
+            " driver's own thread.\n", slot, vid, pid);
    else
       RARCH_LOG("[RawInput Joypad] Rumble: the controller in slot %u is a %s"
             " over %s; it is written to from the driver's own thread.\n", slot,
@@ -824,11 +1068,22 @@ static void winraw_joypad_out_open(unsigned slot,
     * still the driver's to close. */
    retro_atomic_store_release_int(&out->want, 0);
    retro_atomic_store_release_int(&out->buttons, 0);
+   retro_atomic_store_release_int(&out->raw_seen, 0);
+   if (sixaxis)
+   {
+      /* a report the last pad here left is not this one's */
+      if (retro_atomic_load_acquire_int(&out->feat_middle)
+            & WINRAW_SIXAXIS_FRESH)
+         out->feat_read = retro_atomic_exchange_int(&out->feat_middle,
+               out->feat_read) & 3;
+      winraw_joypad_sixaxis_count++;
+   }
    old = retro_atomic_exchange_ptr(&out->inbox, dev);
    if (old && old != WINRAW_JOYPAD_OUT_CLOSE)
       winraw_joypad_out_dev_free((winraw_joypad_out_dev_t*)old);
    out->present = true;
    out->xinput  = xinput;
+   out->sixaxis = sixaxis;
    input_output_writer_wake(winraw_joypad_out_writer);
 }
 
@@ -872,8 +1127,10 @@ static void winraw_joypad_out_stop(void)
          winraw_joypad_out_dev_free((winraw_joypad_out_dev_t*)old);
       out->present = false;
       out->xinput  = false;
+      out->sixaxis = false;
       retro_atomic_store_release_int(&out->want, 0);
    }
+   winraw_joypad_sixaxis_count = 0;
    /* the thread has ended: what was its own is put away */
    if (winraw_xinput_dll)
       FreeLibrary(winraw_xinput_dll);
@@ -946,11 +1203,6 @@ static bool                      winraw_joypad_xinput_own;
 static HMODULE                   winraw_joypad_xi_dll;
 static winraw_xinput_get_state_t winraw_joypad_xi_get_state;
 
-static bool winraw_joypad_path_is_xinput(const char *path)
-{
-   return path && (strstr(path, "IG_") || strstr(path, "ig_"));
-}
-
 /* pad_count is the highest connected slot + 1: left to grow, stale
  * slots would look in use to autoconfig during a reconnect. */
 static void winraw_joypad_recount(void)
@@ -991,18 +1243,18 @@ static void winraw_joypad_xinput_fill(winraw_joypad_joypad_data_t *pad,
    unsigned i;
 
    for (i = 0; i < 10; i++)
-      pad->buttons[i] = (st->buttons & bits[i]) != 0;
-   pad->hats[0] = (uint8_t)(
+      WINRAW_SET_BUTTON(pad, i, (st->buttons & bits[i]) != 0);
+   WINRAW_SET_HAT(pad, 0,
            ((st->buttons & 0x0001) ? (1 << 0) : 0)
          | ((st->buttons & 0x0002) ? (1 << 1) : 0)
          | ((st->buttons & 0x0004) ? (1 << 2) : 0)
          | ((st->buttons & 0x0008) ? (1 << 3) : 0));
-   pad->axes[0] = st->lx == -32768 ? -32767 : st->lx;
-   pad->axes[1] = st->ly == -32768 ? -32767 : st->ly;
-   pad->axes[2] = st->rx == -32768 ? -32767 : st->rx;
-   pad->axes[3] = st->ry == -32768 ? -32767 : st->ry;
-   pad->axes[4] = (int16_t)(st->left_trigger  * 32767 / 255);
-   pad->axes[5] = (int16_t)(st->right_trigger * 32767 / 255);
+   pad->view.axes[0] = st->lx == -32768 ? -32767 : st->lx;
+   pad->view.axes[1] = st->ly == -32768 ? -32767 : st->ly;
+   pad->view.axes[2] = st->rx == -32768 ? -32767 : st->rx;
+   pad->view.axes[3] = st->ry == -32768 ? -32767 : st->ry;
+   pad->view.axes[4] = (int16_t)(st->left_trigger  * 32767 / 255);
+   pad->view.axes[5] = (int16_t)(st->right_trigger * 32767 / 255);
 }
 
 /* XInput's four pads are looked at: one that has come is given a
@@ -1104,6 +1356,8 @@ static bool winraw_joypad_handle_alive(HANDLE hDevice)
 static bool winraw_joypad_add_device(HANDLE hDevice)
 {
    int slot;
+   unsigned t;
+   uint64_t link_addr;
    char device_path[512];
    RID_DEVICE_INFO dev_info;
    UINT name_size                   = 0;
@@ -1116,6 +1370,9 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    /* Already tracked? */
    if (winraw_joypad_find_pad(hDevice) >= 0)
       return true;
+   for (t = 0; t < MAX_USERS; t++)
+      if (winraw_joypad_twin[t] == hDevice)
+         return true;
 
    /* Get device info to check it is a HID gamepad/joystick */
    dev_info.cbSize = sizeof(dev_info);
@@ -1133,6 +1390,11 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
        && dev_info.hid.usUsage != HID_USAGE_GENERIC_GAMEPAD)
       return false;
 
+   /* Another program reads it and stands in for it (Steam Input) */
+   if (input_device_ignored((uint16_t)dev_info.hid.dwVendorId,
+            (uint16_t)dev_info.hid.dwProductId))
+      return false;
+
    /* The device path, which says which physical controller this is. */
    device_path[0] = '\0';
    GetRawInputDeviceInfoA(hDevice, RIDI_DEVICENAME, NULL, &name_size);
@@ -1145,12 +1407,33 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
 
    /* XInput's to read, not raw input's: XInput's pads are looked at
     * again, this one among them. */
-   if (     winraw_joypad_xinput_own
-         && winraw_joypad_path_is_xinput(device_path))
+   if (win_pad_owner(winraw_joypad_xinput_own
+            ? WIN_PAD_DRV_WINRAW_XINPUT : WIN_PAD_DRV_WINRAW,
+            device_path, true, false) == WIN_PAD_VIEW_XINPUT)
    {
       winraw_joypad_xinput_rescan();
       return false;
    }
+
+   /* The other link of a pad already here - its cable plugged in while
+    * it is on Bluetooth - is the same pad, in the same port */
+   link_addr = win_pad_sony_addr(device_path,
+         (uint16_t)dev_info.hid.dwVendorId,
+         (uint16_t)dev_info.hid.dwProductId);
+   if (link_addr)
+      for (t = 0; t < MAX_USERS; t++)
+         if (     winraw_joypad_pads[t].connected
+               && winraw_joypad_pads[t].link_addr == link_addr
+               && !winraw_joypad_twin[t])
+         {
+            winraw_joypad_twin[t] = hDevice;
+            RARCH_LOG("[RawInput Joypad] \"%s\" in slot %u has a second"
+                  " link (%s); it stays one pad.\n",
+                  winraw_joypad_pads[t].name, t,
+                  win_pad_path_is_bluetooth(device_path)
+                  ? "Bluetooth" : "USB");
+            return true;
+         }
 
    /* ---- Handle reconnection race condition ----
     * Windows can send GIDC_ARRIVAL for a newly-assigned handle *before*
@@ -1209,7 +1492,13 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
          }
       }
 
-      slot = (reuse_slot >= 0) ? reuse_slot : winraw_joypad_find_free_slot();
+      if (reuse_slot >= 0)
+         slot = reuse_slot;
+      else if (   winraw_joypad_slot_wanted >= 0
+               && !winraw_joypad_pads[winraw_joypad_slot_wanted].connected)
+         slot = winraw_joypad_slot_wanted;
+      else
+         slot = winraw_joypad_find_free_slot();
    }
    if (slot < 0)
    {
@@ -1225,7 +1514,8 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    pad->pid     = (uint16_t)dev_info.hid.dwProductId;
 
    strlcpy(pad->path, device_path, sizeof(pad->path));
-   pad->xuser = -1;
+   pad->xuser     = -1;
+   pad->link_addr = link_addr;
 
    /* --- Open the device path for the product string --- */
    if (device_path[0])
@@ -1384,28 +1674,41 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    /* a pad there is a rumble report for is opened for writing */
    winraw_joypad_out_close((unsigned)slot);
    winraw_joypad_out_open((unsigned)slot, pad->vid, pad->pid, pad->path,
-         pad->caps.OutputReportByteLength);
+         pad->caps.OutputReportByteLength,
+         pad->caps.FeatureReportByteLength);
 
    return true;
 }
 
 static void winraw_joypad_remove_device(HANDLE hDevice)
 {
+   HANDLE twin;
    int slot = winraw_joypad_find_pad(hDevice);
    if (slot < 0)
    {
+      unsigned t;
+      for (t = 0; t < MAX_USERS; t++)
+         if (winraw_joypad_twin[t] == hDevice)
+         {
+            winraw_joypad_twin[t] = NULL;
+            return;
+         }
       /* not one of raw input's pads: it may have been XInput's */
       winraw_joypad_xinput_rescan();
       return;
    }
 
+   twin                     = winraw_joypad_twin[slot];
+   winraw_joypad_twin[slot] = NULL;
    {
       winraw_joypad_joypad_data_t *pad = &winraw_joypad_pads[slot];
 
       RARCH_LOG("[RawInput Joypad] Device removed from slot %d: \"%s\".\n",
             slot, pad->name);
 
-      input_autoconfigure_disconnect((unsigned)slot, pad->name);
+      /* its other link carries on in its port: no disconnect */
+      if (!twin)
+         input_autoconfigure_disconnect((unsigned)slot, pad->name);
       winraw_joypad_out_close((unsigned)slot);
 
       if (pad->btn_caps)
@@ -1420,6 +1723,12 @@ static void winraw_joypad_remove_device(HANDLE hDevice)
       winraw_joypad_held[slot].count = 0;
    }
 
+   if (twin)
+   {
+      winraw_joypad_slot_wanted = slot;
+      winraw_joypad_add_device(twin);
+      winraw_joypad_slot_wanted = -1;
+   }
    winraw_joypad_recount();
 }
 
@@ -1440,9 +1749,67 @@ static void winraw_joypad_out_publish_buttons(
    if (slot >= MAX_USERS || !winraw_joypad_out[slot].xinput)
       return;
    for (b = 0; b < 10 && b < pad->num_buttons; b++)
-      if (pad->buttons[b])
+      if (WINRAW_BUTTON(pad, b))
          mask |= 1 << b;
    retro_atomic_store_release_int(&winraw_joypad_out[slot].buttons, mask);
+}
+
+/* Before the thread starts: each pad's three buffers, the poll's 0,
+ * the thread's 1, 2 in between, and so they stay, swapped round. */
+static void winraw_joypad_sixaxis_init(void)
+{
+   unsigned i;
+   for (i = 0; i < MAX_USERS; i++)
+   {
+      winraw_joypad_out[i].feat_read  = 0;
+      winraw_joypad_out[i].feat_write = 1;
+      retro_atomic_int_init(&winraw_joypad_out[i].feat_middle, 2);
+      retro_atomic_int_init(&winraw_joypad_out[i].raw_seen, 0);
+   }
+   winraw_joypad_sixaxis_count = 0;
+}
+
+/* A DualShock 3's state from its feature report: report 0, then its
+ * input report as the pad sends it - buttons from byte 2, the sticks
+ * from byte 6 - laid out as its own HID description lays it out, the
+ * buttons 1 to 19 and the sticks X, Y, Z and Rz, so a profile for the
+ * pad on its USB description binds it. */
+static void winraw_joypad_parse_sixaxis(winraw_joypad_joypad_data_t *pad,
+      const uint8_t *feature)
+{
+   unsigned i;
+   const uint8_t *r = feature + 1;
+   uint32_t b       = r[2] | ((uint32_t)r[3] << 8) | ((uint32_t)r[4] << 16);
+
+   pad->num_buttons = 19;
+   pad->num_axes    = 6;
+   pad->num_hats    = 0;
+   for (i = 0; i < 19; i++)
+      WINRAW_SET_BUTTON(pad, i, (b >> i) & 1);
+   pad->view.axes[0] = winraw_joypad_scale_axis(r[6], 0, 255);
+   pad->view.axes[1] = winraw_joypad_scale_axis(r[7], 0, 255);
+   pad->view.axes[2] = winraw_joypad_scale_axis(r[8], 0, 255);
+   pad->view.axes[5] = winraw_joypad_scale_axis(r[9], 0, 255);
+   winraw_joypad_reports_parsed++;
+}
+
+/* The poll's: each DualShock 3's newest feature report, once. */
+static void winraw_joypad_sixaxis_take(void)
+{
+   unsigned slot;
+   for (slot = 0; slot < MAX_USERS; slot++)
+   {
+      winraw_joypad_out_t *out = &winraw_joypad_out[slot];
+      if (     out->sixaxis
+            && (retro_atomic_load_acquire_int(&out->feat_middle)
+               & WINRAW_SIXAXIS_FRESH))
+      {
+         out->feat_read = retro_atomic_exchange_int(&out->feat_middle,
+               out->feat_read) & 3;
+         winraw_joypad_parse_sixaxis(&winraw_joypad_pads[slot],
+               out->feat[out->feat_read]);
+      }
+   }
 }
 
 static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
@@ -1457,12 +1824,19 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
       return;
 
    winraw_joypad_reports_parsed++;
+   {
+      /* a DualShock 3 sending its reports is read from them */
+      unsigned slot = (unsigned)(pad - winraw_joypad_pads);
+      if (slot < MAX_USERS && winraw_joypad_out[slot].sixaxis)
+         retro_atomic_store_release_int(&winraw_joypad_out[slot].raw_seen, 1);
+   }
    num_buttons = pad->num_buttons;
 
    /* --- Buttons --- */
-   /* Clear only the buttons this device actually has, not the full 128 */
+   /* Those past the device's own are never set: all thirty-two bytes
+    * are one clear */
    if (num_buttons > 0)
-      memset(pad->buttons, 0, num_buttons * sizeof(pad->buttons[0]));
+      BIT256_CLEAR_ALL(pad->view.buttons);
 
    /* Hats are cleared for the same reason as buttons: a hat whose
     * usage is absent from this report must read as centred rather
@@ -1473,7 +1847,7 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
     * and zeroing them would fight sticks that legitimately rest
     * off-centre. */
    if (pad->num_hats > 0)
-      memset(pad->hats, 0, pad->num_hats * sizeof(pad->hats[0]));
+      pad->view.hats = 0;
 
    usage_count = (ULONG)num_buttons;
    if (usage_count > RAWINPUT_MAX_BUTTONS)
@@ -1492,7 +1866,7 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
       {
          unsigned btn_index = usages[i] - btn_min;
          if (btn_index < num_buttons)
-            pad->buttons[btn_index] = true;
+            BIT256_SET(pad->view.buttons, btn_index);
       }
    }
 
@@ -1546,10 +1920,11 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
          if (is_hat)
          {
             if ((unsigned)slot_idx < max_hats)
-               pad->hats[slot_idx] = winraw_joypad_hat_value_to_bitmask(
+               WINRAW_SET_HAT(pad, slot_idx,
+                     winraw_joypad_hat_value_to_bitmask(
                      (LONG)value,
                      pad->val_caps[i].LogicalMin,
-                     pad->val_caps[i].LogicalMax);
+                     pad->val_caps[i].LogicalMax));
          }
          else
          {
@@ -1558,7 +1933,7 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
                LONG signed_value = (pad->val_caps[i].LogicalMin < 0)
                   ? winraw_joypad_sign_extend(value, pad->val_caps[i].BitSize)
                   : (LONG)value;
-               pad->axes[slot_idx] = winraw_joypad_scale_axis(
+               pad->view.axes[slot_idx] = winraw_joypad_scale_axis(
                      signed_value,
                      pad->val_caps[i].LogicalMin,
                      pad->val_caps[i].LogicalMax);
@@ -1854,28 +2229,16 @@ static void *winraw_joypad_joypad_init(void *data)
 {
    memset(winraw_joypad_pads, 0, sizeof(winraw_joypad_pads));
    memset(winraw_joypad_held, 0, sizeof(winraw_joypad_held));
+   memset(winraw_joypad_twin, 0, sizeof(winraw_joypad_twin));
+   winraw_joypad_sixaxis_init();
    winraw_joypad_pad_count      = 0;
    winraw_joypad_reports_taken  = 0;
    winraw_joypad_reports_parsed = 0;
 
-   /* Read by the poll: the window is made by the first poll, so that
-    * it is the polling thread's. This runs on whichever thread starts
-    * the input driver - the video thread, under threaded video. */
-   winraw_joypad_by_poll       = winraw_raw_input_polled();
+   /* The window is made by the first poll, so that it is the polling
+    * thread's. This runs on whichever thread starts the input driver -
+    * the video thread, under threaded video. */
    winraw_joypad_window_failed = false;
-
-   if (!winraw_joypad_by_poll)
-   {
-      if (!winraw_joypad_create_msg_window())
-         return NULL;
-
-      if (!winraw_joypad_register_devices())
-      {
-         DestroyWindow(winraw_joypad_msg_window);
-         winraw_joypad_msg_window = NULL;
-         return NULL;
-      }
-   }
 
 #if defined(HAVE_DINPUT) || defined(HAVE_WINRAWINPUT)
    winraw_joypad_xinput_own = input_config_get_winraw_xinput_enable();
@@ -1920,6 +2283,7 @@ static void winraw_joypad_joypad_destroy(void)
 
    memset(winraw_joypad_pads, 0, sizeof(winraw_joypad_pads));
    memset(winraw_joypad_held, 0, sizeof(winraw_joypad_held));
+   memset(winraw_joypad_twin, 0, sizeof(winraw_joypad_twin));
    winraw_joypad_pad_count = 0;
 
    if (winraw_joypad_xi_dll)
@@ -1930,27 +2294,24 @@ static void winraw_joypad_joypad_destroy(void)
 
    if (winraw_joypad_msg_window)
    {
-      /* A window is destroyed by the thread that made it. Read by the
-       * poll, that is the polling thread - and this can be another:
-       * a controller plugged in restarts the driver from the main
-       * window's thread. The window is then asked to close, and goes
-       * when its own thread next pumps. */
-      if (     winraw_joypad_by_poll
-            && GetCurrentThreadId() != winraw_joypad_window_tid)
+      /* A window is destroyed by the thread that made it, the polling
+       * thread - and this can be another: a controller plugged in
+       * restarts the driver from the main window's thread. The window
+       * is then asked to close, and goes when its own thread next
+       * pumps. */
+      if (GetCurrentThreadId() != winraw_joypad_window_tid)
          PostMessageA(winraw_joypad_msg_window, WM_CLOSE, 0, 0);
       else
          DestroyWindow(winraw_joypad_msg_window);
-      if (winraw_joypad_by_poll)
-         winraw_queue_claim_thread(false);
+      winraw_queue_claim_thread(false);
       winraw_joypad_msg_window = NULL;
    }
 
    winraw_joypad_initialised = false;
 
-   if (winraw_joypad_by_poll)
-      RARCH_DBG("[RawInput Joypad] Read by the poll: %lu reports read in bulk,"
-            " %lu parsed.\n",
-            winraw_joypad_reports_taken, winraw_joypad_reports_parsed);
+   RARCH_DBG("[RawInput Joypad] Read by the poll: %lu reports read in bulk,"
+         " %lu parsed.\n",
+         winraw_joypad_reports_taken, winraw_joypad_reports_parsed);
    RARCH_LOG("[RawInput Joypad] Destroyed.\n");
 }
 
@@ -1977,13 +2338,13 @@ static int32_t winraw_joypad_joypad_button(unsigned port, uint16_t joykey)
       switch (hat_dir)
       {
          case HAT_UP_MASK:
-            return (pad->hats[hat_index] & (1 << 0)) ? 1 : 0;
+            return (WINRAW_HAT(pad, hat_index) & (1 << 0)) ? 1 : 0;
          case HAT_DOWN_MASK:
-            return (pad->hats[hat_index] & (1 << 1)) ? 1 : 0;
+            return (WINRAW_HAT(pad, hat_index) & (1 << 1)) ? 1 : 0;
          case HAT_LEFT_MASK:
-            return (pad->hats[hat_index] & (1 << 2)) ? 1 : 0;
+            return (WINRAW_HAT(pad, hat_index) & (1 << 2)) ? 1 : 0;
          case HAT_RIGHT_MASK:
-            return (pad->hats[hat_index] & (1 << 3)) ? 1 : 0;
+            return (WINRAW_HAT(pad, hat_index) & (1 << 3)) ? 1 : 0;
          default:
             break;
       }
@@ -1991,15 +2352,23 @@ static int32_t winraw_joypad_joypad_button(unsigned port, uint16_t joykey)
    }
 
    if (joykey < pad->num_buttons)
-      return pad->buttons[joykey] ? 1 : 0;
+      return WINRAW_BUTTON(pad, joykey) ? 1 : 0;
 
    return 0;
+}
+
+/* Lent: the reports are read in the poll, the only place a pad's state
+ * changes. */
+static const input_pad_view_t *winraw_joypad_joypad_view(unsigned port)
+{
+   if (port >= MAX_USERS)
+      return NULL;
+   return &winraw_joypad_pads[port].view;
 }
 
 static void winraw_joypad_joypad_get_buttons(unsigned port,
    input_bits_t *state)
 {
-   unsigned i;
    const winraw_joypad_joypad_data_t *pad;
 
    if (port >= MAX_USERS)
@@ -2015,12 +2384,7 @@ static void winraw_joypad_joypad_get_buttons(unsigned port,
       return;
    }
 
-   BIT256_CLEAR_ALL_PTR(state);
-   for (i = 0; i < pad->num_buttons && i < RAWINPUT_MAX_BUTTONS; i++)
-   {
-      if (pad->buttons[i])
-         BIT256_SET_PTR(state, i);
-   }
+   *state = pad->view.buttons;
 }
 
 static int16_t winraw_joypad_joypad_axis(unsigned port, uint32_t joyaxis)
@@ -2054,7 +2418,7 @@ static int16_t winraw_joypad_joypad_axis(unsigned port, uint32_t joyaxis)
    if (axis < 0 || (unsigned)axis >= pad->num_axes)
       return 0;
 
-   val = pad->axes[axis];
+   val = pad->view.axes[axis];
 
    if (is_neg && val > 0)
       return 0;
@@ -2114,7 +2478,7 @@ static int16_t winraw_joypad_joypad_state(
             unsigned hat_index = GET_HAT(key);
             if (hat_index < pad->num_hats)
             {
-               uint8_t hv = pad->hats[hat_index];
+               uint8_t hv = (uint8_t)WINRAW_HAT(pad, hat_index);
                switch (hat_dir)
                {
                   case HAT_UP_MASK:    if (hv & (1 << 0)) ret |= (1 << i); break;
@@ -2125,7 +2489,7 @@ static int16_t winraw_joypad_joypad_state(
                }
             }
          }
-         else if (key < pad->num_buttons && pad->buttons[key])
+         else if (key < pad->num_buttons && WINRAW_BUTTON(pad, key))
             ret |= (1 << i);
 
          /* If button matched, skip axis check for this bind */
@@ -2144,7 +2508,7 @@ static int16_t winraw_joypad_joypad_state(
             axis = AXIS_NEG_GET(joyaxis);
             if (axis >= 0 && (unsigned)axis < pad->num_axes)
             {
-               val = pad->axes[axis];
+               val = pad->view.axes[axis];
                if (val < 0 && abs((int)val) > threshold)
                   ret |= (1 << i);
             }
@@ -2154,7 +2518,7 @@ static int16_t winraw_joypad_joypad_state(
             axis = AXIS_POS_GET(joyaxis);
             if (axis >= 0 && (unsigned)axis < pad->num_axes)
             {
-               val = pad->axes[axis];
+               val = pad->view.axes[axis];
                if (val > 0 && val > threshold)
                   ret |= (1 << i);
             }
@@ -2167,36 +2531,19 @@ static int16_t winraw_joypad_joypad_state(
 
 /* Read by the poll
  * ----------------
- * A controller's reports used to be taken wherever this driver's
- * window happened to be pumped. The window was made by init, on the
- * thread that starts the input driver; under threaded video that is
- * the video thread, so the PeekMessage() below, called from the main
- * thread, found nothing, and the reports were taken by the video
- * thread's pump: once per video frame, a PeekMessage() and a
- * GetRawInputData() apiece, and not at all while that thread waited
- * in a present. The poll then read whatever state that had left - a
- * stick or a button up to a frame old.
- *
- * Now, as for the keyboard and mouse (winraw_input.c, "Read by the
- * poll"), the window is made by the first poll, on the polling
- * thread, and the reports waiting are read in bulk when the poll
- * asks: the state is what the controller had sent at that moment, and
- * a frame's reports cost one call instead of two each - and one
- * parse, of the newest, instead of one each
- * (winraw_joypad_take_hid()). The read is
- * the keyboard and mouse driver's own - one read takes everything
- * waiting on the thread, and hands this driver its share through
- * winraw_joypad_take_hid() - so the two drivers make one read between
- * them. With another input driver this is the only reader.
+ * The window is made by the first poll, on the polling thread, and the
+ * reports waiting are read in bulk when the poll asks, by the keyboard
+ * and mouse driver's read (winraw_queue_read()): one read takes
+ * everything waiting on the thread and hands this driver its share
+ * through winraw_joypad_take_hid(), and only the newest report of each
+ * is parsed. With another input driver this is the only reader.
  *
  * Arrivals and removals stay messages. They come through the raw
- * input queue, which a range without WM_INPUT in it does not look at,
- * so the thread's pump - which leaves raw input alone - does not see
- * them, and they are taken here, every eighth poll. The range also
+ * input queue, which a range without WM_INPUT in it does not look at;
+ * the thread's pump takes them when it runs, and they are also looked
+ * for here, every eighth poll, for a thread no pump reaches. The range also
  * lets through a report that arrived since the read; the window
- * procedure takes that as it always did.
- *
- * RETROARCH_RAWINPUT_POLL=0 puts both drivers back as they were. */
+ * procedure takes that. */
 static bool winraw_joypad_poll_window_up(void)
 {
    if (!winraw_joypad_create_msg_window())
@@ -2215,14 +2562,11 @@ static bool winraw_joypad_poll_window_up(void)
    return true;
 }
 
-/* For winraw_input.c's answer to whether the input driver can be left
- * running across a video driver restart: this driver is kept or
- * restarted with it, and can stay when it is the joypad driver in use
- * and read by the poll - its window is then the polling thread's, and
- * it holds nothing of the video driver's. */
-bool winraw_joypad_survives_video(void)
+/* Kept across a video driver restart: its window is the polling
+ * thread's, and it holds nothing of the video driver's. */
+static bool winraw_joypad_survives_video(void)
 {
-   return winraw_joypad_initialised && winraw_joypad_by_poll;
+   return winraw_joypad_initialised;
 }
 
 /* "Controller Player Lights": each pad's lights show the port it is
@@ -2273,47 +2617,39 @@ static void winraw_joypad_joypad_poll(void)
 
    winraw_joypad_xinput_poll();
    winraw_joypad_player_lights();
+   if (winraw_joypad_sixaxis_count)
+      winraw_joypad_sixaxis_take();
 
-   if (winraw_joypad_by_poll)
+   if (     !winraw_joypad_msg_window
+         && !winraw_joypad_window_failed
+         && !winraw_joypad_poll_window_up())
    {
-      if (     !winraw_joypad_msg_window
-            && !winraw_joypad_window_failed
-            && !winraw_joypad_poll_window_up())
-      {
-         winraw_joypad_window_failed = true;
-         RARCH_ERR("[RawInput Joypad] Could not make the window to read through.\n");
-      }
-
-      winraw_queue_read();
-      /* the newest report of each controller, once */
-      winraw_joypad_parse_held();
-
-      /* Arrivals and removals: looked for every eighth poll, not
-       * every one. A controller plugged in is noticed at most seven
-       * polls later - some 60 ms at 120 polls a second - and seven
-       * polls in eight are a call shorter. The range has to have WM_INPUT in
-       * it for the raw input queue to be looked at at all, so the look
-       * can also hand over a report - and under Wine it hands over the
-       * keyboard's and the mouse's, whichever window is asked for,
-       * which is where their reports "taken as messages" came from
-       * with video not threaded. Either way the window procedures take
-       * what they are given. */
-      if (     winraw_joypad_msg_window
-            && ++winraw_joypad_polls_since_look >= 8)
-      {
-         winraw_joypad_polls_since_look = 0;
-         while (PeekMessageA(&msg, winraw_joypad_msg_window,
-                  WM_INPUT_DEVICE_CHANGE, WM_INPUT, PM_REMOVE))
-            DispatchMessageA(&msg);
-      }
-      return;
+      winraw_joypad_window_failed = true;
+      RARCH_ERR("[RawInput Joypad] Could not make the window to read through.\n");
    }
 
-   /* Drain all pending messages for our hidden window.
-    * TranslateMessage is omitted — we only handle WM_INPUT and
-    * WM_INPUT_DEVICE_CHANGE, neither of which needs key translation. */
-   while (PeekMessageA(&msg, winraw_joypad_msg_window, 0, 0, PM_REMOVE))
-      DispatchMessageA(&msg);
+   winraw_queue_read();
+   /* the newest report of each controller, once */
+   winraw_joypad_parse_held();
+
+   /* Arrivals and removals: looked for every eighth poll, not
+    * every one. A controller plugged in is noticed at most seven
+    * polls later - some 60 ms at 120 polls a second - and seven
+    * polls in eight are a call shorter. The range has to have WM_INPUT in
+    * it for the raw input queue to be looked at at all, so the look
+    * can also hand over a report - and under Wine it hands over the
+    * keyboard's and the mouse's, whichever window is asked for,
+    * which is where their reports "taken as messages" came from
+    * with video not threaded. Either way the window procedures take
+    * what they are given. */
+   if (     winraw_joypad_msg_window
+         && ++winraw_joypad_polls_since_look >= 8)
+   {
+      winraw_joypad_polls_since_look = 0;
+      while (PeekMessageA(&msg, winraw_joypad_msg_window,
+               WM_INPUT_DEVICE_CHANGE, WM_INPUT, PM_REMOVE))
+         DispatchMessageA(&msg);
+   }
 }
 
 static const char *winraw_joypad_joypad_name(unsigned port)
@@ -2414,4 +2750,9 @@ input_device_driver_t winraw_joypad = {
    winraw_joypad_joypad_get_sensor_input,
    winraw_joypad_joypad_name,
    "winraw_joypad",
+   NULL,                         /* get_bt_host  */
+   NULL,                         /* set_bt_host  */
+   winraw_joypad_survives_video,
+   NULL,                         /* set_player   */
+   winraw_joypad_joypad_view
 };

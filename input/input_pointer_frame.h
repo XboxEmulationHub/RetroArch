@@ -22,7 +22,9 @@
  * (samples/input/pointer_frame). It needs input_driver.h,
  * gfx/video_driver.h's viewport calls and <string.h> before it. */
 
-#define INPUT_TOUCHES_MAX 16
+/* Android's 16 slots on the main window and 16 fingers on the second
+ * display */
+#define INPUT_TOUCHES_MAX 32
 
 /* The pointing devices an input driver published at this poll, and
  * their places in the viewport, worked out the first time one is asked
@@ -37,29 +39,118 @@ static struct
    uint32_t touch_pos[INPUT_TOUCHES_MAX];      /* in the window; 0: none */
    uint32_t touch_confined_pos[INPUT_TOUCHES_MAX];
    uint32_t touch_screen_pos[INPUT_TOUCHES_MAX];
+#ifdef HAVE_VIDEO_WINDOWS
+   input_video_window_t window[MAX_USERS];  /* where in_window says */
+   input_video_window_t touch_window[INPUT_TOUCHES_MAX];
+#endif
    struct video_viewport vp;
+#ifdef HAVE_VIDEO_WINDOWS
+   uint16_t in_window;                /* a bit a device: in a screen's own */
+   uint32_t touch_in_window;
+#endif
    uint16_t have_confined;            /* a bit a device: done this poll */
    uint16_t have_viewport;
    uint32_t touch_viewport_pos[INPUT_TOUCHES_MAX];  /* -0x8000 outside */
-   uint16_t have_touch;               /* a bit a touch: done this poll */
-   uint16_t have_touch_viewport;
-   uint16_t touch_present;            /* a bit a touch: a contact is there */
-   uint16_t touch_down;               /* ... and is pressed */
+   uint32_t have_touch;               /* a bit a touch: done this poll */
+   uint32_t have_touch_viewport;
+   uint32_t touch_present;            /* a bit a touch: a contact is there */
+   uint32_t touch_down;               /* ... and is pressed */
    uint8_t  count;
    uint8_t  touch_count;
-   uint8_t  flags;                    /* enum input_pointers_flags */
+   uint16_t flags;                    /* enum input_pointers_flags */
    bool     vp_asked;
    bool     vp_ok;
 } input_pointers;
 
+#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+/* The includer's: the window the menu is up in, 0 for the main one;
+ * -1 while it is not up */
+static int input_pointer_menu_window(void);
+
+/* @count windows' bits that press nothing: while the menu is up, those
+ * of the screens' own windows it is not in */
+static uint32_t input_pointer_windows_muted(
+      const input_video_window_t *windows, unsigned count, uint32_t in)
+{
+   unsigned i;
+   uint32_t muted = 0;
+   int menu       = in ? input_pointer_menu_window() : -1;
+   if (menu < 0)
+      return 0;
+   for (i = 0; i < count; i++)
+      if (     (in & ((uint32_t)1 << i))
+            && windows[i].window != (unsigned)menu)
+         muted |= (uint32_t)1 << i;
+   return muted;
+}
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* @count windows kept, and a bit for each in a screen's own; NULL is
+ * the main window's. @windows may be @kept, lent to the driver and
+ * written there. */
+static uint32_t input_pointer_windows_set(input_video_window_t *kept,
+      const input_video_window_t *windows, unsigned count)
+{
+   unsigned i;
+   uint32_t in_window = 0;
+   if (!windows)
+      return 0;
+   if (windows != kept)
+      memcpy(kept, windows, count * sizeof(*windows));
+   for (i = 0; i < count; i++)
+      if (windows[i].window)
+         in_window |= (uint32_t)1 << i;
+   return in_window;
+}
+
+/* Of @in, the bits of @count windows closed or made again since: a
+ * generation never comes back, so what a driver still holds pressed in
+ * one stays let go */
+static uint32_t input_pointer_windows_gone(
+      const input_video_window_t *windows, unsigned count, uint32_t in)
+{
+   unsigned i;
+   uint32_t gone = 0;
+   for (i = 0; i < count; i++)
+      if (     (in & ((uint32_t)1 << i))
+            && !video_driver_window_live(windows[i].window,
+               windows[i].generation))
+         gone |= (uint32_t)1 << i;
+   return gone;
+}
+#endif
+
 static void input_pointer_frames_set(const input_pointer_frame_t *frames,
-      unsigned count, unsigned flags)
+      const input_video_window_t *windows, unsigned count, unsigned flags)
 {
    if (count > MAX_USERS)
       count = MAX_USERS;
-   memcpy(input_pointers.frame, frames, count * sizeof(*frames));
+   /* written in place by a driver the frames were lent to */
+   if (frames != input_pointers.frame)
+      memcpy(input_pointers.frame, frames, count * sizeof(*frames));
+#ifdef HAVE_VIDEO_WINDOWS
+   input_pointers.in_window     = (uint16_t)input_pointer_windows_set(
+         input_pointers.window, windows, count);
+   /* Nothing presses in a window gone, nor, while the menu is up, in a
+    * screen's own window it is not in */
+   {
+      unsigned i;
+      uint32_t muted = input_pointer_windows_gone(input_pointers.window,
+            count, input_pointers.in_window);
+#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+      muted |= input_pointer_windows_muted(input_pointers.window,
+            count, input_pointers.in_window);
+#endif
+      for (i = 0; muted; i++, muted >>= 1)
+         if (muted & 1)
+            input_pointers.frame[i].buttons = 0;
+   }
+#else
+   (void)windows;
+#endif
    input_pointers.count         = (uint8_t)count;
-   input_pointers.flags         = (uint8_t)flags;
+   input_pointers.flags         = (uint16_t)flags;
    input_pointers.have_confined = 0;
    input_pointers.have_viewport = 0;
    input_pointers.vp_asked      = false;
@@ -69,17 +160,32 @@ static void input_pointer_frames_set(const input_pointer_frame_t *frames,
  * three things. A place can hold a contact that has lifted - the last
  * place of a finger, a pen in the air - and a contact can be at 0,0,
  * the window's corner: neither is told by the position. */
-static void input_pointer_touches_set(const uint32_t *pos, unsigned count,
+static void input_pointer_touches_set(const uint32_t *pos,
+      const input_video_window_t *windows, unsigned count,
       unsigned present, unsigned down)
 {
-   unsigned all;
+   uint32_t all;
    if (count > INPUT_TOUCHES_MAX)
       count = INPUT_TOUCHES_MAX;
-   all = (1u << count) - 1;
-   memcpy(input_pointers.touch_pos, pos, count * sizeof(*pos));
+   all = (count < 32) ? (((uint32_t)1 << count) - 1) : 0xffffffffu;
+   /* written in place by a driver the places were lent to */
+   if (pos != input_pointers.touch_pos)
+      memcpy(input_pointers.touch_pos, pos, count * sizeof(*pos));
+#ifdef HAVE_VIDEO_WINDOWS
+   input_pointers.touch_in_window = input_pointer_windows_set(
+         input_pointers.touch_window, windows, count);
+   down &= ~input_pointer_windows_gone(input_pointers.touch_window, count,
+         input_pointers.touch_in_window);
+#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+   down &= ~input_pointer_windows_muted(input_pointers.touch_window, count,
+         input_pointers.touch_in_window);
+#endif
+#else
+   (void)windows;
+#endif
    input_pointers.touch_count   = (uint8_t)count;
-   input_pointers.touch_present = (uint16_t)(present & all);
-   input_pointers.touch_down    = (uint16_t)(down & present & all);
+   input_pointers.touch_present = (uint32_t)present & all;
+   input_pointers.touch_down    = (uint32_t)down & (uint32_t)present & all;
    input_pointers.have_touch    = 0;
    input_pointers.have_touch_viewport  = 0;
 }
@@ -88,9 +194,11 @@ static bool input_pointer_viewport(void)
 {
    if (!input_pointers.vp_asked)
    {
-      memset(&input_pointers.vp, 0, sizeof(input_pointers.vp));
-      input_pointers.vp_ok    = video_driver_get_viewport_info(&input_pointers.vp);
-      input_pointers.vp_asked = true;
+      input_pointers.vp.pos       = 0;
+      input_pointers.vp.dims      = 0;
+      input_pointers.vp.full_dims = 0;
+      input_pointers.vp_ok        = video_driver_get_viewport_info(&input_pointers.vp);
+      input_pointers.vp_asked     = true;
    }
    return input_pointers.vp_ok;
 }
@@ -109,20 +217,56 @@ static unsigned input_pointer_of_port(unsigned port, unsigned device)
    return (input_pointers.count == 1) ? 0 : port;
 }
 
-/* Device @i's place in the viewport and on the screen; false when there
- * is no viewport to place it in. */
+#ifdef HAVE_VIDEO_WINDOWS
+/* @pos in a screen's own window, through the layout it last published:
+ * off-screen once the window is gone, and nowhere on the main window's
+ * screen. False once it is gone, which under threaded video can be
+ * after the poll. */
+static bool input_pointer_window_place(const input_video_window_t *w,
+      uint32_t pos, bool confined, uint32_t *place, uint32_t *screen_pos)
+{
+   /* No place on the main window's screen; across its own while the
+    * overlay is drawn there */
+   *screen_pos = VIDEO_POS_PACK(-0x8000, -0x8000);
+   video_driver_window_overlay_point(w->window, w->generation,
+         VIDEO_POS_X(pos), VIDEO_POS_Y(pos), screen_pos);
+   if (video_driver_translate_window_point(w->window, w->generation,
+            VIDEO_POS_X(pos), VIDEO_POS_Y(pos), !confined, place))
+      return true;
+   *place      = VIDEO_POS_PACK(-0x8000, -0x8000);
+   return video_driver_window_live(w->window, w->generation);
+}
+#endif
+
+/* Device @i's place in the viewport, or its own window's, and on the
+ * screen; false when there is no viewport to place it in. */
 static bool input_pointer_place(unsigned i, bool confined,
       uint32_t *pos, uint32_t *screen_pos)
 {
    uint16_t bit   = (uint16_t)(1 << i);
    uint16_t *have = confined
       ? &input_pointers.have_confined : &input_pointers.have_viewport;
+#ifdef HAVE_VIDEO_WINDOWS
+   bool in_window = (input_pointers.in_window & bit) != 0;
+#else
+   bool in_window = false;
+#endif
 
-   if (!input_pointer_viewport())
+   if (!in_window && !input_pointer_viewport())
       return false;
    if (!(*have & bit))
    {
       uint32_t place = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+      if (in_window)
+      {
+         if (!input_pointer_window_place(&input_pointers.window[i],
+                  input_pointers.frame[i].pos, confined,
+                  &place, &input_pointers.screen_pos[i]))
+            input_pointers.frame[i].buttons = 0;
+      }
+      else
+#endif
       if (!video_driver_translate_coord_viewport(&input_pointers.vp,
                VIDEO_POS_X(input_pointers.frame[i].pos),
                VIDEO_POS_Y(input_pointers.frame[i].pos),
@@ -143,22 +287,38 @@ static bool input_pointer_place(unsigned i, bool confined,
    return true;
 }
 
-/* Touch @t's place in the viewport - held to its edges, or -0x8000
- * outside it - and on the screen; false when there is no viewport. */
+/* Touch @t's place in the viewport, or its own window's - held to its
+ * edges, or -0x8000 outside it - and on the screen; false when there is
+ * no viewport. */
 static bool input_touch_place(unsigned t, bool confined,
       uint32_t *pos, uint32_t *screen_pos)
 {
-   uint16_t bit   = (uint16_t)(1 << t);
-   uint16_t *have = confined
+   uint32_t bit   = (uint32_t)1 << t;
+   uint32_t *have = confined
       ? &input_pointers.have_touch : &input_pointers.have_touch_viewport;
    uint32_t *kept = confined
       ? &input_pointers.touch_confined_pos[t]
       : &input_pointers.touch_viewport_pos[t];
+#ifdef HAVE_VIDEO_WINDOWS
+   bool in_window = (input_pointers.touch_in_window & bit) != 0;
+#else
+   bool in_window = false;
+#endif
 
-   if (!input_pointer_viewport())
+   if (!in_window && !input_pointer_viewport())
       return false;
    if (!(*have & bit))
    {
+#ifdef HAVE_VIDEO_WINDOWS
+      if (in_window)
+      {
+         if (!input_pointer_window_place(&input_pointers.touch_window[t],
+                  input_pointers.touch_pos[t], confined,
+                  kept, &input_pointers.touch_screen_pos[t]))
+            input_pointers.touch_down &= ~bit;
+      }
+      else
+#endif
       if (!video_driver_translate_coord_viewport(&input_pointers.vp,
                VIDEO_POS_X(input_pointers.touch_pos[t]),
                VIDEO_POS_Y(input_pointers.touch_pos[t]),
@@ -173,6 +333,100 @@ static bool input_touch_place(unsigned t, bool confined,
    *screen_pos = input_pointers.touch_screen_pos[t];
    return true;
 }
+
+/* The on-screen pointer (RARCH_DEVICE_POINTER_SCREEN) is the second
+ * list's: the overlay is drawn across a screen's own window on a touch
+ * panel (VIDEO_WINDOW_UI_OVERLAY), whose touches the second list has */
+static bool input_pointer_screen_second(void)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   return video_driver_overlay_on_touch_screen();
+#else
+   return false;
+#endif
+}
+
+/* Whether touch @t is the second list's (@second) or the main one's:
+ * with WINDOWS_SECOND by its window; else the second is the touches in
+ * the window the overlay is drawn across, and every touch is the main
+ * list's. */
+static bool input_touch_in_list(unsigned t, bool second)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   if (input_pointers.flags & INPUT_POINTERS_WINDOWS_SECOND)
+      return ((input_pointers.touch_in_window >> t) & 1) == (second ? 1u : 0u);
+   if (second)
+   {
+      uint32_t at;
+      return ((input_pointers.touch_in_window >> t) & 1)
+         && video_driver_window_overlay_point(
+               input_pointers.touch_window[t].window,
+               input_pointers.touch_window[t].generation, 0, 0, &at);
+   }
+#else
+   (void)t;
+#endif
+   return !second;
+}
+
+/* The slot of index @idx of a list, present or not; -1 for none. */
+static int input_touch_slot(unsigned idx, bool second)
+{
+   unsigned t;
+   for (t = 0; t < input_pointers.touch_count; t++)
+   {
+      if (!input_touch_in_list(t, second))
+         continue;
+      if (!idx)
+         return (int)t;
+      idx--;
+   }
+   return -1;
+}
+
+/* Whether touch @t is inside what it is read against: the viewport or
+ * its window's screens, or (@screen) the main window. */
+static bool input_touch_inside(unsigned t, bool screen)
+{
+   uint32_t pos;
+   uint32_t screen_pos;
+   if (!input_touch_place(t, false, &pos, &screen_pos))
+      return false;
+   if (screen)
+      pos = screen_pos;
+   return VIDEO_POS_X(pos) != -0x8000 && VIDEO_POS_Y(pos) != -0x8000;
+}
+
+/* Device @i's place in the main window, as published; none for one in
+ * a screen's own window. */
+static uint32_t input_pointer_screen_place(unsigned i)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   if (input_pointers.in_window & (1 << i))
+      return VIDEO_POS_PACK(-0x8000, -0x8000);
+#endif
+   return input_pointers.frame[i].pos;
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* Device @i and the touches down, placed if in a screen's own window,
+ * before a press is read without a place: placing lets go of one
+ * whose window went since the poll. */
+static void input_pointer_place_windows(unsigned i, bool touches)
+{
+   uint32_t pos, screen_pos;
+   unsigned t;
+   if (     i < input_pointers.count
+         && (input_pointers.in_window & (1 << i))
+         && input_pointers.frame[i].buttons)
+      input_pointer_place(i, true, &pos, &screen_pos);
+   if (touches)
+      for (t = 0; t < input_pointers.touch_count; t++)
+         if (     input_pointers.touch_in_window & input_pointers.touch_down
+               & ((uint32_t)1 << t))
+            input_touch_place(t, true, &pos, &screen_pos);
+}
+#endif
 
 /* Whether mouse @f, standing for touch @idx, is down. */
 static bool input_pointer_mouse_down(const input_pointer_frame_t *f,
@@ -189,60 +443,79 @@ static bool input_pointer_mouse_down(const input_pointer_frame_t *f,
    return (f->buttons & INPUT_POINTER_MIDDLE) != 0;
 }
 
-/* Pointer @idx of mouse @i: a real touch in that place if there is one,
- * else the mouse standing for it - if the port has a mouse. False if
- * there is neither, or no viewport to place it in. */
-static bool input_pointer_touch(unsigned i, unsigned idx,
-      uint32_t *pos, uint32_t *screen_pos, bool *down)
+/* Pointer @idx of mouse @i: the touch in slot @slot (-1: none) if
+ * there is one, else the mouse standing for it - if the port has a
+ * mouse, the list is the main one and the driver lets it stand in.
+ * False if there is neither, or no viewport to place it in. */
+static bool input_pointer_touch(unsigned i, unsigned idx, bool second,
+      int slot, uint32_t *pos, uint32_t *screen_pos, bool *down)
 {
    const input_pointer_frame_t *f = &input_pointers.frame[
       i < input_pointers.count ? i : 0];
-   bool real    = idx < input_pointers.touch_count
-               && (input_pointers.touch_present & (1 << idx));
+   bool real    = slot >= 0
+               && (input_pointers.touch_present & ((uint32_t)1 << slot));
    bool three   = (input_pointers.flags & INPUT_POINTERS_MOUSE_3_TOUCHES) != 0;
-   bool mouse   = i < input_pointers.count && idx < (three ? 3u : 1u);
+   bool mouse   = !second
+               && !(input_pointers.flags & INPUT_POINTERS_TOUCH_SLOTS)
+               && i < input_pointers.count && idx < (three ? 3u : 1u);
    bool confined = !(input_pointers.flags & INPUT_POINTERS_POINTER_OFFSCREEN);
 
    if (!real && !mouse)
       return false;
    if (real
-         ? !input_touch_place(idx, confined, pos, screen_pos)
+         ? !input_touch_place((unsigned)slot, confined, pos, screen_pos)
          : !input_pointer_place(i, confined, pos, screen_pos))
       return false;
-   *down = real && (input_pointers.touch_down & (1 << idx));
+   *down = real && (input_pointers.touch_down & ((uint32_t)1 << slot));
    if (     !*down && mouse
          && !(real && (input_pointers.flags & INPUT_POINTERS_TOUCH_ALONE)))
       *down = input_pointer_mouse_down(f, idx);
    return true;
 }
 
-/* How many pointers are down: the touches that are, or the mouse
- * standing for one. */
-static unsigned input_pointer_count(unsigned i)
+/* How many pointers of a list are down: its touches that are, or the
+ * mouse standing for one. */
+static unsigned input_pointer_count(unsigned i, bool second)
 {
    unsigned n = 0;
    unsigned t;
+   int first;
+#ifdef HAVE_VIDEO_WINDOWS
+   input_pointer_place_windows(i, true);
+#endif
    for (t = 0; t < input_pointers.touch_count; t++)
-      if (input_pointers.touch_down & (1 << t))
+      if (     input_touch_in_list(t, second)
+            && (input_pointers.touch_down & ((uint32_t)1 << t)))
          n++;
-   if (n)
+   if (n || second || (input_pointers.flags & INPUT_POINTERS_TOUCH_SLOTS))
       return n;
+   first = input_touch_slot(0, false);
    if (     (input_pointers.flags & INPUT_POINTERS_TOUCH_ALONE)
-         && (input_pointers.touch_present & 1))
+         && first >= 0
+         && (input_pointers.touch_present & ((uint32_t)1 << first)))
       return 0;
    if (i < input_pointers.count)
       return input_pointer_mouse_down(&input_pointers.frame[i], 0) ? 1 : 0;
    return 0;
 }
 
-/* Where the lightgun of device @i aims: at the first touch, for a
- * driver that has it so and while there is one, else at the mouse. */
-static bool input_gun_place(unsigned i, uint32_t *pos)
+/* Where the lightgun of device @i, read at @idx, aims: at the main
+ * list's first touch, for a driver that has it so and while there is
+ * one - with TOUCH_SLOTS at touch @idx, and only there - else at the
+ * mouse. */
+static bool input_gun_place(unsigned i, unsigned idx, uint32_t *pos)
 {
    uint32_t screen_pos;
-   if (     (input_pointers.flags & INPUT_POINTERS_GUN_AT_TOUCH)
-         && (input_pointers.touch_present & 1))
-      return input_touch_place(0, false, pos, &screen_pos);
+   if (input_pointers.flags & INPUT_POINTERS_GUN_AT_TOUCH)
+   {
+      bool slots = (input_pointers.flags & INPUT_POINTERS_TOUCH_SLOTS) != 0;
+      int slot   = input_touch_slot(slots ? idx : 0, false);
+      if (     slot >= 0
+            && (input_pointers.touch_present & ((uint32_t)1 << slot)))
+         return input_touch_place((unsigned)slot, false, pos, &screen_pos);
+      if (slots)
+         return false;
+   }
    if (i >= input_pointers.count)
       return false;
    return input_pointer_place(i, false, pos, &screen_pos);
@@ -255,8 +528,15 @@ static bool input_pointer_frame_pos(unsigned port, unsigned device,
 {
    unsigned i;
    uint32_t screen_pos;
+   unsigned flags = input_pointers.flags;
 
    if (!input_pointers.count)
+      return false;
+   if (     (flags & INPUT_POINTERS_MOUSE_BY_DRIVER)
+         && (     device == RETRO_DEVICE_MOUSE
+               || device == RARCH_DEVICE_MOUSE_SCREEN
+               || (     device == RETRO_DEVICE_LIGHTGUN
+                     && !(flags & INPUT_POINTERS_GUN_AT_TOUCH))))
       return false;
    *pos = 0;
    i    = input_pointer_of_port(port, device);
@@ -273,7 +553,7 @@ static bool input_pointer_frame_pos(unsigned port, unsigned device,
          *pos = input_pointers.frame[i].rel;
          return true;
       case RARCH_DEVICE_MOUSE_SCREEN:
-         *pos = input_pointers.frame[i].pos;
+         *pos = input_pointer_screen_place(i);
          return true;
       case RETRO_DEVICE_POINTER:
       case RARCH_DEVICE_POINTER_SCREEN:
@@ -281,18 +561,56 @@ static bool input_pointer_frame_pos(unsigned port, unsigned device,
             uint32_t vp_pos = 0;
             bool down;
             screen_pos      = 0;
-            input_pointer_touch(i, idx, &vp_pos, &screen_pos, &down);
+            input_pointer_touch(i, idx, false, input_touch_slot(idx, false),
+                  &vp_pos, &screen_pos, &down);
             *pos = (device == RETRO_DEVICE_POINTER) ? vp_pos : screen_pos;
          }
          return true;
       case RETRO_DEVICE_LIGHTGUN:
-         input_gun_place(i, pos);
+         input_gun_place(i, idx, pos);
          return true;
       default:
          break;
    }
    return false;
 }
+
+#ifdef HAVE_OVERLAY
+/* Finger @idx of the pointer @port reads as @device (RETRO_DEVICE_POINTER
+ * or RARCH_DEVICE_POINTER_SCREEN), down or not and where, packed, at one
+ * look: what reading PRESSED, X and Y in turn gives. 1 down, 0 not; -1
+ * if the frontend does not hold it and the driver is to be asked. */
+static int input_pointer_frame_finger(unsigned port, unsigned device,
+      unsigned idx, uint32_t *pos)
+{
+   unsigned i;
+   int slot;
+   bool real;
+   uint32_t vp_pos     = 0;
+   uint32_t screen_pos = 0;
+   bool screen         = (device == RARCH_DEVICE_POINTER_SCREEN);
+   bool second         = screen && input_pointer_screen_second();
+   bool down;
+
+   if (!input_pointers.count)
+      return -1;
+   *pos = 0;
+   i    = input_pointer_of_port(port, device);
+   if (i < input_pointers.count && i < MAX_USERS)
+      input_pointers.read_as[i] = device;
+   slot = input_touch_slot(idx, second);
+   real = slot >= 0
+      && (input_pointers.touch_present & ((uint32_t)1 << slot));
+   if (!input_pointer_touch(i, idx, second, slot, &vp_pos, &screen_pos,
+            &down))
+      return 0;
+   *pos = screen ? screen_pos : vp_pos;
+   return (down
+         && (  !real
+            || !(input_pointers.flags & INPUT_POINTERS_PRESSED_INSIDE)
+            || input_touch_inside((unsigned)slot, screen))) ? 1 : 0;
+}
+#endif
 
 /* One value of a mouse, a pointer or a lightgun's aim. False if the
  * frontend does not hold it and the driver is to be asked. */
@@ -302,6 +620,7 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
    const input_pointer_frame_t *f;
    unsigned i;
    uint32_t pos;
+   unsigned flags = input_pointers.flags;
 
    if (!input_pointers.count)
       return false;
@@ -309,16 +628,41 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
    {
       case RETRO_DEVICE_MOUSE:
       case RARCH_DEVICE_MOUSE_SCREEN:
+         if (flags & INPUT_POINTERS_MOUSE_BY_DRIVER)
+            return false;
+         break;
+      case RARCH_DEVICE_POINTER_SECOND:
+         if (!(flags & INPUT_POINTERS_WINDOWS_SECOND))
+            return false;
+         /* fall through */
       case RETRO_DEVICE_POINTER:
       case RARCH_DEVICE_POINTER_SCREEN:
+         if (     (flags & INPUT_POINTERS_POINTER_IDS_BY_DRIVER)
+               && id != RETRO_DEVICE_ID_POINTER_X
+               && id != RETRO_DEVICE_ID_POINTER_Y
+               && id != RETRO_DEVICE_ID_POINTER_PRESSED
+               && id != RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN
+               && id != RETRO_DEVICE_ID_POINTER_COUNT)
+            return false;
          break;
       case RETRO_DEVICE_LIGHTGUN:
          /* its aim; its buttons are binds, and the driver's */
-         if (     id == RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X
-               || id == RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y
-               || id == RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN
-               || id == RETRO_DEVICE_ID_LIGHTGUN_X
+         if (     id == RETRO_DEVICE_ID_LIGHTGUN_X
                || id == RETRO_DEVICE_ID_LIGHTGUN_Y)
+         {
+            if (flags & INPUT_POINTERS_MOUSE_BY_DRIVER)
+               return false;
+            break;
+         }
+         if (     id == RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X
+               || id == RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y)
+         {
+            if (     (flags & INPUT_POINTERS_MOUSE_BY_DRIVER)
+                  && !(flags & INPUT_POINTERS_GUN_AT_TOUCH))
+               return false;
+            break;
+         }
+         if (id == RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN)
             break;
          return false;
       default:
@@ -331,7 +675,8 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
    if (i < input_pointers.count && i < MAX_USERS)
       input_pointers.read_as[i] = device;
    else if (  device != RETRO_DEVICE_POINTER
-           && device != RARCH_DEVICE_POINTER_SCREEN)
+           && device != RARCH_DEVICE_POINTER_SCREEN
+           && device != RARCH_DEVICE_POINTER_SECOND)
       return true;   /* no mouse here; a pointer may still be a touch */
    f = &input_pointers.frame[i < input_pointers.count ? i : 0];
 
@@ -339,7 +684,11 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
    {
       case RETRO_DEVICE_MOUSE:
       case RARCH_DEVICE_MOUSE_SCREEN:
-         pos = (device == RETRO_DEVICE_MOUSE) ? f->rel : f->pos;
+         pos = (device == RETRO_DEVICE_MOUSE)
+            ? f->rel : input_pointer_screen_place(i);
+#ifdef HAVE_VIDEO_WINDOWS
+         input_pointer_place_windows(i, false);
+#endif
          switch (id)
          {
             case RETRO_DEVICE_ID_MOUSE_X:
@@ -381,18 +730,27 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
          break;
       case RETRO_DEVICE_POINTER:
       case RARCH_DEVICE_POINTER_SCREEN:
+      case RARCH_DEVICE_POINTER_SECOND:
          {
             uint32_t screen_pos;
             bool down;
-            /* how many are down needs no place for them */
+            bool screen = (device == RARCH_DEVICE_POINTER_SCREEN);
+            bool second = (device == RARCH_DEVICE_POINTER_SECOND)
+               || (screen && input_pointer_screen_second());
+            int slot;
+            bool real;
             if (id == RETRO_DEVICE_ID_POINTER_COUNT)
             {
-               *out = (int16_t)input_pointer_count(i);
+               *out = (int16_t)input_pointer_count(i, second);
                break;
             }
-            if (!input_pointer_touch(i, idx, &pos, &screen_pos, &down))
+            slot = input_touch_slot(idx, second);
+            real = slot >= 0
+               && (input_pointers.touch_present & ((uint32_t)1 << slot));
+            if (!input_pointer_touch(i, idx, second, slot,
+                     &pos, &screen_pos, &down))
                break;
-            if (device == RARCH_DEVICE_POINTER_SCREEN)
+            if (screen)
                pos = screen_pos;
             switch (id)
             {
@@ -403,9 +761,16 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
                   *out = VIDEO_POS_Y(pos);
                   break;
                case RETRO_DEVICE_ID_POINTER_PRESSED:
-                  *out = down;
+                  *out = down
+                     && (  !real
+                        || !(flags & INPUT_POINTERS_PRESSED_INSIDE)
+                        || input_touch_inside((unsigned)slot, screen));
                   break;
                case RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN:
+                  /* the touch's own place in the viewport */
+                  if (real && (flags & INPUT_POINTERS_TOUCH_SLOTS))
+                     input_touch_place((unsigned)slot, false,
+                           &pos, &screen_pos);
                   *out = input_driver_pointer_is_offscreen(
                         VIDEO_POS_X(pos), VIDEO_POS_Y(pos));
                   break;
@@ -422,9 +787,22 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
             *out = (id == RETRO_DEVICE_ID_LIGHTGUN_X)
                ? VIDEO_POS_X(f->rel) : VIDEO_POS_Y(f->rel);
          }
+         else if (     id == RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN
+                  && (flags & INPUT_POINTERS_TOUCH_SLOTS))
+         {
+            /* the touch at its index, whatever aims the gun */
+            uint32_t screen_pos;
+            int slot = input_touch_slot(idx, false);
+            if (     slot >= 0
+                  && (input_pointers.touch_present & ((uint32_t)1 << slot))
+                  && input_touch_place((unsigned)slot, false,
+                     &pos, &screen_pos))
+               *out = input_driver_pointer_is_offscreen(
+                     VIDEO_POS_X(pos), VIDEO_POS_Y(pos));
+         }
          else
          {
-            if (!input_gun_place(i, &pos))
+            if (!input_gun_place(i, idx, &pos))
                break;
             if (id == RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X)
                *out = VIDEO_POS_X(pos);
@@ -440,6 +818,92 @@ static bool input_pointer_frame_read(unsigned port, unsigned device,
    }
    return true;
 }
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* @v of @size pixels as a screen place: pixel 0 at -0x7fff, the last
+ * at 0x7fff, outside -0x8000, as video_driver_translate_coord_viewport()
+ * scales over the screen. */
+static int input_window_scale(int v, int size)
+{
+   if (v > 0 && v < size)
+      return ((v * 0xffff) / (size - 1)) - 0x8000;
+   if (v == 0)
+      return -0x7fff;
+   return -0x8000;
+}
+
+/* Touch @idx of those present in window @window, over that window's
+ * client area as it last drew; false if there is none or the window
+ * has not shown. */
+static bool input_pointer_window_touch(unsigned window, unsigned idx,
+      uint32_t *screen_pos, bool *down)
+{
+   unsigned t;
+   unsigned dims = 0;
+   int w, h;
+   if (!window || !video_driver_window_shown(window, &dims))
+      return false;
+   w = (int)VIDEO_SCALE_W(dims);
+   h = (int)VIDEO_SCALE_H(dims);
+   if (w <= 0 || h <= 0)
+      return false;
+   for (t = 0; t < input_pointers.touch_count; t++)
+   {
+      if (     !(input_pointers.touch_present & ((uint32_t)1 << t))
+            || !(input_pointers.touch_in_window & ((uint32_t)1 << t))
+            || input_pointers.touch_window[t].window != window)
+         continue;
+      if (idx)
+      {
+         idx--;
+         continue;
+      }
+      *screen_pos = VIDEO_POS_PACK(
+            input_window_scale(VIDEO_POS_X(input_pointers.touch_pos[t]), w),
+            input_window_scale(VIDEO_POS_Y(input_pointers.touch_pos[t]), h));
+      *down       = (input_pointers.touch_down & ((uint32_t)1 << t)) != 0;
+      return true;
+   }
+   return false;
+}
+
+/* The index of the first touch slot not in a screen's window, present
+ * or not, for a reader of the main window alone: one in a screen's own
+ * window has no place there, and with no screen windows it is slot 0.
+ * 0 if every slot is in one, and with WINDOWS_SECOND, whose main list
+ * is that window's already. */
+static unsigned input_pointer_main_window_touch(void)
+{
+   unsigned t;
+   if (input_pointers.flags & INPUT_POINTERS_WINDOWS_SECOND)
+      return 0;
+   for (t = 0; t < input_pointers.touch_count; t++)
+      if (!(input_pointers.touch_in_window & ((uint32_t)1 << t)))
+         return t;
+   return 0;
+}
+
+/* Screen window @window gone: what its devices and touches hold down,
+ * and their motion, let go */
+static void input_pointer_frames_forget(unsigned window)
+{
+   unsigned i;
+   for (i = 0; i < input_pointers.count; i++)
+      if (     (input_pointers.in_window & (1 << i))
+            && input_pointers.window[i].window == window)
+      {
+         input_pointers.frame[i].rel     = 0;
+         input_pointers.frame[i].buttons = 0;
+      }
+   for (i = 0; i < input_pointers.touch_count; i++)
+      if (     (input_pointers.touch_in_window & ((uint32_t)1 << i))
+            && input_pointers.touch_window[i].window == window)
+      {
+         input_pointers.touch_present &= ~((uint32_t)1 << i);
+         input_pointers.touch_down    &= ~((uint32_t)1 << i);
+      }
+}
+#endif
 
 /* Before a driver's poll: one that publishes nothing is asked itself. */
 static void input_pointer_frames_clear(void)

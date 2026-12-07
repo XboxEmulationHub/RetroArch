@@ -11,8 +11,23 @@ void RARCH_WARN(const char *fmt, ...) { (void)fmt; }
 void RARCH_ERR(const char *fmt, ...)  { (void)fmt; }
 
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
-void input_driver_set_shader_uses_sensors(int on) { (void)on; }
-int  input_driver_read_sensor_snapshot(void *s) { (void)s; return 0; }
+/* The shader readers of sensors, the borrows of their snapshot, the
+ * frame last borrowed for and how many borrows were for another than
+ * the one before */
+int      test_sensor_readers;
+unsigned test_sensor_borrows;
+uint64_t test_sensor_frame;
+unsigned test_sensor_frame_changes;
+static const float test_sensor_noughts[9];
+void input_driver_shader_sensors_ref(void)   { test_sensor_readers++; }
+void input_driver_shader_sensors_unref(void) { test_sensor_readers--; }
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame)
+{
+   if (test_sensor_borrows++ && frame != test_sensor_frame)
+      test_sensor_frame_changes++;
+   test_sensor_frame = frame;
+   return test_sensor_noughts;
+}
 int  video_shader_load_preset_into_shader(const char *p, void *s)
 { (void)p; (void)s; return 0; }
 uint32_t video_driver_get_disp_flags(void) { return 0; }
@@ -28,10 +43,13 @@ void glslang_last_pass_init(const void *s, void *c, void *state)
 { (void)s; (void)c; (void)state; }
 int slang_last_pass_feedback(void *s, const void *o)
 { (void)s; (void)o; return 0; }
+int  slang_compile_remapped(void) { return 0; }
+int  slang_compile_colour(void) { return 0; }
+void rslc_result_free(void *r) { (void)r; }
 unsigned glslang_num_miplevels(unsigned w, unsigned h) { (void)w; (void)h; return 1; }
 void glslang_output_free(void *o) { (void)o; }
 void glslang_output_init(void *o) { (void)o; }
-int  slang_reflect_spirv(void) { return 0; }
+int  slang_reflect_pass(void) { return 0; }
 void slang_reflection_free(void *r) { (void)r; }
 void slang_reflection_init(void *r) { (void)r; }
 void slang_semantic_name_map_free(void *m) { (void)m; }
@@ -42,3 +60,5 @@ int  slang_texture_semantic_name_map_set_unique(void) { return 0; }
 void vulkan_debug_mark_image(void) { }
 void vulkan_debug_mark_memory(void) { }
 int  vulkan_is_hdr10_format(int f) { (void)f; return 0; }
+
+int slang_compile_planar(void) { return 0; }

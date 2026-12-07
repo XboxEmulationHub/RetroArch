@@ -19,6 +19,11 @@ S_UINT_EX(menu_scroll_delay, MENU_SCROLL_DELAY,
       DEFAULT_MENU_SCROLL_DELAY, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 1, 999, 1, 1, setting_action_ok_uint, NULL, NULL, NULL, NULL, NULL, 0,
       "Scroll Delay",
       "Initial delay in milliseconds when holding a direction to scroll.")
+S_BOOL(menu_scroll_quick, MENU_SCROLL_QUICK,
+      "menu_scroll_quick",
+      DEFAULT_MENU_SCROLL_QUICK, SD_FLAG_NONE, 0, 0,
+      "Quick Scroll With Left+Right",
+      "Allow left+right for quick scrolling on items that are not settings.")
 #endif
 /* Descriptor and configuration rows are guarded by the same condition
  * as HAVE_COMPANION_WIMP in ui/ui_companion_driver.h (Qt, Cocoa, or
@@ -79,6 +84,23 @@ S_BOOL_NS(desktop_menu_save_last_tab, DESKTOP_MENU_SAVE_LAST_TAB,
       "desktop_menu_save_last_tab",
       DEFAULT_DESKTOP_MENU_SAVE_LAST_TAB, SD_FLAG_ADVANCED, 0, 0,
       "Desktop Menu: Remember Last Tab")
+#endif
+#if defined(HAVE_QT) || defined(SETTINGS_DEF_STRINGS_PASS)
+S_BOOL_EX(desktop_menu_toggle_cycle, DESKTOP_MENU_TOGGLE_CYCLE,
+      "desktop_menu_toggle_cycle",
+      DEFAULT_DESKTOP_MENU_TOGGLE_CYCLE, SD_FLAG_ADVANCED, 0, 0,
+      setting_bool_action_left_with_refresh, NULL, NULL, NULL,
+      setting_bool_action_left_with_refresh, setting_bool_action_right_with_refresh, 0,
+      "Desktop Menu: Toggle Hotkey Cycles Windows",
+      "Each press of the Desktop Menu Toggle hotkey moves to the next window: the main window, then Core Options, Controls and Shaders. Fullscreen video stays fullscreen in this mode.")
+#endif
+#if (defined(HAVE_QT) || defined(HAVE_COCOA) || (defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__))) || defined(SETTINGS_DEF_STRINGS_PASS)
+S_FLOAT_EX(desktop_menu_quick_menu_opacity, DESKTOP_MENU_QUICK_MENU_OPACITY,
+      "desktop_menu_quick_menu_opacity",
+      DEFAULT_DESKTOP_MENU_QUICK_MENU_OPACITY, "%.2f", SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0.2, 1.0, 0.01,
+      setting_action_ok_uint, NULL, NULL, NULL, NULL, NULL, 0,
+      "Desktop Menu: Quick Menu Windows Opacity",
+      "Opacity of the Core Options, Controls and Shaders windows, from 0.20 (most see-through) to 1.00 (opaque).")
 #endif
 #if (defined(HAVE_QT) || defined(HAVE_COCOA) || (defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__))) || defined(SETTINGS_DEF_STRINGS_PASS)
 S_BOOL_NS(desktop_menu_save_geometry, DESKTOP_MENU_SAVE_GEOMETRY,

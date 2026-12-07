@@ -22,6 +22,12 @@ void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 void RARCH_WARN(const char *fmt, ...) { (void)fmt; }
 void RARCH_ERR(const char *fmt, ...) { (void)fmt; }
 
+void video_context_driver_release_current(void)
+{
+   fprintf(stderr, "[FAIL] unexpected core-context release\n");
+   ExitProcess(1);
+}
+
 void video_thread_call_on_waiter(void (*fn)(void *data), void *data)
 {
    (void)fn;
@@ -44,7 +50,8 @@ struct retro_hw_render_callback *video_driver_get_hw_context(void)
 
 void video_driver_cached_frame_retire(void)     { retires++; }
 
-/* d3d9_present times itself on this clock */
+/* d3d9_present times itself on the perf counter, told in microseconds
+ * at its rate: QPC here, as the real one is where there is no rdtsc */
 retro_time_t cpu_features_get_time_usec(void)
 {
    LARGE_INTEGER c, f;
@@ -52,6 +59,20 @@ retro_time_t cpu_features_get_time_usec(void)
    QueryPerformanceFrequency(&f);
    return (retro_time_t)(c.QuadPart / f.QuadPart * 1000000
          + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
+}
+retro_perf_tick_t cpu_features_get_perf_counter(void)
+{
+   LARGE_INTEGER c;
+   QueryPerformanceCounter(&c);
+   return (retro_perf_tick_t)c.QuadPart;
+}
+retro_time_t cpu_features_perf_to_usec(retro_perf_tick_t ticks)
+{
+   LARGE_INTEGER f;
+   QueryPerformanceFrequency(&f);
+   return (retro_time_t)(ticks / (retro_perf_tick_t)f.QuadPart * 1000000
+         + ticks % (retro_perf_tick_t)f.QuadPart * 1000000
+         / (retro_perf_tick_t)f.QuadPart);
 }
 void video_driver_cached_frame_invalidate(void) { }
 
@@ -780,10 +801,10 @@ static void ring_run(HWND w, bool ex, bool dupe)
       return;
    d3d.hw.enable = true;
    poke.hw_ring_install = d3d9_hlsl_hw_ring_install;
-   poke.hw_ring_fence_new = d3d9_hlsl_hw_ring_fence_new;
-   poke.hw_ring_fence_free = d3d9_hlsl_hw_ring_fence_free;
-   poke.hw_ring_fence_signal = d3d9_hlsl_hw_ring_fence_signal;
-   poke.hw_ring_fence_wait = d3d9_hlsl_hw_ring_fence_wait;
+   poke.hw_ring_fence_new = hw_fence_issued_new;
+   poke.hw_ring_fence_free = hw_fence_issued_free;
+   poke.hw_ring_fence_signal = hw_fence_issued_signal;
+   poke.hw_ring_fence_wait = hw_fence_issued_wait;
    thr.poke = &poke;
    thr.driver_data = &d3d;
    if (!retro_eventcount_init(&thr.frame.ring) || !hw_ring_setup(&thr, &ring))
@@ -866,6 +887,139 @@ static void ring_run(HWND w, bool ex, bool dupe)
    IDirect3DDevice9_Release(d3d.dev);
 }
 
+/* A render target's top level, TEX_W x TEX_H, into @out */
+static bool read_target(LPDIRECT3DDEVICE9 dev, LPDIRECT3DTEXTURE9 rt,
+      uint32_t *out)
+{
+   D3DLOCKED_RECT lr;
+   unsigned y;
+   bool ok                  = false;
+   LPDIRECT3DTEXTURE9 sys   = NULL;
+   LPDIRECT3DSURFACE9 s_rt  = NULL, s_sys = NULL;
+   if (FAILED(IDirect3DDevice9_CreateTexture(dev, TEX_W, TEX_H, 1, 0,
+               D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)))
+      return false;
+   IDirect3DTexture9_GetSurfaceLevel(rt, 0, &s_rt);
+   IDirect3DTexture9_GetSurfaceLevel(sys, 0, &s_sys);
+   if (     SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(dev, s_rt, s_sys))
+         && SUCCEEDED(IDirect3DTexture9_LockRect(sys, 0, &lr, NULL,
+               D3DLOCK_READONLY)))
+   {
+      for (y = 0; y < TEX_H; y++)
+         memcpy(out + y * TEX_W, (uint8_t*)lr.pBits + y * lr.Pitch,
+               TEX_W * 4);
+      IDirect3DTexture9_UnlockRect(sys, 0);
+      ok = true;
+   }
+   IDirect3DSurface9_Release(s_rt);
+   IDirect3DSurface9_Release(s_sys);
+   IDirect3DTexture9_Release(sys);
+   return ok;
+}
+
+/* @rt holds frame 1's @v at its corner and black past it */
+static bool target_holds(LPDIRECT3DDEVICE9 dev, LPDIRECT3DTEXTURE9 rt,
+      const struct retro_video_view *v)
+{
+   static uint32_t buf[TEX_W * TEX_H];
+   unsigned x, y;
+   if (!read_target(dev, rt, buf))
+      return false;
+   for (y = 0; y < TEX_H; y++)
+      for (x = 0; x < TEX_W; x++)
+      {
+         uint32_t got = buf[y * TEX_W + x] & 0xffffff;
+         if (x < v->width && y < v->height
+               ? got != px(1, v->x + x, v->y + y) : got != 0)
+            return false;
+      }
+   return true;
+}
+
+/* A hardware frame's view copied out of the core's render target into
+ * a preset chain's, d3d9_hlsl_views_hw_copy: its texels as they are at
+ * the corner, black past them, however large the view the slot held */
+static void views_hw_copy_run(HWND w, bool ex)
+{
+   static uint8_t frame[TEX_W * 4 * TEX_H];
+   struct retro_video_view big, small;
+   LPDIRECT3DDEVICE9 dev   = make_device(w, ex, D3DSWAPEFFECT_DISCARD);
+   LPDIRECT3DTEXTURE9 core = NULL, slot = NULL, sys = NULL;
+   LPDIRECT3DSURFACE9 s_sys = NULL, s_core = NULL;
+   hlsl_renderchain_t *c   = (hlsl_renderchain_t*)calloc(1, sizeof(*c));
+   D3DLOCKED_RECT lr;
+   unsigned y;
+
+   printf("%s: a hardware frame's views into a preset's chain\n",
+         ex ? "D3D9Ex" : "D3D9");
+   if (!dev || !c)
+   {
+      CHECK(false, "views copy device created");
+      free(c);
+      return;
+   }
+   write_frame(frame, TEX_W * 4, 1, TEX_W, TEX_H);
+   CHECK(     SUCCEEDED(IDirect3DDevice9_CreateTexture(dev, TEX_W, TEX_H, 1,
+                  D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT,
+                  &core, NULL))
+         && SUCCEEDED(IDirect3DDevice9_CreateTexture(dev, TEX_W, TEX_H, 1,
+                  D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT,
+                  &slot, NULL))
+         && SUCCEEDED(IDirect3DDevice9_CreateTexture(dev, TEX_W, TEX_H, 1,
+                  0, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)),
+         "the core's and the chain's render targets");
+   if (core && slot && sys
+         && SUCCEEDED(IDirect3DTexture9_LockRect(sys, 0, &lr, NULL, 0)))
+   {
+      for (y = 0; y < TEX_H; y++)
+         memcpy((uint8_t*)lr.pBits + y * lr.Pitch, frame + y * TEX_W * 4,
+               TEX_W * 4);
+      IDirect3DTexture9_UnlockRect(sys, 0);
+      IDirect3DTexture9_GetSurfaceLevel(sys, 0, &s_sys);
+      IDirect3DTexture9_GetSurfaceLevel(core, 0, &s_core);
+      IDirect3DDevice9_UpdateSurface(dev, s_sys, NULL, s_core, NULL);
+      IDirect3DSurface9_Release(s_sys);
+      IDirect3DSurface9_Release(s_core);
+
+      c->chain.dev         = dev;
+      c->chain.prev.tex[0] = slot;
+      memset(&big, 0, sizeof(big));
+      big.x       = 40;
+      big.y       = 24;
+      big.width   = 100;
+      big.height  = 60;
+      small       = big;
+      small.x     = 8;
+      small.y     = 4;
+      small.width = 50;
+      small.height = 30;
+      c->chain.prev.last_dims[0] = 0;
+      CHECK(d3d9_hlsl_views_hw_copy(c, core, &big)
+            && target_holds(dev, slot, &big),
+            "a view copied texel for texel, black past it");
+      /* The first pass makes the slot's vertices for the view's size
+       * when it differs from last_dims: a copy setting it would leave
+       * them unmade */
+      CHECK(c->chain.prev.last_dims[0] == 0,
+            "the slot's size is left to the first pass");
+      CHECK(d3d9_hlsl_views_hw_copy(c, core, &small)
+            && target_holds(dev, slot, &small),
+            "a smaller view after it leaves black past it");
+      CHECK(d3d9_hlsl_views_hw_copy(c, core, &small)
+            && target_holds(dev, slot, &small),
+            "and again the same");
+      c->chain.prev.tex[0] = NULL;
+   }
+   if (sys)
+      IDirect3DTexture9_Release(sys);
+   if (slot)
+      IDirect3DTexture9_Release(slot);
+   if (core)
+      IDirect3DTexture9_Release(core);
+   free(c);
+   IDirect3DDevice9_Release(dev);
+}
+
 int main(void)
 {
    HWND w = CreateWindowA("STATIC", "d3d9_ex_test", WS_OVERLAPPEDWINDOW,
@@ -888,6 +1042,8 @@ int main(void)
    ring_run(w, true, false);
    ring_run(w, false, true);
    ring_run(w, true, true);
+   views_hw_copy_run(w, false);
+   views_hw_copy_run(w, true);
    DestroyWindow(w);
    return fails ? 1 : 0;
 }

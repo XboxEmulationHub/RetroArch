@@ -33,6 +33,7 @@
 #include <boolean.h>
 #include <lists/string_list.h>
 #include <streams/file_stream.h>
+#include <encodings/base64.h>
 
 #include "../../../network/cloud_sync/webdav.c"
 
@@ -300,6 +301,9 @@ static void test_stale_nonce_recovers(http_transfer_data_t *challenge,
 
    if (stub_req.count == 1)
    {
+      /* A read is a download to the file (66376b18): the task writes
+       * the body there before the callback, which opens it. */
+      filestream_write_file(tmp, body, sizeof(body) - 1);
       stub_req.count = 0;
       stub_req.cb(NULL, &ok, stub_req.user_data, NULL);
    }
@@ -351,6 +355,105 @@ static void test_malformed_challenges(void)
          "bare trailing token and no nonce: accepted");
 }
 
+/* A challenge the parser rejects, after one it accepted, leaves nothing
+ * to answer with, and basic auth stays off once one has been accepted.
+ * The next request must go out with no Authorization header, rather
+ * than crash on a missing realm or nonce, or answer the rejected
+ * challenge with the previous challenge's cnonce. */
+static void test_rejected_challenge_after_digest(void)
+{
+   static const char *rejected[] = {
+      "WWW-Authenticate: Digest realm=\"dav\", nonce=\"6f2a\", qop=\"auth-int\"",
+      "WWW-Authenticate: Digest realm=\"dav\", nonce=\"6f2a",
+      "WWW-Authenticate: Digest realm=\"dav",
+      "WWW-Authenticate: Digest realm=\"dav\", x=\"y",
+      "WWW-Authenticate: Digest realm=\"dav\""
+   };
+   static const char url[] = "http://127.0.0.1/dav/saves/a.srm";
+   size_t i;
+
+   for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++)
+   {
+      http_transfer_data_t resp;
+      char  blk[256];
+      const char *h;
+      /* one-line header block: the line, its NUL, the closing NUL */
+      size_t n = strlcpy(blk, digest_header, sizeof(blk) - 1);
+
+      blk[n + 1] = '\0';
+      make_response(&resp, 401, blk, NULL, 0);
+      CHECK(webdav_needs_reauth(&resp), "rejected[%u]: setup challenge "
+            "not accepted", (unsigned)i);
+      h = webdav_get_auth_header("GET", url);
+      CHECK(h, "rejected[%u]: no header for an accepted challenge",
+            (unsigned)i);
+
+      n = strlcpy(blk, rejected[i], sizeof(blk) - 1);
+      blk[n + 1] = '\0';
+      CHECK(!webdav_needs_reauth(&resp), "rejected[%u]: accepted",
+            (unsigned)i);
+      h = webdav_get_auth_header("GET", url);
+      CHECK(!h, "rejected[%u]: a digest header was built from a "
+            "rejected challenge", (unsigned)i);
+   }
+   webdav_cleanup_digest();
+}
+
+/* Basic auth with both fields at their configured maximum: the
+ * header is the prefix, the Base64 of "user:password" and CRLF. */
+static void test_basic_auth_full_length(void)
+{
+   settings_t     *settings  = config_get_ptr();
+   webdav_state_t *webdav_st = webdav_state_get_ptr();
+   size_t          ulen      = sizeof(settings->arrays.webdav_username) - 1;
+   size_t          plen      = sizeof(settings->arrays.webdav_password) - 1;
+   char            saved_user[sizeof(settings->arrays.webdav_username)];
+   char            saved_pass[sizeof(settings->arrays.webdav_password)];
+   unsigned char  *plain;
+   const char     *h;
+   int             flen      = 0;
+   size_t          n;
+
+   strlcpy(saved_user, settings->arrays.webdav_username, sizeof(saved_user));
+   strlcpy(saved_pass, settings->arrays.webdav_password, sizeof(saved_pass));
+   memset(settings->arrays.webdav_username, 'u', ulen);
+   settings->arrays.webdav_username[ulen] = '\0';
+   memset(settings->arrays.webdav_password, 'p', plen);
+   settings->arrays.webdav_password[plen] = '\0';
+
+   webdav_cleanup_digest();
+   free(webdav_st->basic_auth_header);
+   webdav_st->basic_auth_header = NULL;
+   webdav_st->basic             = true;
+
+   h = webdav_get_auth_header(NULL, NULL);
+   CHECK(h, "basic: no header for full-length credentials");
+   if (h)
+   {
+      n = strlen(h);
+      CHECK(string_starts_with(h, "Authorization: Basic "), "basic: prefix");
+      CHECK(   n > STRLEN_CONST("Authorization: Basic \r\n")
+            && h[n - 2] == '\r' && h[n - 1] == '\n',
+            "basic: CRLF terminator");
+      plain = unbase64(h + STRLEN_CONST("Authorization: Basic "),
+            (int)(n - STRLEN_CONST("Authorization: Basic \r\n")), &flen);
+      CHECK(plain && (size_t)flen == ulen + 1 + plen
+            && plain[ulen] == ':'
+            && plain[0] == 'u' && plain[flen - 1] == 'p',
+            "basic: Base64 does not decode to user:password (%d bytes)",
+            flen);
+      free(plain);
+   }
+
+   free(webdav_st->basic_auth_header);
+   webdav_st->basic_auth_header = NULL;
+   webdav_st->basic             = false;
+   strlcpy(settings->arrays.webdav_username, saved_user,
+         sizeof(settings->arrays.webdav_username));
+   strlcpy(settings->arrays.webdav_password, saved_pass,
+         sizeof(settings->arrays.webdav_password));
+}
+
 int main(void)
 {
    settings_t           *settings  = config_get_ptr();
@@ -379,6 +482,8 @@ int main(void)
    test_mkcol(&challenge);
    test_stale_nonce_recovers(&challenge, tmp);
    test_malformed_challenges();
+   test_rejected_challenge_after_digest();
+   test_basic_auth_full_length();
 
    stub_reset();
    webdav_cleanup_digest();

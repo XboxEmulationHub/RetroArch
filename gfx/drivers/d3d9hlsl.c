@@ -31,6 +31,7 @@
 #endif
 
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 #include <compat/strl.h>
 #include <compat/posix_string.h>
 #include <file/file_path.h>
@@ -40,6 +41,7 @@
 #include <encodings/utf.h>
 
 #include <string.h>
+#include "d3d_sm3_shaders/effects/xmb_plastic_sm3.h"
 #include <retro_inline.h>
 #include <retro_math.h>
 #include <math.h>
@@ -52,6 +54,7 @@
 #include "../common/d3d9_common.h"
 
 #include "../video_driver.h"
+#include "../video_thread_hw_fence.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -84,13 +87,7 @@
 #include "../../verbosity.h"
 #include "../../retroarch.h"
 
-#include "d3d_shaders/shaders_common.h"
-#include "d3d_shaders/ribbon_sm3.hlsl.h"
-#include "d3d_shaders/ribbon_simple_sm3.hlsl.h"
-#include "d3d_shaders/simple_snow_sm3.hlsl.h"
-#include "d3d_shaders/snow_sm3.hlsl.h"
-#include "d3d_shaders/bokeh_sm3.hlsl.h"
-#include "d3d_shaders/snowflake_sm3.hlsl.h"
+#include "d3d_sm3_shaders/effects/shaders_common.h"
 
 static const char *stock_hlsl_program = CG(
       void main_vertex
@@ -318,11 +315,11 @@ static INLINE void d3d9_recompute_pass_sizes(
    int i;
    struct LinkInfo link_info;
    /* The first pass's texture is the frame's, which
-    * d3d9_hlsl_renderchain_fit_frame sizes. */
-   unsigned current_width            = VIDEO_SCALE_W(
-         chain->passes->data[0].info.tex_dims);
-   unsigned current_height           = VIDEO_SCALE_H(
-         chain->passes->data[0].info.tex_dims);
+    * d3d9_hlsl_renderchain_fit_frame sizes; an "original" pass is
+    * scaled from it while current_* moves on with each pass. */
+   unsigned orig_dims                = chain->passes->data[0].info.tex_dims;
+   unsigned current_width            = VIDEO_SCALE_W(orig_dims);
+   unsigned current_height           = VIDEO_SCALE_H(orig_dims);
    unsigned out_width                = 0;
    unsigned out_height               = 0;
 
@@ -341,6 +338,9 @@ static INLINE void d3d9_recompute_pass_sizes(
          case RARCH_SCALE_INPUT:
             out_width = link_info.pass->fbo.scale_x * current_width;
             break;
+         case RARCH_SCALE_ORIGINAL:
+            out_width = link_info.pass->fbo.scale_x * VIDEO_SCALE_W(orig_dims);
+            break;
       }
       switch (link_info.pass->fbo.type_y)
       {
@@ -352,6 +352,9 @@ static INLINE void d3d9_recompute_pass_sizes(
             break;
          case RARCH_SCALE_INPUT:
             out_height = link_info.pass->fbo.scale_y * current_height;
+            break;
+         case RARCH_SCALE_ORIGINAL:
+            out_height = link_info.pass->fbo.scale_y * VIDEO_SCALE_H(orig_dims);
             break;
       }
 
@@ -677,17 +680,12 @@ typedef struct hlsl_renderchain
 {
    struct d3d9_hlsl_renderchain chain;
    struct shader_pass stock_shader;
+   LPDIRECT3DPIXELSHADER9 plastic_shader;
+   LPDIRECT3DPIXELSHADER9 font_plastic_shader;
    /* Per-pass HLSL uniform data for shader presets */
    hlsl_pass_data_t pass_data[GFX_MAX_SHADERS + 1];
    unsigned pass_data_count;
    hlsl_pass_data_t stock_data;
-   /* XMB pipeline shaders */
-   struct shader_pass pipeline_shaders[6]; /* MENU..MENU_6 */
-   hlsl_pass_data_t  pipeline_data[6];
-   /* Which menu effects' programs are compiled, and which have been
-    * tried; one bit each, MENU at bit 0 */
-   uint8_t           pipeline_ready;
-   uint8_t           pipeline_tried;
    /* A view's chain: its view, the viewport its passes are sized for,
     * that viewport's size packed, its last pass's input size, and
     * whether it ran this frame */
@@ -696,20 +694,48 @@ typedef struct hlsl_renderchain
    unsigned          sized_dims;
    unsigned          last_dims;
    bool              ran;
+   /* Its frames are render targets a hardware frame's view is copied
+    * into, in the core's texture's format */
+   bool              hw;
 } hlsl_renderchain_t;
 
-static bool hlsl_d3d9_pipeline_ready(hlsl_renderchain_t *chain,
-      LPDIRECT3DDEVICE9 dev, unsigned idx);
+/* The menu effects, compiled when installed, kept with the driver
+ * rather than the chain, which presets remake: with the registers of
+ * what they read, -1 for what they do not */
+struct d3d9_hlsl_effect
+{
+   struct shader_pass shader;
+   hlsl_pass_data_t data;
+   int vs_mvp;
+   int vs_ribbon;
+   int vs_time;
+   int ps_time;
+   int vs_output_size;
+   int ps_output_size;
+   int vs_alpha;
+   int ps_alpha;
+   unsigned flags;
+};
+static struct d3d9_hlsl_effect d3d9_hlsl_effects[16];
+static unsigned d3d9_hlsl_effect_count;
+
+/* Whether @fx is an effect with programs: one that would not compile
+ * is drawn as the background is */
+static bool d3d9_hlsl_effect_drawable(const struct d3d9_hlsl_effect *fx)
+{
+   return fx && fx->shader.vprg && fx->shader.fprg;
+}
 static bool d3d9_hlsl_load_program_ex(
       LPDIRECT3DDEVICE9 dev,
       struct shader_pass *pass,
       const char *prog,
       hlsl_pass_data_t *pd);
 
-/* Pipeline vertex buffer for menu shader effects (VIDEO_SHADER_MENU, etc.).
+/* Vertex buffer for the menu's mesh effects.
  * Stored as a file-static since the d3d9 menu_display struct
  * does not have a pipeline_vbo member like d3d10_video_t does. */
 static LPDIRECT3DVERTEXBUFFER9 d3d9_hlsl_menu_pipeline_vbo = NULL;
+static uint32_t d3d9_hlsl_menu_pipeline_mesh_id;
 static LPDIRECT3DVERTEXBUFFER9 d3d9_hlsl_menu_fullscreen_vbo = NULL;
 static LPDIRECT3DVERTEXDECLARATION9 d3d9_hlsl_pipeline_decl = NULL;
 static LPDIRECT3DVERTEXDECLARATION9 d3d9_hlsl_overlay_decl = NULL;
@@ -827,35 +853,33 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
 
    dev                           = d3d->dev;
 
-   switch (draw->pipeline_id)
+   /* An effect that would not compile is drawn as any quad is, with
+    * the stock shader, in the colour the menu gives the effect: the
+    * background under it, unchanged. draw_pipeline() left the draw
+    * as the background's. */
+   switch (d3d9_hlsl_effect_drawable(
+            (const struct d3d9_hlsl_effect*)draw->effect) ? 1 : 0)
    {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
+      case 1:
       {
          hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
+         const struct d3d9_hlsl_effect *fx =
+            (const struct d3d9_hlsl_effect*)draw->effect;
 
-         /* Compiled by the pipeline call before this, or not at all */
-         if (_chain && (_chain->pipeline_ready
-                  & (1u << (VIDEO_SHADER_MENU - draw->pipeline_id))))
+         if (!draw->coords || draw->coords->vertices < 3)
+            return;
+
          {
-            unsigned idx = VIDEO_SHADER_MENU - draw->pipeline_id;
-            struct shader_pass *shader = &_chain->pipeline_shaders[idx];
-
             IDirect3DDevice9_SetVertexShader(dev,
-                  (LPDIRECT3DVERTEXSHADER9)shader->vprg);
+                  (LPDIRECT3DVERTEXSHADER9)fx->shader.vprg);
             IDirect3DDevice9_SetPixelShader(dev,
-                  (LPDIRECT3DPIXELSHADER9)shader->fprg);
+                  (LPDIRECT3DPIXELSHADER9)fx->shader.fprg);
             IDirect3DDevice9_SetVertexDeclaration(dev,
                   (LPDIRECT3DVERTEXDECLARATION9)d3d->menu_display.decl);
 
-            /* Snow/bokeh/snowflake need MVP matrix set */
-            if (draw->pipeline_id <= VIDEO_SHADER_MENU_3)
+            /* The quad effects take the MVP */
+            if (fx->vs_mvp >= 0 && !(fx->flags & GFX_EFFECT_MESH))
             {
-               hlsl_pass_data_t *pd = &_chain->pipeline_data[idx];
                /* Row-major ortho for mul(matrix, vector) in shader.
                 * D3D9 SetVertexShaderConstantF stores rows sequentially.
                 * mul(M, v) computes dot(row[i], v) — correct with row-major.
@@ -866,25 +890,9 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
                    0.0f,  0.0f, 1.0f, 0.0f,
                   -1.0f, -1.0f, 0.0f, 1.0f
                };
-               {
-                  int reg = d3d9_hlsl_ctab_find_register(
-                        pd->vs_bytecode, pd->vs_bytecode_dwords,
-                        "modelViewProj", NULL, NULL);
-                  if (reg >= 0)
-                     d3d9_hlsl_set_vs_const(dev, reg, ortho_mvp, 4);
-               }
+               d3d9_hlsl_set_vs_const(dev, fx->vs_mvp, ortho_mvp, 4);
             }
 
-            IDirect3DDevice9_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP,
-                  0, draw->coords->vertices - 2);
-         }
-         else if (_chain)
-         {
-            /* Fallback to stock shader */
-            IDirect3DDevice9_SetVertexShader(dev,
-                  (LPDIRECT3DVERTEXSHADER9)(&_chain->stock_shader)->vprg);
-            IDirect3DDevice9_SetPixelShader(dev,
-                  (LPDIRECT3DPIXELSHADER9)(&_chain->stock_shader)->fprg);
             IDirect3DDevice9_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP,
                   0, draw->coords->vertices - 2);
          }
@@ -933,6 +941,7 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
        * normalized [0,1] space, written straight into the menu's
        * vertex buffer (a stack copy for DrawPrimitiveUP if it
        * cannot be locked). */
+      hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
       D3DCOLOR col[4];
       Vertex quad_up[4];
       Vertex *quad;
@@ -1063,6 +1072,10 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
       }
 
       gfx_display_d3d9_bind_texture(draw, d3d);
+      if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC
+            && _chain && _chain->plastic_shader)
+         IDirect3DDevice9_SetPixelShader(dev,
+               _chain->plastic_shader);
 
       if (quad != quad_up)
       {
@@ -1072,11 +1085,17 @@ static void gfx_display_d3d9_hlsl_draw(gfx_display_ctx_draw_t *draw,
                0, sizeof(Vertex));
          IDirect3DDevice9_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP,
                vb_start, 2);
+         if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC && _chain)
+            IDirect3DDevice9_SetPixelShader(dev,
+                  (LPDIRECT3DPIXELSHADER9)_chain->stock_shader.fprg);
          return;
       }
 
       IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP,
             2, quad, sizeof(Vertex));
+      if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC && _chain)
+         IDirect3DDevice9_SetPixelShader(dev,
+               (LPDIRECT3DPIXELSHADER9)_chain->stock_shader.fprg);
 
       /* DrawPrimitiveUP unbinds the stream source, re-bind it */
       IDirect3DDevice9_SetStreamSource(dev, 0,
@@ -1159,11 +1178,18 @@ static void gfx_display_d3d9_hlsl_draw_pipeline(
       gfx_display_t *p_disp,
       void *data, unsigned video_dims)
 {
-   static float t                        = 0.0f;
+   float t;
    struct video_coords *ca               = NULL;
    d3d9_video_t *d3d                     = (d3d9_video_t*)data;
+   const struct d3d9_hlsl_effect *fx;
 
    if (!d3d || !draw)
+      return;
+
+   /* One that would not compile is drawn as the background is: its
+    * coordinates, blend and the stock shader are left as they are */
+   if (     (fx = (const struct d3d9_hlsl_effect*)draw->effect)
+         && !d3d9_hlsl_effect_drawable(fx))
       return;
 
    ca                                    = gfx_display_effect_coords(p_disp);
@@ -1179,66 +1205,76 @@ static void gfx_display_d3d9_hlsl_draw_pipeline(
    if (ca)
       draw->coords                       = ca;
 
-   switch (draw->pipeline_id)
+   if (!(fx = (const struct d3d9_hlsl_effect*)draw->effect))
    {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
+      draw->coords = NULL;
+      return;
+   }
+
+   switch ((fx->flags & GFX_EFFECT_MESH) ? 1 : 0)
+   {
+      case 1:
       {
-         /* Create a pipeline vertex buffer from the coordinate
-          * array data if it doesn't already exist.
-          * Adapted from d3d10 gfx_display_d3d10_draw_pipeline. */
-         if (!d3d9_hlsl_menu_pipeline_vbo && ca->vertices)
+         uint32_t mesh_id = p_disp->effect_mesh->id;
+
+         if (     d3d9_hlsl_menu_pipeline_vbo
+               && d3d9_hlsl_menu_pipeline_mesh_id != mesh_id)
+         {
+            IDirect3DVertexBuffer9_Release(d3d9_hlsl_menu_pipeline_vbo);
+            d3d9_hlsl_menu_pipeline_vbo = NULL;
+         }
+
+         if (!d3d9_hlsl_menu_pipeline_vbo)
          {
             unsigned i;
-            Vertex *verts    = NULL;
-            unsigned vcount  = ca->vertices;
+            Vertex *verts = NULL;
 
-            d3d9_hlsl_menu_pipeline_vbo = NULL;
-                  if (!SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(
-                              d3d->dev,
-                              vcount * sizeof(Vertex),
-                              D3DUSAGE_WRITEONLY, 0,
-                              D3DPOOL_DEFAULT,
-                              (LPDIRECT3DVERTEXBUFFER9*)&d3d9_hlsl_menu_pipeline_vbo, NULL)))
-                     d3d9_hlsl_menu_pipeline_vbo = NULL;
-
-            if (d3d9_hlsl_menu_pipeline_vbo)
+            if (FAILED(IDirect3DDevice9_CreateVertexBuffer(
+                        d3d->dev, p_disp->effect_mesh->vertex_count * sizeof(Vertex),
+                        D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT,
+                        &d3d9_hlsl_menu_pipeline_vbo, NULL)))
             {
-               IDirect3DVertexBuffer9_Lock(
-                     (LPDIRECT3DVERTEXBUFFER9)d3d9_hlsl_menu_pipeline_vbo,
-                     0, 0, (void**)&verts, 0);
-
-               if (verts)
-               {
-                  for (i = 0; i < vcount; i++)
-                  {
-                     verts[i].x     = ca->vertex[i * 2 + 0];
-                     verts[i].y     = ca->vertex[i * 2 + 1];
-                     verts[i].z     = 0.5f;
-                     verts[i].u     = 0.0f;
-                     verts[i].v     = 0.0f;
-                     verts[i].color = D3DCOLOR_ARGB(0xFF, 0xFF, 0xFF, 0xFF);
-                  }
-
-                  IDirect3DVertexBuffer9_Unlock(
-                        (LPDIRECT3DVERTEXBUFFER9)d3d9_hlsl_menu_pipeline_vbo);
-               }
+               d3d9_hlsl_menu_pipeline_vbo = NULL;
+               draw->coords = NULL;
+               return;
             }
+
+            if (FAILED(IDirect3DVertexBuffer9_Lock(
+                        d3d9_hlsl_menu_pipeline_vbo, 0, 0, (void**)&verts, 0)))
+            {
+               IDirect3DVertexBuffer9_Release(d3d9_hlsl_menu_pipeline_vbo);
+               d3d9_hlsl_menu_pipeline_vbo = NULL;
+               draw->coords = NULL;
+               return;
+            }
+
+            for (i = 0; i < p_disp->effect_mesh->vertex_count; i++)
+            {
+               verts[i].x     = ca->vertex[i * 2 + 0];
+               verts[i].y     = ca->vertex[i * 2 + 1];
+               verts[i].z     = 0.5f;
+               verts[i].u     = 0.0f;
+               verts[i].v     = 0.0f;
+               verts[i].color = D3DCOLOR_ARGB(0xFF, 0xFF, 0xFF, 0xFF);
+            }
+
+            if (FAILED(IDirect3DVertexBuffer9_Unlock(
+                        d3d9_hlsl_menu_pipeline_vbo)))
+            {
+               IDirect3DVertexBuffer9_Release(d3d9_hlsl_menu_pipeline_vbo);
+               d3d9_hlsl_menu_pipeline_vbo = NULL;
+               draw->coords = NULL;
+               return;
+            }
+            d3d9_hlsl_menu_pipeline_mesh_id = mesh_id;
          }
 
-         if (d3d9_hlsl_menu_pipeline_vbo)
-         {
-            IDirect3DDevice9_SetStreamSource(d3d->dev, 0,
-                  (LPDIRECT3DVERTEXBUFFER9)d3d9_hlsl_menu_pipeline_vbo,
-                  0, sizeof(Vertex));
-         }
+         IDirect3DDevice9_SetStreamSource(d3d->dev, 0,
+               d3d9_hlsl_menu_pipeline_vbo, 0, sizeof(Vertex));
 
-         draw->coords->vertices = ca->vertices;
-
-         /* Set pipeline blend state — ribbon uses multiplicative blend
-          * (DESTCOLOR + ONE) matching D3D11's blend_pipeline. */
          IDirect3DDevice9_SetRenderState(d3d->dev,
-               D3DRS_SRCBLEND,  D3DBLEND_DESTCOLOR);
+               D3DRS_SRCBLEND, (fx->flags & GFX_EFFECT_BLEND_ADD)
+                  ? D3DBLEND_ONE : D3DBLEND_DESTCOLOR);
          IDirect3DDevice9_SetRenderState(d3d->dev,
                D3DRS_DESTBLEND, D3DBLEND_ONE);
          IDirect3DDevice9_SetRenderState(d3d->dev,
@@ -1246,10 +1282,7 @@ static void gfx_display_d3d9_hlsl_draw_pipeline(
          break;
       }
 
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
+      default:
       {
          static struct video_coords blank_coords = {0};
 
@@ -1309,84 +1342,48 @@ static void gfx_display_d3d9_hlsl_draw_pipeline(
                D3DRS_ALPHABLENDENABLE, true);
          break;
       }
-
-      default:
-         return;
    }
 
-   /* Update time uniform - mirrors d3d10 ubo_values.time increment.
-    * Wrap at 65536 to keep fp32 increments precise. 0.01 stays
-    * exactly representable up to t ~ 167772 (where 0.5*ulp first
-    * exceeds 0.01), so 65536 has wide margin and wraps roughly
-    * every 30 h of cumulative menu time, making the discontinuity
-    * effectively unobservable. */
-   t += 0.01f;
-   if (t > 65536.0f)
-      t -= 65536.0f;
+   t = p_disp->effect_time;
 
    {
-      hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
-      if (_chain
-            && draw->pipeline_id <= VIDEO_SHADER_MENU
-            && draw->pipeline_id >= VIDEO_SHADER_MENU_6
-            && hlsl_d3d9_pipeline_ready(_chain, d3d->dev,
-               VIDEO_SHADER_MENU - draw->pipeline_id))
+      float v4[4];
+      v4[1] = v4[2] = v4[3] = 0.0f;
+      if (fx->vs_ribbon >= 0 && (fx->flags & GFX_EFFECT_RIBBON))
       {
-         unsigned idx = VIDEO_SHADER_MENU - draw->pipeline_id;
-         hlsl_pass_data_t *pd = &_chain->pipeline_data[idx];
-
-         /* Set time uniform for all pipeline shaders */
-         d3d9_hlsl_set_param_1f(pd->vs_bytecode, pd->vs_bytecode_dwords,
-               true, d3d->dev, "time", &t);
-         d3d9_hlsl_set_param_1f(pd->ps_bytecode, pd->ps_bytecode_dwords,
-               false, d3d->dev, "time", &t);
-
-         /* Set OutputSize for snow/bokeh/snowflake shaders */
-         if (draw->pipeline_id <= VIDEO_SHADER_MENU_3)
-         {
-            D3DVIEWPORT9 vp;
-            IDirect3DDevice9_GetViewport(d3d->dev, &vp);
-            {
-               float output_size[4];
-               int reg;
-               output_size[0] = (float)vp.Width;
-               output_size[1] = (float)vp.Height;
-               output_size[2] = 0.0f;
-               output_size[3] = 0.0f;
-               /* Set OutputSize as a full register (float2 occupies one register) */
-               reg = d3d9_hlsl_ctab_find_register(
-                     pd->vs_bytecode, pd->vs_bytecode_dwords,
-                     "OutputSize", NULL, NULL);
-               if (reg >= 0)
-                  d3d9_hlsl_set_vs_const(d3d->dev, reg, output_size, 1);
-               reg = d3d9_hlsl_ctab_find_register(
-                     pd->ps_bytecode, pd->ps_bytecode_dwords,
-                     "OutputSize", NULL, NULL);
-               if (reg >= 0)
-                  d3d9_hlsl_set_ps_const(d3d->dev, reg, output_size, 1);
-            }
-         }
-
-         /* Set alpha for ribbon shaders */
-         if (draw->pipeline_id >= VIDEO_SHADER_MENU_2)
-         {
-            float alpha_val = draw->color ? draw->color[3] : 1.0f;
-            d3d9_hlsl_set_param_1f(pd->vs_bytecode, pd->vs_bytecode_dwords,
-                  true, d3d->dev, "alpha", &alpha_val);
-            d3d9_hlsl_set_param_1f(pd->ps_bytecode, pd->ps_bytecode_dwords,
-                  false, d3d->dev, "alpha", &alpha_val);
-         }
+         const float *ribbon = gfx_display_ribbon_data(p_disp);
+         if (ribbon)
+            d3d9_hlsl_set_vs_const(d3d->dev, fx->vs_ribbon, ribbon, 50);
       }
-      else if (_chain)
+
+      /* Time, for every effect */
+      v4[0] = t;
+      if (fx->vs_time >= 0)
+         d3d9_hlsl_set_vs_const(d3d->dev, fx->vs_time, v4, 1);
+      if (fx->ps_time >= 0)
+         d3d9_hlsl_set_ps_const(d3d->dev, fx->ps_time, v4, 1);
+
+      /* OutputSize, for the quad effects */
+      if (!(fx->flags & GFX_EFFECT_MESH))
       {
-         d3d9_hlsl_set_param_1f(
-               _chain->stock_data.vs_bytecode,
-               _chain->stock_data.vs_bytecode_dwords, true,
-               d3d->dev, "IN.frame_count", &t);
-         d3d9_hlsl_set_param_1f(
-               _chain->stock_data.ps_bytecode,
-               _chain->stock_data.ps_bytecode_dwords, false,
-               d3d->dev, "IN.frame_count", &t);
+         D3DVIEWPORT9 vp;
+         IDirect3DDevice9_GetViewport(d3d->dev, &vp);
+         /* float2 occupies one full register */
+         v4[0] = (float)vp.Width;
+         v4[1] = (float)vp.Height;
+         if (fx->vs_output_size >= 0)
+            d3d9_hlsl_set_vs_const(d3d->dev, fx->vs_output_size, v4, 1);
+         if (fx->ps_output_size >= 0)
+            d3d9_hlsl_set_ps_const(d3d->dev, fx->ps_output_size, v4, 1);
+      }
+      else
+      {
+         /* The alpha, for the mesh effects */
+         v4[0] = draw->color ? draw->color[3] : 1.0f;
+         if (fx->vs_alpha >= 0)
+            d3d9_hlsl_set_vs_const(d3d->dev, fx->vs_alpha, v4, 1);
+         if (fx->ps_alpha >= 0)
+            d3d9_hlsl_set_ps_const(d3d->dev, fx->ps_alpha, v4, 1);
       }
    }
 }
@@ -1442,6 +1439,7 @@ typedef struct
    /* Scratch buffer to avoid per-line malloc/free in font rendering */
    Vertex                       *scratch_verts;
    unsigned                      scratch_capacity; /* in Vertex count */
+   bool xmb_plastic;
 } d3d9_font_t;
 
 static void *d3d9_font_init(void *data,
@@ -1662,6 +1660,14 @@ static void d3d9_font_draw_verts(d3d9_video_t *d3d, d3d9_font_t *font,
          0, sizeof(Vertex));
 }
 
+static void d3d9_font_bind_block(void *data, void *userdata)
+{
+   d3d9_font_t *font = (d3d9_font_t*)data;
+   video_font_raster_block_t *block = (video_font_raster_block_t*)userdata;
+   if (font)
+      font->xmb_plastic = block && block->xmb_plastic;
+}
+
 static void d3d9_font_render_msg(
       void *userdata, void *data,
       const char *msg, size_t msg_len,
@@ -1677,7 +1683,7 @@ static void d3d9_font_render_msg(
    float line_height;
    d3d9_font_t *font  = (d3d9_font_t*)data;
    d3d9_video_t     *d3d   = (d3d9_video_t*)userdata;
-   unsigned          width  = 0;
+   float             width  = 0.0f;
    unsigned          height = 0;
 
    if (!font || !msg || !*msg)
@@ -1691,6 +1697,7 @@ static void d3d9_font_render_msg(
       return;
 
    font_driver_resolve_params(params, &rp);
+   width      = width / rp.x_scale;
    x          = rp.x;
    y          = rp.y;
    scale      = rp.scale;
@@ -1826,7 +1833,10 @@ static void d3d9_font_render_msg(
       if (_chain)
       {
          IDirect3DDevice9_SetVertexShader(d3d->dev, (LPDIRECT3DVERTEXSHADER9)(&_chain->stock_shader)->vprg);
-         IDirect3DDevice9_SetPixelShader(d3d->dev, (LPDIRECT3DPIXELSHADER9)(&_chain->stock_shader)->fprg);
+         IDirect3DDevice9_SetPixelShader(d3d->dev,
+               font->xmb_plastic && _chain->font_plastic_shader
+               ? _chain->font_plastic_shader
+               : (LPDIRECT3DPIXELSHADER9)_chain->stock_shader.fprg);
       }
    }
 
@@ -1890,7 +1900,7 @@ static void d3d9_font_render_msg(
          line_vbuf = !!(verts_s = d3d9_menu_vbuf_map(d3d, \
                   (unsigned)(bytes) * 12, &vb_start)); \
          if (!line_vbuf) \
-            verts_s = d3d9_font_get_scratch(font, (bytes) * 12); \
+            verts_s = d3d9_font_get_scratch(font, (unsigned)(bytes) * 12); \
          if (!(line_ok = !!verts_s)) \
             break; \
          verts_f   = verts_s + fg_off; \
@@ -1951,6 +1961,13 @@ static void d3d9_font_render_msg(
       } while (0)
 #include "../font_layout.h"
 #undef D3D9_FONT_QUAD
+   }
+
+   if (font->xmb_plastic)
+   {
+      hlsl_renderchain_t *_chain = (hlsl_renderchain_t*)d3d->renderchain_data;
+      if (_chain)
+         IDirect3DDevice9_SetPixelShader(d3d->dev, (LPDIRECT3DPIXELSHADER9)(&_chain->stock_shader)->fprg);
    }
 
 }
@@ -2784,62 +2801,82 @@ static void d3d9_hlsl_deinit_progs(hlsl_renderchain_t *chain)
       for (i = 0; i < chain->chain.passes->count; i++)
          d3d9_hlsl_release_programs(&chain->chain.passes->data[i]);
       d3d9_hlsl_release_programs(&chain->stock_shader);
+      if (chain->plastic_shader)
+         IDirect3DPixelShader9_Release(chain->plastic_shader);
+      chain->plastic_shader = NULL;
+      if (chain->font_plastic_shader)
+         IDirect3DPixelShader9_Release(chain->font_plastic_shader);
+      chain->font_plastic_shader = NULL;
    }
 
-   /* The menu effects compiled so far */
-   {
-      unsigned i;
-      for (i = 0; i < 6; i++)
-      {
-         if (!(chain->pipeline_ready & (1u << i)))
-            continue;
-         d3d9_hlsl_release_programs(&chain->pipeline_shaders[i]);
-         hlsl_pass_data_free(&chain->pipeline_data[i]);
-      }
-      chain->pipeline_ready = 0;
-      chain->pipeline_tried = 0;
-   }
 }
 
-/* Menu effect @idx's program (0..5: ribbon, simple ribbon, simple snow,
- * snow, bokeh, snowflake), compiled the first time the effect is drawn
- * rather than all six when the chain is made: at most one is ever on
- * screen. False when it cannot be had, and the effect is not drawn; one
- * that will not compile is not tried again until the chain is remade. */
-static bool hlsl_d3d9_pipeline_ready(hlsl_renderchain_t *chain,
-      LPDIRECT3DDEVICE9 dev, unsigned idx)
+static int d3d9_hlsl_effect_register(const hlsl_pass_data_t *pd,
+      bool vertex, const char *name)
 {
-   const char *src;
-   uint8_t bit;
-   if (idx > 5)
-      return false;
-   bit = (uint8_t)(1u << idx);
-   if (chain->pipeline_ready & bit)
-      return true;
-   if (chain->pipeline_tried & bit)
-      return false;
-   chain->pipeline_tried |= bit;
-   switch (idx)
+   const DWORD *code = vertex ? pd->vs_bytecode : pd->ps_bytecode;
+   size_t dwords     = vertex ? pd->vs_bytecode_dwords : pd->ps_bytecode_dwords;
+   if (!code || !dwords)
+      return -1;
+   return d3d9_hlsl_ctab_find_register(code, dwords, name, NULL, NULL);
+}
+
+static void *gfx_display_d3d9_hlsl_effect_install(void *data,
+      const gfx_display_effect_desc_t *desc)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   struct d3d9_hlsl_effect *fx;
+   if (     !d3d || !d3d->dev || !desc || !desc->hlsl_sm3
+         || d3d9_hlsl_effect_count >= ARRAY_SIZE(d3d9_hlsl_effects))
+      return NULL;
+   fx = &d3d9_hlsl_effects[d3d9_hlsl_effect_count];
+   memset(fx, 0, sizeof(*fx));
+   hlsl_uniform_map_init(&fx->data.vs_map);
+   hlsl_uniform_map_init(&fx->data.ps_map);
+   fx->flags          = desc->flags;
+   if (!d3d9_hlsl_load_program_ex(d3d->dev, &fx->shader, desc->hlsl_sm3,
+            &fx->data))
    {
-      case 0:  src = hlsl_ribbon_program;        break;
-      case 1:  src = hlsl_ribbon_simple_program; break;
-      case 2:  src = hlsl_simple_snow_program;   break;
-      case 3:  src = hlsl_snow_program;          break;
-      case 4:  src = hlsl_bokeh_program;         break;
-      default: src = hlsl_snowflake_program;     break;
+      /* Drawn through the stock shader instead: no programs, and no
+       * registers to set */
+      RARCH_WARN("[D3D9 HLSL] Could not compile a menu effect, it is drawn with the stock shader.\n");
+      d3d9_hlsl_release_programs(&fx->shader);
+      hlsl_pass_data_free(&fx->data);
+      memset(&fx->shader, 0, sizeof(fx->shader));
+      memset(&fx->data, 0, sizeof(fx->data));
+      fx->vs_mvp         = -1;
+      fx->vs_ribbon      = -1;
+      fx->vs_time        = -1;
+      fx->ps_time        = -1;
+      fx->vs_output_size = -1;
+      fx->ps_output_size = -1;
+      fx->vs_alpha       = -1;
+      fx->ps_alpha       = -1;
+      d3d9_hlsl_effect_count++;
+      return fx;
    }
-   hlsl_uniform_map_init(&chain->pipeline_data[idx].vs_map);
-   hlsl_uniform_map_init(&chain->pipeline_data[idx].ps_map);
-   chain->pipeline_data[idx].vs_bytecode = NULL;
-   chain->pipeline_data[idx].ps_bytecode = NULL;
-   if (!d3d9_hlsl_load_program_ex(dev, &chain->pipeline_shaders[idx], src,
-            &chain->pipeline_data[idx]))
+   /* Found once, rather than read out of the bytecode every frame */
+   fx->vs_mvp         = d3d9_hlsl_effect_register(&fx->data, true,  "modelViewProj");
+   fx->vs_ribbon      = d3d9_hlsl_effect_register(&fx->data, true,  "Ribbon");
+   fx->vs_time        = d3d9_hlsl_effect_register(&fx->data, true,  "time");
+   fx->ps_time        = d3d9_hlsl_effect_register(&fx->data, false, "time");
+   fx->vs_output_size = d3d9_hlsl_effect_register(&fx->data, true,  "OutputSize");
+   fx->ps_output_size = d3d9_hlsl_effect_register(&fx->data, false, "OutputSize");
+   fx->vs_alpha       = d3d9_hlsl_effect_register(&fx->data, true,  "alpha");
+   fx->ps_alpha       = d3d9_hlsl_effect_register(&fx->data, false, "alpha");
+   d3d9_hlsl_effect_count++;
+   return fx;
+}
+
+static void d3d9_hlsl_effects_free(void)
+{
+   unsigned i;
+   for (i = 0; i < d3d9_hlsl_effect_count; i++)
    {
-      RARCH_WARN("[D3D9 HLSL] Could not compile menu effect %u, it is not drawn.\n", idx);
-      return false;
+      d3d9_hlsl_release_programs(&d3d9_hlsl_effects[i].shader);
+      hlsl_pass_data_free(&d3d9_hlsl_effects[i].data);
    }
-   chain->pipeline_ready |= bit;
-   return true;
+   d3d9_hlsl_effect_count = 0;
 }
 
 static void hlsl_d3d9_renderchain_free(void *data)
@@ -2917,22 +2954,42 @@ static bool hlsl_d3d9_renderchain_init(
             stock_hlsl_program, &chain->stock_data))
       return false;
 
+   {
+      char source[1536];
+      D3DBlob code = NULL;
+      size_t len = xmb_plastic_source(source, sizeof(source),
+            XMB_PLASTIC_SM3_PREFIX, "return plastic;}", false);
+      if (len && d3d_compile(source, len, NULL, "main", "ps_3_0", &code))
+         IDirect3DDevice9_CreatePixelShader(dev,
+               (const DWORD*)code->lpVtbl->GetBufferPointer(code),
+               &chain->plastic_shader);
+      if (code)
+         code->lpVtbl->Release(code);
+   }
+   {
+      char source[1536];
+      D3DBlob code = NULL;
+      size_t len = xmb_plastic_source(source, sizeof(source),
+            XMB_PLASTIC_SM3_PREFIX, "return plastic;}", true);
+      if (len && d3d_compile(source, len, NULL, "main", "ps_3_0", &code))
+         IDirect3DDevice9_CreatePixelShader(dev,
+               (const DWORD*)code->lpVtbl->GetBufferPointer(code),
+               &chain->font_plastic_shader);
+      if (code)
+         code->lpVtbl->Release(code);
+   }
+
    IDirect3DDevice9_SetVertexShader(dev, (LPDIRECT3DVERTEXSHADER9)(&chain->stock_shader)->vprg);
    IDirect3DDevice9_SetPixelShader(dev, (LPDIRECT3DPIXELSHADER9)(&chain->stock_shader)->fprg);
-
-   /* The menu effects' programs are compiled when first drawn; see
-    * hlsl_d3d9_pipeline_ready */
-   chain->pipeline_ready = 0;
-   chain->pipeline_tried = 0;
 
    return true;
 }
 
-/* The output size of @pass's scale for an input of @in_w x @in_h, into
- * *out_w and *out_h */
+/* The output size of @pass's scale for an input of @in_w x @in_h, the
+ * core's frame being @orig_dims, into *out_w and *out_h */
 static void d3d9_hlsl_pass_out_size(const hlsl_renderchain_t *chain,
       const struct shader_pass *pass, unsigned in_w, unsigned in_h,
-      unsigned *out_w, unsigned *out_h)
+      unsigned orig_dims, unsigned *out_w, unsigned *out_h)
 {
    switch (pass->info.pass->fbo.type_x)
    {
@@ -2945,6 +3002,9 @@ static void d3d9_hlsl_pass_out_size(const hlsl_renderchain_t *chain,
       case RARCH_SCALE_INPUT:
          *out_w = pass->info.pass->fbo.scale_x * in_w;
          break;
+      case RARCH_SCALE_ORIGINAL:
+         *out_w = pass->info.pass->fbo.scale_x * VIDEO_SCALE_W(orig_dims);
+         break;
    }
    switch (pass->info.pass->fbo.type_y)
    {
@@ -2956,6 +3016,9 @@ static void d3d9_hlsl_pass_out_size(const hlsl_renderchain_t *chain,
          break;
       case RARCH_SCALE_INPUT:
          *out_h = pass->info.pass->fbo.scale_y * in_h;
+         break;
+      case RARCH_SCALE_ORIGINAL:
+         *out_h = pass->info.pass->fbo.scale_y * VIDEO_SCALE_H(orig_dims);
          break;
    }
 }
@@ -3025,7 +3088,8 @@ static void d3d9_hlsl_renderchain_run(d3d9_video_t *d3d,
       IDirect3DDevice9_SetRenderTarget(chain->chain.dev, 0, target);
 
       d3d9_hlsl_pass_out_size(chain, from_pass, current_width,
-            current_height, &out_width, &out_height);
+            current_height, VIDEO_SCALE_PACK(width, height),
+            &out_width, &out_height);
 
       /* Clear out whole FBO. */
       viewport.Width  = VIDEO_SCALE_W(to_pass->info.tex_dims);
@@ -5437,8 +5501,13 @@ static void d3d9_hlsl_ensure_compiler(void)
          dll = LoadLibraryA(names[i]);
       if (dll)
       {
-         d3d9_pCompile    = (PFN_D3DCOMPILE)GetProcAddress(dll, "D3DCompile");
-         d3d9_pPreprocess = (PFN_D3DPREPROCESS)GetProcAddress(dll, "D3DPreprocess");
+         /* Through void (*)(void), which casts to any function pointer
+          * without -Wcast-function-type taking FARPROC's () for a
+          * mismatch */
+         d3d9_pCompile    = (PFN_D3DCOMPILE)(void (*)(void))
+            GetProcAddress(dll, "D3DCompile");
+         d3d9_pPreprocess = (PFN_D3DPREPROCESS)(void (*)(void))
+            GetProcAddress(dll, "D3DPreprocess");
          if (d3d9_pCompile)
          {
             RARCH_LOG("[D3D9 HLSL] Loaded D3DCompile from %s.\n", names[i]);
@@ -6746,6 +6815,12 @@ static hlsl_renderchain_t *d3d9_hlsl_views_chain_new(d3d9_video_t *d3d,
    c->view              = view;
    hlsl_uniform_map_init(&c->stock_data.vs_map);
    hlsl_uniform_map_init(&c->stock_data.ps_map);
+   c->plastic_shader = main->plastic_shader;
+   if (c->plastic_shader)
+      IDirect3DPixelShader9_AddRef(c->plastic_shader);
+   c->font_plastic_shader = main->font_plastic_shader;
+   if (c->font_plastic_shader)
+      IDirect3DPixelShader9_AddRef(c->font_plastic_shader);
    c->stock_shader      = main->stock_shader;
    if (c->stock_shader.vprg)
       IDirect3DVertexShader9_AddRef(
@@ -6808,12 +6883,38 @@ static hlsl_renderchain_t *d3d9_hlsl_views_chain_new(d3d9_video_t *d3d,
    if (FAILED(IDirect3DTexture9_GetLevelDesc(main->chain.prev.tex[0], 0,
                &desc)))
       goto error;
+#ifdef D3D9_HW_RENDER
+   /* A hardware frame's views are copied on the GPU, as they lie */
+   if ((c->hw = d3d->views.hw_frame) && (!d3d->hw.tex
+            || FAILED(IDirect3DTexture9_GetLevelDesc(d3d->hw.tex, 0, &desc))))
+      goto error;
+#endif
    for (i = 0; i < TEXTURES; i++)
    {
-      if (     FAILED(IDirect3DDevice9_CreateVertexBuffer(c->chain.dev,
+      if (FAILED(IDirect3DDevice9_CreateVertexBuffer(c->chain.dev,
                   4 * sizeof(struct Vertex), D3DUSAGE_WRITEONLY, 0,
-                  D3DPOOL_DEFAULT, &c->chain.prev.vertex_buf[i], NULL))
-            || FAILED(d3d9_tex_create(c->chain.dev, tw, th, 1,
+                  D3DPOOL_DEFAULT, &c->chain.prev.vertex_buf[i], NULL)))
+         goto error;
+      if (c->hw)
+      {
+         LPDIRECT3DSURFACE9 surf = NULL;
+         if (FAILED(IDirect3DDevice9_CreateTexture(c->chain.dev, tw, th, 1,
+                     D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT,
+                     (LPDIRECT3DTEXTURE9*)&c->chain.prev.tex[i], NULL)))
+         {
+            c->chain.prev.tex[i] = NULL;
+            goto error;
+         }
+         /* What a view smaller than it leaves is black, as a software
+          * frame's texture is */
+         if (SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(
+                     (LPDIRECT3DTEXTURE9)c->chain.prev.tex[i], 0, &surf)))
+         {
+            IDirect3DDevice9_ColorFill(c->chain.dev, surf, NULL, 0);
+            IDirect3DSurface9_Release(surf);
+         }
+      }
+      else if (FAILED(d3d9_tex_create(c->chain.dev, tw, th, 1,
                   0, desc.Format,
                   (LPDIRECT3DTEXTURE9*)&c->chain.prev.tex[i])))
          goto error;
@@ -6837,15 +6938,25 @@ static void d3d9_hlsl_views_free_chains(d3d9_video_t *d3d, unsigned first)
    }
 }
 
-/* A preset chain for each of the map's views [0, count) that has none */
+/* A preset chain for each of the map's views [0, count) that has none,
+ * or one made for the other kind of frame */
 static void d3d9_hlsl_views_build_chains(d3d9_video_t *d3d,
       const video_views_map_t *map)
 {
    unsigned i;
    for (i = 0; i < d3d->views.chains.count && i < map->num_views; i++)
+   {
+      hlsl_renderchain_t *c = (hlsl_renderchain_t*)
+         d3d->views.chains.preset[i];
+      if (c && c->hw != d3d->views.hw_frame)
+      {
+         hlsl_d3d9_renderchain_free(c);
+         d3d->views.chains.preset[i] = NULL;
+      }
       if (!d3d->views.chains.preset[i])
          d3d->views.chains.preset[i] = d3d9_hlsl_views_chain_new(d3d, i,
                map->views[i].width, map->views[i].height);
+   }
 }
 
 /* The MVP that puts a pass's quad over @dst within viewport @vp, turned
@@ -6905,9 +7016,78 @@ static void d3d9_hlsl_views_draw_pass(d3d9_video_t *d3d,
       (LPDIRECT3DPIXELSHADER9)(d)->views.ps[i])
 #include "../common/d3d9_views.h"
 
+#include "d3d_sm3_shaders/effects/bloom_sm3.hlsl.h"
+
+static bool d3d9_hlsl_bloom_ps_make(d3d9_video_t *d3d)
+{
+   bool ok;
+   D3DBlob code = NULL;
+   if (!d3d_compile(bloom_sm3_ps_source, strlen(bloom_sm3_ps_source), "bloom", "main_fragment", "ps_3_0",
+            &code))
+      return false;
+   ok = SUCCEEDED(IDirect3DDevice9_CreatePixelShader(d3d->dev,
+            (const DWORD*)code->lpVtbl->GetBufferPointer(code),
+            (LPDIRECT3DPIXELSHADER9*)&d3d->bloom.ps));
+   d3d->bloom.ps_reg = d3d9_hlsl_ctab_find_register(
+         (const DWORD*)code->lpVtbl->GetBufferPointer(code),
+         code->lpVtbl->GetBufferSize(code) / sizeof(DWORD), "p",
+         NULL, NULL);
+   code->lpVtbl->Release(code);
+   return ok;
+}
+
+#define D3D9B_FN(name) d3d9_hlsl_##name
+#define D3D9B_FREE(d) IDirect3DPixelShader9_Release((LPDIRECT3DPIXELSHADER9)(d)->bloom.ps)
+#define D3D9B_BIND(d) IDirect3DDevice9_SetPixelShader((d)->dev, (LPDIRECT3DPIXELSHADER9)(d)->bloom.ps)
+#include "../common/d3d9_bloom.h"
+
+
+#ifdef D3D9_HW_RENDER
+/* View @v of the core's texture @src copied into @c's frame for this
+ * draw, the texels as they are; false if it can't be */
+static bool d3d9_hlsl_views_hw_copy(hlsl_renderchain_t *c,
+      LPDIRECT3DTEXTURE9 src, const struct retro_video_view *v)
+{
+   RECT from, to;
+   LPDIRECT3DSURFACE9 s  = NULL;
+   LPDIRECT3DSURFACE9 t  = NULL;
+   bool ok               = false;
+   unsigned slot         = c->chain.prev.ptr;
+   unsigned dims         = VIDEO_SCALE_PACK(v->width, v->height);
+   LPDIRECT3DTEXTURE9 dst = (LPDIRECT3DTEXTURE9)c->chain.prev.tex[slot];
+   if (     !src || !dst
+         || FAILED(IDirect3DTexture9_GetSurfaceLevel(src, 0, &s))
+         || FAILED(IDirect3DTexture9_GetSurfaceLevel(dst, 0, &t)))
+      goto end;
+   /* A larger view this slot held before leaves black behind */
+   if (c->chain.prev.last_dims[slot] != dims)
+      IDirect3DDevice9_ColorFill(c->chain.dev, t, NULL, 0);
+   from.left   = (LONG)v->x;
+   from.top    = (LONG)v->y;
+   from.right  = (LONG)(v->x + v->width);
+   from.bottom = (LONG)(v->y + v->height);
+   to.left     = 0;
+   to.top      = 0;
+   to.right    = (LONG)v->width;
+   to.bottom   = (LONG)v->height;
+   /* The slot's last_dims stays the size its vertices were made for:
+    * the first pass makes them again when the view's differs, and the
+    * chain's end records the new one */
+   ok = SUCCEEDED(IDirect3DDevice9_StretchRect(c->chain.dev, s, &from, t,
+            &to, D3DTEXF_POINT));
+end:
+   if (s)
+      IDirect3DSurface9_Release(s);
+   if (t)
+      IDirect3DSurface9_Release(t);
+   return ok;
+}
+#endif
+
 /* @c's last pass over @dst, cut to @cut; with @again its frame was run
  * for an earlier placement. Each view of a software frame is written
- * straight from it into the chain's own texture. */
+ * straight from it into the chain's own texture, of a hardware frame
+ * copied out of the core's on the GPU. */
 static void d3d9_hlsl_views_draw_pass(d3d9_video_t *d3d,
       const struct d3d9_views_draw *d, void *data,
       const video_views_rect_t *dst, const video_views_rect_t *cut,
@@ -6918,10 +7098,27 @@ static void d3d9_hlsl_views_draw_pass(d3d9_video_t *d3d,
    hlsl_renderchain_t *c            = (hlsl_renderchain_t*)data;
    const struct retro_video_view *v = &d->video_info->views.views[c->view];
 
+#ifdef D3D9_HW_RENDER
+   /* Made for the other kind of frame: made again on the next */
+   if (c->hw != d3d->views.hw_frame)
+      return;
+#endif
    if (!again)
    {
       unsigned old  = c->chain.passes->data[0].info.tex_dims;
       unsigned size = d->rects[c->view].dims;
+#ifdef D3D9_HW_RENDER
+      if (c->hw)
+      {
+         /* Its render targets are made at the view's size, with the
+          * map: one larger than them is not drawn */
+         if (     v->width  > VIDEO_SCALE_W(old)
+               || v->height > VIDEO_SCALE_H(old)
+               || !d3d9_hlsl_views_hw_copy(c, d->tex, v))
+            return;
+      }
+      else
+#endif
       if (!d3d9_hlsl_renderchain_fit_frame(&c->chain, v->width, v->height))
          return;
       if (     c->sized_dims != size
@@ -6934,6 +7131,18 @@ static void d3d9_hlsl_views_draw_pass(d3d9_video_t *d3d,
                &c->view_vp);
          c->sized_dims     = size;
       }
+#ifdef D3D9_HW_RENDER
+      /* Read as it was copied: nothing to upload */
+      if (c->hw)
+      {
+         c->chain.hw_tex = (LPDIRECT3DTEXTURE9)
+            c->chain.prev.tex[c->chain.prev.ptr];
+         d3d9_hlsl_renderchain_run(d3d, c, NULL, v->width, v->height, 0,
+               &c->last_dims);
+         c->chain.hw_tex = NULL;
+      }
+      else
+#endif
       d3d9_hlsl_renderchain_run(d3d, c, (const uint8_t*)d->frame
             + (size_t)v->y * d->pitch + (size_t)v->x * c->chain.pixel_size,
             v->width, v->height, d->pitch, &c->last_dims);
@@ -7163,6 +7372,10 @@ static void d3d9_hlsl_hw_context_destroy(d3d9_video_t *d3d)
    d3d9_hlsl_hw_take_texture(d3d, NULL);
    d3d->hw.lost = true;
    hwr          = video_driver_get_hw_context();
+#ifdef HAVE_RUNAHEAD
+   /* Managed states may hold objects of the context about to go */
+   serialization_clear_history();
+#endif
    if (hwr->context_destroy)
       hwr->context_destroy();
 }
@@ -7248,42 +7461,6 @@ static bool d3d9_hlsl_hw_ring_install(void *data, const void *image,
    return true;
 }
 
-/* One device, one command stream: a frame issued is a frame done */
-static bool d3d9_hlsl_hw_ring_fence_new(void *data, void **fence)
-{
-   HANDLE ev;
-   (void)data;
-   if (!fence || !(ev = CreateEvent(NULL, FALSE, FALSE, NULL)))
-      return false;
-   *fence = (void*)ev;
-   return true;
-}
-
-static void d3d9_hlsl_hw_ring_fence_free(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      CloseHandle((HANDLE)fence);
-}
-
-static void d3d9_hlsl_hw_ring_fence_signal(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      SetEvent((HANDLE)fence);
-}
-
-static bool d3d9_hlsl_hw_ring_fence_wait(void *data, void *fence,
-      unsigned timeout_us)
-{
-   (void)data;
-   if (!fence)
-      return true;
-   return WaitForSingleObject((HANDLE)fence,
-         timeout_us == HW_RING_WAIT_FOREVER
-         ? INFINITE : (timeout_us + 999) / 1000) == WAIT_OBJECT_0;
-}
-
 static void d3d9_hlsl_hw_init(d3d9_video_t *d3d, const video_info_t *info)
 {
    d3d->hw.shared                    = false;
@@ -7321,6 +7498,7 @@ static void d3d9_hlsl_deinitialize(d3d9_video_t *d3d)
 
 #ifdef D3D9_VIEWS
    /* Its targets are in the default pool, which a reset drops. */
+   d3d9_hlsl_bloom_free(d3d);
    d3d9_hlsl_views_release(d3d);
 #endif
 
@@ -7352,6 +7530,8 @@ static void d3d9_hlsl_deinitialize(d3d9_video_t *d3d)
       IDirect3DVertexBuffer9_Release(d3d9_hlsl_menu_pipeline_vbo);
       d3d9_hlsl_menu_pipeline_vbo = NULL;
    }
+   d3d9_hlsl_menu_pipeline_mesh_id = 0;
+   d3d9_hlsl_effects_free();
 
    if (d3d9_hlsl_overlay_decl)
    {
@@ -7412,6 +7592,10 @@ static void d3d9_hlsl_log_info(const struct LinkInfo *info)
       case RARCH_SCALE_ABSOLUTE:
          RARCH_LOG("Absolute @ %u px\n", info->pass->fbo.abs_x);
          break;
+
+      case RARCH_SCALE_ORIGINAL:
+         RARCH_LOG("Original @ %fx\n", info->pass->fbo.scale_x);
+         break;
    }
 
    RARCH_LOG("\tScale type (Y): ");
@@ -7428,6 +7612,10 @@ static void d3d9_hlsl_log_info(const struct LinkInfo *info)
 
       case RARCH_SCALE_ABSOLUTE:
          RARCH_LOG("Absolute @ %u px\n", info->pass->fbo.abs_y);
+         break;
+
+      case RARCH_SCALE_ORIGINAL:
+         RARCH_LOG("Original @ %fx\n", info->pass->fbo.scale_y);
          break;
    }
 
@@ -7523,6 +7711,7 @@ static bool d3d9_hlsl_init_chain(d3d9_video_t *d3d,
    struct LinkInfo link_info;
 #ifndef _XBOX
    unsigned current_width, current_height, out_width, out_height;
+   unsigned orig_dims;
 #endif
    unsigned i           = 0;
    settings_t *settings = config_get_ptr();
@@ -7564,6 +7753,9 @@ static bool d3d9_hlsl_init_chain(d3d9_video_t *d3d,
    d3d9_hlsl_log_info(&link_info);
 
 #ifndef _XBOX
+   /* The largest frame the core can send; current_* moves on with
+    * each pass, and an "original" pass is sized from this instead */
+   orig_dims      = link_info.tex_dims;
    current_width  = VIDEO_SCALE_W(link_info.tex_dims);
    current_height = VIDEO_SCALE_H(link_info.tex_dims);
    out_width      = 0;
@@ -7582,6 +7774,9 @@ static bool d3d9_hlsl_init_chain(d3d9_video_t *d3d,
          case RARCH_SCALE_INPUT:
             out_width = link_info.pass->fbo.scale_x * current_width;
             break;
+         case RARCH_SCALE_ORIGINAL:
+            out_width = link_info.pass->fbo.scale_x * VIDEO_SCALE_W(orig_dims);
+            break;
       }
       switch (link_info.pass->fbo.type_y)
       {
@@ -7593,6 +7788,9 @@ static bool d3d9_hlsl_init_chain(d3d9_video_t *d3d,
             break;
          case RARCH_SCALE_INPUT:
             out_height = link_info.pass->fbo.scale_y * current_height;
+            break;
+         case RARCH_SCALE_ORIGINAL:
+            out_height = link_info.pass->fbo.scale_y * VIDEO_SCALE_H(orig_dims);
             break;
       }
 
@@ -8568,6 +8766,9 @@ static void d3d9_hlsl_free(void *data)
       win32_destroy_window();
 #endif
    }
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
+#endif
    free(d3d);
 }
 
@@ -8593,7 +8794,9 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
 #else
    bool menu_is_alive                  = false;
 #endif
+#ifdef HAVE_OVERLAY
    bool overlay_behind_menu            = video_info->overlay_behind_menu;
+#endif
 #ifdef HAVE_GFX_WIDGETS
    bool widgets_active                 = video_info->widgets_active;
 #endif
@@ -8712,8 +8915,18 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
 #ifdef D3D9_VIEWS
    d3d->views.frame_dims = VIDEO_SCALE_PACK(frame_width, frame_height);
 #ifdef D3D9_HW_RENDER
-   /* A core's texture is drawn whole */
-   if (!hw_frame)
+   /* A core's texture has its views drawn straight from it, where they
+    * lie, or through a preset from copies of them made on the GPU */
+   d3d->views.hw_frame = hw_frame;
+   if (     hw_frame && d3d9_hlsl_views_preset(d3d)
+         && video_info->views.num_views && !d3d->views.hw_seen)
+   {
+      d3d->views.hw_seen = true;
+      RARCH_LOG("[D3D9 HLSL] Views' presets have each view of a hardware "
+            "frame copied out of the core's texture.\n");
+   }
+   /* None handed over: nothing to draw them from */
+   if (!hw_frame || d3d->hw.tex)
 #endif
    views = d3d9_hlsl_views_setup(d3d, video_info, msg,
          d3d->menu && d3d->menu->enabled, &views_blend, &views_direct,
@@ -8786,6 +8999,12 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
       d.tex_dims   = first->info.tex_dims;
       d.filter     = (DWORD)d3d_translate_filter(first->info.pass->filter);
       d.rotation   = d3d->dev_rotation;
+#ifdef D3D9_HW_RENDER
+      /* The core's texture, as the first pass was sized for it */
+      if (hw_frame)
+         d.tex     = _chain->chain.hw_tex;
+      else
+#endif
       if (views_direct)
       {
          unsigned src_pitch = pitch;
@@ -8802,10 +9021,15 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
             d3d9_sw_fb_src_end(&d3d->sw_fb, frame, d.tex);
          }
       }
-      d3d9_hlsl_views_render(d3d, &d, view_chains, views_blend,
-            views_direct);
+      if (d.tex)
+         d3d9_hlsl_views_render(d3d, &d, view_chains, views_blend,
+               views_direct);
       if (!views_direct)
          d3d9_hlsl_views_end(view_chains);
+#ifdef D3D9_HW_RENDER
+      /* views_render unbound it: the core draws into it next */
+      _chain->chain.hw_tex = NULL;
+#endif
       IDirect3DDevice9_SetVertexShader(d3d->dev,
             (LPDIRECT3DVERTEXSHADER9)_chain->stock_shader.vprg);
       IDirect3DDevice9_SetPixelShader(d3d->dev,
@@ -8862,17 +9086,10 @@ static bool d3d9_hlsl_frame_body(void *data, const void *frame,
          &video_info->views_layout, d3d9_hlsl_views_allowed(d3d));
    if (!views_per_eye)
       d3d9_hlsl_vv_target_drop(d3d, &d3d->views.ui_target, &d3d->views.ui);
-   /* Drawn and composited only when there is UI; overlays are hidden.
-    * No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
+   /* Drawn and composited only when there is UI; overlays are hidden. */
    views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
          d3d->menu->enabled, msg, statistics_show,
-         widgets_active && gfx_widgets_visible(video_info))
-#else
-   views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
-         d3d->menu->enabled, msg, statistics_show, false)
-#endif
+         video_info->widgets_visible)
       && d3d->views.layer
       && d3d9_hlsl_vv_target_ensure(d3d, &d3d->views.ui_target,
             &d3d->views.ui, video_info->views_layout.ui_dims);
@@ -9456,7 +9673,13 @@ static void d3d9_hlsl_frame_mem_free(void *data, uintptr_t id)
 {
    d3d9_video_t *d3d = (d3d9_video_t*)data;
    if (d3d)
+   {
+#ifdef HAVE_THREADS
+      if (gfx_cpu_menu_memory_free(&d3d->menu_mem, id))
+         return;
+#endif
       d3d9_frame_mem_free(&d3d->sw_fb, id);
+   }
 }
 #endif
 
@@ -9480,6 +9703,22 @@ static void d3d9_hlsl_invalidate_hw_render_cache(void *data)
    d3d->hw.ring_tex = NULL;
    d3d9_hlsl_hw_leave(d3d);
 }
+#endif
+
+#ifdef HAVE_THREADS
+static void *d3d9_hlsl_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   return gfx_cpu_menu_memory_alloc(d3d ? &d3d->menu_mem : NULL, size, id);
+}
+#ifndef D3D9_VIEWS
+static void d3d9_hlsl_menu_mem_free(void *data, uintptr_t id)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (d3d)
+      gfx_cpu_menu_memory_free(&d3d->menu_mem, id);
+}
+#endif
 #endif
 
 static const video_poke_interface_t d3d9_hlsl_poke_interface = {
@@ -9524,10 +9763,10 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    d3d9_hlsl_get_last_present_time,
 #ifdef D3D9_HW_RENDER
    d3d9_hlsl_hw_ring_install,
-   d3d9_hlsl_hw_ring_fence_new,
-   d3d9_hlsl_hw_ring_fence_free,
-   d3d9_hlsl_hw_ring_fence_signal,
-   d3d9_hlsl_hw_ring_fence_wait,
+   hw_fence_issued_new, /* one device, one command stream */
+   hw_fence_issued_free,
+   hw_fence_issued_signal,
+   hw_fence_issued_wait,
 #else
    NULL, /* hw_ring_install */
    NULL, /* hw_ring_fence_new */
@@ -9541,20 +9780,45 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    d3d9_hlsl_update_texture,
-   d3d9_hlsl_get_swap_interval_cap
-#ifdef D3D9_VIEWS
-   ,
+   d3d9_hlsl_get_swap_interval_cap,
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
+#ifdef D3D9_VIEWS
    d3d9_hlsl_get_last_present_wait,
    d3d9_hlsl_set_view_count,
+#else
+   NULL, /* get_last_present_wait */
+   NULL, /* set_view_count */
+#endif
    NULL, /* hw_context_destroying */
    NULL, /* get_headset_refresh */
    NULL, /* set_frame_format */
+#ifdef D3D9_VIEWS
    d3d9_hlsl_frame_mem_alloc,
    d3d9_hlsl_frame_mem_ready,
-   d3d9_hlsl_frame_mem_free
+   d3d9_hlsl_frame_mem_free,
+#else
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_ready,
+   d3d9_hlsl_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
 #endif
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   d3d9_hlsl_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void d3d9_hlsl_get_poke_interface(void *data,
@@ -9767,7 +10031,7 @@ static font_renderer_t d3d9_hlsl_font = {
    d3d9_font_render_msg,
    "d3d9_hlsl",
    d3d9_font_get_glyph,
-   NULL, /* bind_block */
+   d3d9_font_bind_block,
    NULL, /* flush */
    d3d9_font_get_message_width,
    d3d9_font_get_line_metrics
@@ -9832,5 +10096,21 @@ gfx_display_ctx_driver_t gfx_display_ctx_d3d9_hlsl = {
    true,
    true,
    gfx_display_d3d9_hlsl_scissor_begin,
-   gfx_display_d3d9_hlsl_scissor_end
+   gfx_display_d3d9_hlsl_scissor_end,
+   NULL,
+#ifdef D3D9_VIEWS
+   d3d9_hlsl_bloom_begin,
+   d3d9_hlsl_bloom_end,
+#else
+   NULL, NULL,
+#endif
+   NULL,                                     /* bloom_composite */
+   gfx_display_d3d9_hlsl_effect_install,
+   NULL,                                     /* media_shader_draw */
+#ifdef D3D9_VIEWS
+   d3d9_hlsl_blur_rect,
+#else
+   NULL,
+#endif
+   NULL /* music_upload_row */,
 };

@@ -1,4 +1,5 @@
 /* Real option handlers and runloop setters, with driver events counted. */
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 #include <string/stdstring.h>
@@ -26,6 +27,7 @@ static bool allow_timeskip = true;
 static unsigned starts;
 static unsigned stops;
 static unsigned nonblock_updates;
+static unsigned ff_ends;
 static unsigned frame_limit_updates;
 static unsigned failures;
 static char reply[1024];
@@ -33,6 +35,32 @@ static char reply[1024];
 #define CHECK(test) do { if (!(test)) { \
    fprintf(stderr, "FAIL line %u: %s\n", (unsigned)__LINE__, #test); \
    failures++; } } while (0)
+
+/* the volume setter's on-screen message and its log, and the driver */
+static unsigned volume_sets;
+static float    volume_set;
+const char *msg_hash_to_str(enum msg_hash_enums msg) { (void)msg; return "msg"; }
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+void audio_set_float(enum audio_action action, float val)
+{
+   if (action == AUDIO_ACTION_VOLUME_GAIN)
+   {
+      volume_sets++;
+      volume_set = val;
+   }
+}
+void msg_queue_push(msg_queue_t *queue, const char *msg, unsigned prio,
+      unsigned duration, char *title, enum message_queue_icon icon,
+      enum message_queue_category category)
+{
+   (void)queue; (void)msg; (void)prio; (void)duration; (void)title;
+   (void)icon; (void)category;
+}
+size_t msg_queue_size(msg_queue_t *queue) { (void)queue; return 0; }
+void msg_queue_clear(msg_queue_t *queue) { (void)queue; }
+void ui_companion_driver_msg_queue_push(const char *msg, unsigned priority,
+      unsigned duration, bool flush)
+{ (void)msg; (void)priority; (void)duration; (void)flush; }
 
 settings_t *config_get_ptr(void) { return &settings; }
 input_driver_state_t *input_state_get_ptr(void) { return &input_st; }
@@ -83,6 +111,8 @@ char *dir_get_ptr(enum rarch_dir_type type)
 const char *path_get(enum rarch_path_type type)
 { (void)type; return ""; }
 void driver_set_nonblock_state(void) { nonblock_updates++; }
+void audio_driver_fastforward_end(void)
+{ CHECK(nonblock_updates == 1); ff_ends++; }
 bool netplay_driver_ctl(enum rarch_netplay_ctl_state state, void *data)
 { (void)data; CHECK(state == RARCH_NETPLAY_CTL_ALLOW_TIMESKIP); return allow_timeskip; }
 
@@ -242,17 +272,18 @@ int main(void)
    CHECK(AUDIO_FLAGS_GET(&audio_st) & AUDIO_FLAG_MUTED);
    CHECK(set(&cmd, "fast_forward on"));
    CHECK(nonblock_updates == 1 && frame_limit_updates == 1);
+   CHECK(ff_ends == 0);
    video_st.frame_time_count = 10;
    CHECK(set(&cmd, "fast_forward off"));
    CHECK(!(runloop_st->flags & RUNLOOP_FLAG_FASTMOTION));
    CHECK(!(input_st.flags & INP_FLAG_NONBLOCKING));
    CHECK(!(AUDIO_FLAGS_GET(&audio_st) & AUDIO_FLAG_MUTED));
    CHECK(video_st.frame_time_count == 0);
-   CHECK(runloop_st->fastforward_after_frames == 1);
+   CHECK(ff_ends == 1);
    CHECK(nonblock_updates == 2 && frame_limit_updates == 1);
    CHECK(!cmd.state[RARCH_FAST_FORWARD_KEY]);
    CHECK(set(&cmd, "fast_forward off"));
-   CHECK(nonblock_updates == 2);
+   CHECK(nonblock_updates == 2 && ff_ends == 1);
 
    hardcore = true;
    CHECK(!set(&cmd, "slow_motion on"));
@@ -324,22 +355,22 @@ int main(void)
 
    {
       static uint8_t wram[16];
-      static rarch_memory_descriptor_t descs[2];
+      static struct retro_memory_descriptor descs[2];
 
       cmd.error = false;
       CHECK(!command_get_memory_map(&cmd, ""));
       CHECK(cmd.error && strstr(reply, "no memory map"));
 
-      descs[0].core.flags     = RETRO_MEMDESC_SYSTEM_RAM;
-      descs[0].core.ptr       = wram;
-      descs[0].core.start     = 0x7e0000;
-      descs[0].core.len       = sizeof(wram);
-      descs[0].core.addrspace = "WRAM";
-      descs[1].core.flags     = RETRO_MEMDESC_CONST | RETRO_MEMDESC_BIGENDIAN;
-      descs[1].core.start     = 0x8000;
-      descs[1].core.select    = 0xff8000;
-      descs[1].core.disconnect= 0x7f0000;
-      descs[1].core.len       = 0x400000;
+      descs[0].flags     = RETRO_MEMDESC_SYSTEM_RAM;
+      descs[0].ptr       = wram;
+      descs[0].start     = 0x7e0000;
+      descs[0].len       = sizeof(wram);
+      descs[0].addrspace = "WRAM";
+      descs[1].flags     = RETRO_MEMDESC_CONST | RETRO_MEMDESC_BIGENDIAN;
+      descs[1].start     = 0x8000;
+      descs[1].select    = 0xff8000;
+      descs[1].disconnect= 0x7f0000;
+      descs[1].len       = 0x400000;
       runloop_st->system.mmaps.descriptors     = descs;
       runloop_st->system.mmaps.num_descriptors = 2;
 
@@ -407,6 +438,38 @@ int main(void)
    CHECK(!command_set_input(&cmd, "1 start 1"));
    CHECK(cmd.error && !input_st.cmd_input);
    hardcore = false;
+
+   /* the volume: set outright, held to its range, read with '.' in
+    * any locale, and stored as the value sent rather than a sum */
+   settings.floats.audio_volume = 0.0f;
+   volume_sets                  = 0;
+   CHECK(set(&cmd, "volume -6.5"));
+   CHECK(!strcmp(reply, "volume\t-6.5\n"));
+   CHECK(settings.floats.audio_volume == -6.5f);
+   CHECK(volume_sets == 1 && volume_set == -6.5f);
+   CHECK(set(&cmd, "volume -6.5"));
+   CHECK(volume_sets == 1);
+   CHECK(set(&cmd, "volume 0.1"));
+   CHECK(settings.floats.audio_volume == 0.1f && volume_set == 0.1f);
+   CHECK(set(&cmd, "volume -80") && settings.floats.audio_volume == -80.0f);
+   CHECK(set(&cmd, "volume 12") && settings.floats.audio_volume == 12.0f);
+   volume_sets = 0;
+   CHECK(!set(&cmd, "volume 12.5") && cmd.error);
+   CHECK(!set(&cmd, "volume -80.5") && cmd.error);
+   CHECK(!set(&cmd, "volume nan") && cmd.error);
+   CHECK(!set(&cmd, "volume loud") && cmd.error);
+   CHECK(!set(&cmd, "volume 3dB") && cmd.error);
+   CHECK(!set(&cmd, "volume -6,5") && cmd.error);
+   CHECK(!set(&cmd, "volume on") && cmd.error);
+   CHECK(volume_sets == 0 && settings.floats.audio_volume == 12.0f);
+   if (setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "de_DE"))
+   {
+      CHECK(set(&cmd, "volume -3.5"));
+      CHECK(settings.floats.audio_volume == -3.5f);
+      setlocale(LC_NUMERIC, "C");
+   }
+   CHECK(command_get_option(&cmd, "volume"));
+   CHECK(!strncmp(reply, "volume\t", 7));
 
    printf("command_options: %s\n", failures ? "FAIL" : "PASS");
    return failures ? 1 : 0;

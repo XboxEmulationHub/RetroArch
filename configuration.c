@@ -18,6 +18,7 @@
  */
 
 #include <ctype.h>
+#include <math.h>
 
 #include <libretro.h>
 #include <file/config_file.h>
@@ -39,6 +40,8 @@
 #include "file_path_special.h"
 #include "command.h"
 #include "configuration.h"
+#include "gfx/video_views.h"
+#include "gfx/video_windows.h"
 #include "content.h"
 #include "config.def.h"
 #include "config.features.h"
@@ -58,6 +61,10 @@
 #include "gfx/gfx_animation.h"
 
 #include "tasks/task_content.h"
+
+#ifdef __PS3__
+#include "frontend/drivers/platform_ps3_paths.h"
+#endif
 
 /* The keychain seals values with libretro-common/crypto, which the
  * small consoles leave out; without it the file stays in the clear. */
@@ -80,17 +87,17 @@ void android_app_set_window_settings(bool notch_write_over,
 #include "list_special.h"
 
 #if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
-#include "uwp/uwp_func.h"
+#include "os/uwp/uwp_func.h"
 #endif
 
-#include "lakka.h"
+#include "os/lakka/lakka.h"
 
 #ifdef HAVE_LAKKA_SWITCH
-#include "lakka-switch.h"
+#include "os/lakka/lakka-switch.h"
 #endif
 
 #if defined(HAVE_LIBNX)
-#include "switch_performance_profiles.h"
+#include "os/libnx/switch_performance_profiles.h"
 #endif
 
 #if __APPLE__
@@ -103,6 +110,13 @@ void android_app_set_window_settings(bool notch_write_over,
 #ifdef __MACH__
 #include <TargetConditionals.h>
 #endif
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* While an override loads or unloads, the per-display HDR slots are
+ * left as they are: neither the defaults nor a file's keys touch them,
+ * so an edit made while one is active is kept. App thread only. */
+static bool config_hdr_displays_held;
 #endif
 
 /* Compile-time upper bounds for setting array sizes.
@@ -292,6 +306,7 @@ enum bluetooth_driver_enum
 {
    BLUETOOTH_BLUETOOTHCTL   = CAMERA_NULL + 1,
    BLUETOOTH_BLUEZ,
+   BLUETOOTH_WINDOWS,
    BLUETOOTH_NULL
 };
 
@@ -441,6 +456,7 @@ const struct input_bind_map input_config_bind_map[RARCH_BIND_LIST_END_NULL] = {
    DECLARE_META_BIND(2, game_focus_toggle,     RARCH_GAME_FOCUS_TOGGLE,      MENU_ENUM_LABEL_VALUE_INPUT_META_GAME_FOCUS_TOGGLE),
    DECLARE_META_BIND(2, toggle_fullscreen,     RARCH_FULLSCREEN_TOGGLE_KEY,  MENU_ENUM_LABEL_VALUE_INPUT_META_FULLSCREEN_TOGGLE_KEY),
    DECLARE_META_BIND(2, desktop_menu_toggle,   RARCH_UI_COMPANION_TOGGLE,    MENU_ENUM_LABEL_VALUE_INPUT_META_UI_COMPANION_TOGGLE),
+   DECLARE_META_BIND(2, blank_unused_toggle,   RARCH_BLANK_UNUSED_TOGGLE,    MENU_ENUM_LABEL_VALUE_INPUT_META_BLANK_UNUSED_TOGGLE),
 
    DECLARE_META_BIND(2, toggle_vrr_runloop,    RARCH_VRR_RUNLOOP_TOGGLE,     MENU_ENUM_LABEL_VALUE_INPUT_META_VRR_RUNLOOP_TOGGLE),
    DECLARE_META_BIND(2, runahead_toggle,       RARCH_RUNAHEAD_TOGGLE,        MENU_ENUM_LABEL_VALUE_INPUT_META_RUNAHEAD_TOGGLE),
@@ -449,6 +465,7 @@ const struct input_bind_map input_config_bind_map[RARCH_BIND_LIST_END_NULL] = {
    DECLARE_META_BIND(2, headset_recenter,      RARCH_HEADSET_RECENTER,       MENU_ENUM_LABEL_VALUE_INPUT_META_HEADSET_RECENTER),
    DECLARE_META_BIND(2, laser_pointer_toggle,  RARCH_LASER_POINTER_TOGGLE,   MENU_ENUM_LABEL_VALUE_INPUT_META_LASER_POINTER_TOGGLE),
    DECLARE_META_BIND(2, headset_view_toggle,   RARCH_HEADSET_VIEW_TOGGLE,    MENU_ENUM_LABEL_VALUE_INPUT_META_HEADSET_VIEW_TOGGLE),
+   DECLARE_META_BIND(2, headset_edit_screens,  RARCH_HEADSET_EDIT_SCREENS,   MENU_ENUM_LABEL_VALUE_INPUT_META_HEADSET_EDIT_SCREENS),
    DECLARE_META_BIND(2, fps_toggle,            RARCH_FPS_TOGGLE,             MENU_ENUM_LABEL_VALUE_INPUT_META_FPS_TOGGLE),
    DECLARE_META_BIND(2, toggle_statistics,     RARCH_STATISTICS_TOGGLE,      MENU_ENUM_LABEL_VALUE_INPUT_META_STATISTICS_TOGGLE),
    DECLARE_META_BIND(2, ai_service,            RARCH_AI_SERVICE,             MENU_ENUM_LABEL_VALUE_INPUT_META_AI_SERVICE),
@@ -482,6 +499,8 @@ static const enum video_driver_enum VIDEO_DEFAULT_DRIVER = VIDEO_METAL;
 static const enum video_driver_enum VIDEO_DEFAULT_DRIVER = VIDEO_D3D11;
 #elif defined(HAVE_GXM)
 static const enum video_driver_enum VIDEO_DEFAULT_DRIVER = VIDEO_GXM;
+#elif defined(__SWITCH2__) && defined(HAVE_VULKAN)
+static const enum video_driver_enum VIDEO_DEFAULT_DRIVER = VIDEO_VULKAN;
 #elif defined(HAVE_OPENGL) || defined(HAVE_OPENGLES) || defined(HAVE_PSGL)
 static const enum video_driver_enum VIDEO_DEFAULT_DRIVER = VIDEO_GL;
 #elif defined(HAVE_OPENGL_CORE) && !defined(__HAIKU__)
@@ -806,7 +825,9 @@ static const enum camera_driver_enum CAMERA_DEFAULT_DRIVER = CAMERA_NULL;
 #endif
 
 #if defined(HAVE_BLUETOOTH)
-# if defined(HAVE_DBUS)
+# if defined(_WIN32)
+static const enum bluetooth_driver_enum BLUETOOTH_DEFAULT_DRIVER = BLUETOOTH_WINDOWS;
+# elif defined(HAVE_DBUS)
 static const enum bluetooth_driver_enum BLUETOOTH_DEFAULT_DRIVER = BLUETOOTH_BLUEZ;
 # else
 static const enum bluetooth_driver_enum BLUETOOTH_DEFAULT_DRIVER = BLUETOOTH_BLUETOOTHCTL;
@@ -974,6 +995,73 @@ static void config_settings_list_full(const char *key, unsigned cap)
          " SETTINGS_*_COUNT_MAX in configuration.c.\n", key, cap);
 }
 
+/* Rows the settings/ def files generate, and hand-written ones keyed
+ * by a menu label: the key, the value's offset in settings_t and its
+ * default, copied into a list by config_*_rows_add() where the rows
+ * stood. With the menu, a key is its label's offset in the packed
+ * label blob, which needs no relocation. A row whose label the blob
+ * lacks fails to compile here; register such a setting by hand, as
+ * microphone_block_frames is. */
+#ifdef HAVE_MENU
+#define CFG_ROW(field, T, d) \
+   { (uint32_t)offsetof(settings_t, field), \
+     (uint16_t)offsetof(struct msg_hash_us_lbl_blob_s, \
+        m_MENU_ENUM_LABEL_##T), \
+     (d) }
+#define CFG_ROW_KEY(r) ((const char*)&msg_hash_us_lbl_blob + (r)->key)
+#define CFG_ROW_STRUCT(kind, type) \
+struct config_##kind##_row \
+{ \
+   uint32_t offset; \
+   uint16_t key; \
+   type def; \
+};
+typedef char config_row_key_fits[
+      (sizeof(struct msg_hash_us_lbl_blob_s) <= 0x10000) ? 1 : -1];
+#else
+#define CFG_ROW(field, T, d) \
+   { MENU_ENUM_LABEL_##T##_STR, (uint32_t)offsetof(settings_t, field), (d) }
+#define CFG_ROW_KEY(r) ((r)->key)
+#define CFG_ROW_STRUCT(kind, type) \
+struct config_##kind##_row \
+{ \
+   const char *key; \
+   uint32_t offset; \
+   type def; \
+};
+#endif
+
+CFG_ROW_STRUCT(bool, bool)
+CFG_ROW_STRUCT(float, float)
+CFG_ROW_STRUCT(uint, unsigned)
+CFG_ROW_STRUCT(int, int)
+
+/* The tables end in an empty row, so that none is empty. */
+#define CONFIG_ROWS_ADD(kind, type) \
+static unsigned config_##kind##_rows_add( \
+      struct config_##kind##_setting *tmp, unsigned count, unsigned cap, \
+      settings_t *settings) \
+{ \
+   const struct config_##kind##_row *r = config_##kind##_rows; \
+   size_t n = ARRAY_SIZE(config_##kind##_rows) - 1; \
+   size_t i; \
+   if (n > cap - count) \
+   { \
+      for (i = cap - count; i < n; i++) \
+         config_settings_list_full(CFG_ROW_KEY(&r[i]), cap); \
+      n = cap - count; \
+   } \
+   tmp += count; \
+   for (i = 0; i < n; i++) \
+   { \
+      tmp[i].ident = CFG_ROW_KEY(&r[i]); \
+      tmp[i].ptr   = (type*)((uint8_t*)settings + r[i].offset); \
+      tmp[i].flags = CFG_BOOL_FLG_DEF_ENABLE; \
+      tmp[i].def   = r[i].def; \
+   } \
+   return count + (unsigned)n; \
+}
+
 /* A setting is added to the list being made, which holds @cap of
  * them (the SETTINGS_*_COUNT_MAX the list was allocated with).
  *
@@ -1041,6 +1129,21 @@ static void config_settings_list_full(const char *key, unsigned cap)
 
 #define SETTING_OVERRIDE(override_setting) \
    tmp[count-1].override = override_setting
+
+/* As SETTING_OVERRIDE, for the row of @field wherever it was added;
+ * the override is only read once set, so only then is it looked for. */
+#define SETTING_OVERRIDE_FOR(field, override_setting) \
+   do \
+   { \
+      unsigned j; \
+      if (retroarch_override_setting_is_set(override_setting, NULL)) \
+         for (j = 0; j < count; j++) \
+            if (tmp[j].ptr == &settings->field) \
+            { \
+               tmp[j].override = override_setting; \
+               break; \
+            } \
+   } while (0)
 
 #define SETTING_SENSITIVE() \
    tmp[count-1].flags |= CFG_BOOL_FLG_SENSITIVE
@@ -1111,7 +1214,12 @@ static bool config_keychain_init(void)
       return false;
 
    fill_pathname_basedir(config_directory,
-         path_get(RARCH_PATH_CONFIG), sizeof(config_directory));
+#ifdef __PS3__
+         g_defaults.path_config,
+#else
+         path_get(RARCH_PATH_CONFIG),
+#endif
+         sizeof(config_directory));
    fill_pathname_join_special(keyfile_path, config_directory,
          "retroarch-keychain.key", sizeof(keyfile_path));
    return keychain_init(keyfile_path);
@@ -1708,6 +1816,8 @@ const char *config_get_default_bluetooth(void)
          return "bluetoothctl";
       case BLUETOOTH_BLUEZ:
          return "bluez";
+      case BLUETOOTH_WINDOWS:
+         return "windows";
       case BLUETOOTH_NULL:
          break;
    }
@@ -1905,6 +2015,9 @@ static struct config_array_setting *populate_settings_array(
    if (!tmp)
       return NULL;
 
+#ifdef HAVE_PYROWAVE
+   SETTING_ARRAY("pyrowave_device_name", settings->arrays.pyrowave_device_name, false, NULL, true);
+#endif
    /* Arrays */
    SETTING_ARRAY("audio_driver",                 settings->arrays.audio_driver, false, NULL, true);
 #ifdef HAVE_COMPANION_WIMP
@@ -1917,6 +2030,13 @@ static struct config_array_setting *populate_settings_array(
    SETTING_ARRAY("desktop_menu_dock_logo",       settings->arrays.desktop_menu_dock_logo, false, NULL, true);
    SETTING_ARRAY("desktop_menu_dock_core_info",  settings->arrays.desktop_menu_dock_core_info, false, NULL, true);
    SETTING_ARRAY("desktop_menu_dock_log",        settings->arrays.desktop_menu_dock_log, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_dock_shortcuts",  settings->arrays.desktop_menu_dock_shortcuts, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_shortcuts_order", settings->arrays.desktop_menu_shortcuts_order, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_shortcuts_removed", settings->arrays.desktop_menu_shortcuts_removed, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_shortcuts_pins",  settings->arrays.desktop_menu_shortcuts_pins, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_core_options_window", settings->arrays.desktop_menu_core_options_window, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_shader_params_window", settings->arrays.desktop_menu_shader_params_window, false, NULL, true);
+   SETTING_ARRAY("desktop_menu_controls_window", settings->arrays.desktop_menu_controls_window, false, NULL, true);
    SETTING_ARRAY("desktop_menu_options_window",  settings->arrays.desktop_menu_options_window, false, NULL, true);
 #endif
    SETTING_ARRAY("audio_device",                 settings->arrays.audio_device, false, NULL, true);
@@ -1941,6 +2061,7 @@ static struct config_array_setting *populate_settings_array(
    SETTING_ARRAY("input_driver",                 settings->arrays.input_driver, false, NULL, true);
    SETTING_ARRAY("input_joypad_driver",          settings->arrays.input_joypad_driver, false, NULL, true);
    SETTING_ARRAY("input_keyboard_layout",        settings->arrays.input_keyboard_layout, false, NULL, true);
+   SETTING_ARRAY("input_ignore_devices",         settings->arrays.input_ignore_devices, false, NULL, true);
 #ifdef ANDROID
    SETTING_ARRAY("input_android_physical_keyboard", settings->arrays.input_android_physical_keyboard, false, NULL, true);
 #endif
@@ -2091,18 +2212,30 @@ static struct config_path_setting *populate_settings_path(
    SETTING_PATH("core_updater_buildbot_cores_url",  settings->paths.network_buildbot_url, false, NULL, true);
    SETTING_PATH("core_updater_buildbot_assets_url", settings->paths.network_buildbot_assets_url, false, NULL, true);
    SETTING_PATH("libretro_directory",            settings->paths.directory_libretro, false, NULL, false);
+#ifdef HAVE_PYROWAVE
+   SETTING_PATH("pyrowave_shader_directory", settings->paths.directory_pyrowave_shaders, false, NULL, true);
+#endif
    SETTING_PATH("core_options_path",             settings->paths.path_core_options, false, NULL, true);
    SETTING_PATH("libretro_info_path",            settings->paths.path_libretro_info, false, NULL, true);
    SETTING_PATH("playlist_directory",            settings->paths.directory_playlist, true, NULL, true);
    SETTING_PATH("cheat_database_path",           settings->paths.path_cheat_database, false, NULL, true);
+   SETTING_PATH("cheat_user_path",               settings->paths.path_cheat_user, false, NULL, true);
    SETTING_PATH("system_directory",              settings->paths.directory_system, true, NULL, true);
    SETTING_PATH("cache_directory",               settings->paths.directory_cache, false, NULL, true);
    SETTING_PATH("audio_dsp_plugin",              settings->paths.path_audio_dsp_plugin, false, NULL, true);
    SETTING_PATH("audio_filter_dir",              settings->paths.directory_audio_filter, true, NULL, true);
    SETTING_PATH("video_shader_dir",              settings->paths.directory_video_shader, true, NULL, true);
    SETTING_PATH("video_filter_dir",              settings->paths.directory_video_filter, true, NULL, true);
+#ifdef HAVE_TEMPORAL_UPSCALER
+   SETTING_PATH("video_dlss_directory",          settings->paths.directory_dlss, true, NULL, true);
+   SETTING_PATH("video_fsr_directory",           settings->paths.directory_fsr, true, NULL, true);
+   SETTING_PATH("video_xess_directory",          settings->paths.directory_xess, true, NULL, true);
+#endif
    SETTING_PATH("video_filter",                  settings->paths.path_softfilter_plugin, false, NULL, true);
    SETTING_PATH("video_font_path",               settings->paths.path_font, false, NULL, true);
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   SETTING_PATH("video_vulkan_driver_path",      settings->paths.path_vulkan_driver, false, NULL, true);
+#endif
    SETTING_PATH("video_record_config",           settings->paths.path_record_config, false, NULL, true);
    SETTING_PATH("video_stream_config",           settings->paths.path_stream_config, false, NULL, true);
    SETTING_PATH("video_stream_url",              settings->paths.path_stream_url, false, NULL, true);
@@ -2197,122 +2330,12 @@ bool config_metal_arg_buffers_default(void)
  * Compile-time check (via negative array) can be added here if needed.
  * -------------------------------------------------------------------------- */
 
-static struct config_bool_setting *populate_settings_bool(
-      settings_t *settings, int *size)
-{
-   unsigned cap                         = SETTINGS_BOOL_COUNT_MAX;
-   struct config_bool_setting  *tmp    = (struct config_bool_setting*)calloc(SETTINGS_BOOL_COUNT_MAX, sizeof(struct config_bool_setting));
-   unsigned count                      = 0;
-
-   if (!tmp)
-      return NULL;
-
-   SETTING_BOOL("accessibility_enable",          &settings->bools.accessibility_enable, true, DEFAULT_ACCESSIBILITY_ENABLE, false);
-   SETTING_BOOL("driver_switch_enable",          &settings->bools.driver_switch_enable, true, DEFAULT_DRIVER_SWITCH_ENABLE, false);
-   SETTING_BOOL("input_descriptor_label_show",   &settings->bools.input_descriptor_label_show, true, DEFAULT_INPUT_DESCRIPTOR_LABEL_SHOW, false);
-   SETTING_BOOL("input_descriptor_hide_unbound", &settings->bools.input_descriptor_hide_unbound, true, DEFAULT_INPUT_DESCRIPTOR_HIDE_UNBOUND, false);
-   SETTING_BOOL("load_dummy_on_core_shutdown",   &settings->bools.load_dummy_on_core_shutdown, true, DEFAULT_LOAD_DUMMY_ON_CORE_SHUTDOWN, false);
-   SETTING_BOOL("core_option_category_enable",   &settings->bools.core_option_category_enable, true, DEFAULT_CORE_OPTION_CATEGORY_ENABLE, false);
-   SETTING_BOOL("core_info_savestate_bypass",    &settings->bools.core_info_savestate_bypass, true, DEFAULT_CORE_INFO_SAVESTATE_BYPASS, false);
-#if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
-   SETTING_BOOL("core_info_cache_enable",        &settings->bools.core_info_cache_enable, false, DEFAULT_CORE_INFO_CACHE_ENABLE, false);
-#else
-   SETTING_BOOL("core_info_cache_enable",        &settings->bools.core_info_cache_enable, true, DEFAULT_CORE_INFO_CACHE_ENABLE, false);
-#endif
-   SETTING_BOOL("core_set_supports_no_game_enable", &settings->bools.set_supports_no_game_enable, true, true, false);
-#ifndef HAVE_DYNAMIC
-   SETTING_BOOL("always_reload_core_on_run_content", &settings->bools.always_reload_core_on_run_content, true, DEFAULT_ALWAYS_RELOAD_CORE_ON_RUN_CONTENT, false);
-#endif
-   SETTING_BOOL("builtin_mediaplayer_enable",    &settings->bools.multimedia_builtin_mediaplayer_enable, true, DEFAULT_BUILTIN_MEDIAPLAYER_ENABLE, false);
-   SETTING_BOOL("builtin_imageviewer_enable",    &settings->bools.multimedia_builtin_imageviewer_enable, true, DEFAULT_BUILTIN_IMAGEVIEWER_ENABLE, false);
-   SETTING_BOOL("bundle_assets_extract_enable",  &settings->bools.bundle_assets_extract_enable, true, DEFAULT_BUNDLE_ASSETS_EXTRACT_ENABLE, false);
-   SETTING_BOOL("auto_screenshot_filename",      &settings->bools.auto_screenshot_filename, true, DEFAULT_AUTO_SCREENSHOT_FILENAME, false);
-   SETTING_BOOL("video_filter_enable",           &settings->bools.video_filter_enable, true, true, false);
-   SETTING_BOOL("apply_cheats_after_toggle",     &settings->bools.apply_cheats_after_toggle, true, DEFAULT_APPLY_CHEATS_AFTER_TOGGLE, false);
-   SETTING_BOOL("apply_cheats_after_load",       &settings->bools.apply_cheats_after_load, true, DEFAULT_APPLY_CHEATS_AFTER_LOAD, false);
-   SETTING_BOOL("run_ahead_enabled",             &settings->bools.run_ahead_enabled, true, false, false);
-   SETTING_BOOL("run_ahead_secondary_instance",  &settings->bools.run_ahead_secondary_instance, true, DEFAULT_RUN_AHEAD_SECONDARY_INSTANCE, false);
-   SETTING_BOOL("preemptive_frames_enable",      &settings->bools.preemptive_frames_enable, true, false, false);
-#if HAVE_MENU
-   SETTING_BOOL("kiosk_mode_enable",             &settings->bools.kiosk_mode_enable, true, DEFAULT_KIOSK_MODE_ENABLE, false);
-#endif
-   SETTING_BOOL("block_sram_overwrite",          &settings->bools.block_sram_overwrite, true, DEFAULT_BLOCK_SRAM_OVERWRITE, false);
-   SETTING_BOOL("savestate_auto_save",           &settings->bools.savestate_auto_save, true, DEFAULT_SAVESTATE_AUTO_SAVE, false);
-   SETTING_BOOL("savestate_auto_load",           &settings->bools.savestate_auto_load, true, DEFAULT_SAVESTATE_AUTO_LOAD, false);
-   SETTING_BOOL("savestate_thumbnail_enable",    &settings->bools.savestate_thumbnail_enable, true, DEFAULT_SAVESTATE_THUMBNAIL_ENABLE, false);
-   SETTING_BOOL("game_specific_options",         &settings->bools.game_specific_options, true, DEFAULT_GAME_SPECIFIC_OPTIONS, false);
-   SETTING_BOOL("auto_overrides_enable",         &settings->bools.auto_overrides_enable, true, DEFAULT_AUTO_OVERRIDES_ENABLE, false);
-   SETTING_BOOL("auto_remaps_enable",            &settings->bools.auto_remaps_enable, true, DEFAULT_AUTO_REMAPS_ENABLE, false);
-   SETTING_BOOL("initial_disk_change_enable",    &settings->bools.initial_disk_change_enable, true, DEFAULT_INITIAL_DISK_CHANGE_ENABLE, false);
-   SETTING_BOOL("global_core_options",           &settings->bools.global_core_options, true, DEFAULT_GLOBAL_CORE_OPTIONS, false);
-   SETTING_BOOL("auto_shaders_enable",           &settings->bools.auto_shaders_enable, true, DEFAULT_AUTO_SHADERS_ENABLE, false);
-   SETTING_BOOL("sort_savefiles_enable",              &settings->bools.sort_savefiles_enable, true, DEFAULT_SORT_SAVEFILES_ENABLE, false);
-   SETTING_BOOL("sort_savestates_enable",             &settings->bools.sort_savestates_enable, true, DEFAULT_SORT_SAVESTATES_ENABLE, false);
-   SETTING_BOOL("sort_savefiles_by_content_enable",   &settings->bools.sort_savefiles_by_content_enable, true, DEFAULT_SORT_SAVEFILES_BY_CONTENT_ENABLE, false);
-   SETTING_BOOL("sort_savestates_by_content_enable",  &settings->bools.sort_savestates_by_content_enable, true, DEFAULT_SORT_SAVESTATES_BY_CONTENT_ENABLE, false);
-   SETTING_BOOL("sort_screenshots_by_content_enable", &settings->bools.sort_screenshots_by_content_enable, true, DEFAULT_SORT_SCREENSHOTS_BY_CONTENT_ENABLE, false);
-   SETTING_BOOL("savestates_in_content_dir",     &settings->bools.savestates_in_content_dir, true, DEFAULT_SAVESTATES_IN_CONTENT_DIR, false);
-   SETTING_BOOL("savefiles_in_content_dir",      &settings->bools.savefiles_in_content_dir, true, DEFAULT_SAVEFILES_IN_CONTENT_DIR, false);
-   SETTING_BOOL("systemfiles_in_content_dir",    &settings->bools.systemfiles_in_content_dir, true, DEFAULT_SYSTEMFILES_IN_CONTENT_DIR, false);
-   SETTING_BOOL("screenshots_in_content_dir",    &settings->bools.screenshots_in_content_dir, true, DEFAULT_SCREENSHOTS_IN_CONTENT_DIR, false);
-   SETTING_BOOL("config_save_on_exit",           &settings->bools.config_save_on_exit, true, DEFAULT_CONFIG_SAVE_ON_EXIT, false);
-   SETTING_BOOL("config_save_minimal",           &settings->bools.config_save_minimal, true, DEFAULT_CONFIG_SAVE_MINIMAL, false);
-   SETTING_BOOL("remap_save_on_exit",            &settings->bools.remap_save_on_exit, true, DEFAULT_REMAP_SAVE_ON_EXIT, false);
-   SETTING_BOOL("show_hidden_files",             &settings->bools.show_hidden_files, true, DEFAULT_SHOW_HIDDEN_FILES, false);
-   SETTING_OVERRIDE(RARCH_OVERRIDE_SETTING_LOG_TO_FILE);
-#ifndef HAVE_LAKKA
-   SETTING_BOOL("gamemode_enable",               &settings->bools.gamemode_enable, true, DEFAULT_GAMEMODE_ENABLE, false);
-#endif
-#ifdef HAVE_LAKKA_SWITCH
-   SETTING_BOOL("switch_oc",                     &settings->bools.switch_oc, true, DEFAULT_SWITCH_OC, false);
-   SETTING_BOOL("switch_cec",                    &settings->bools.switch_cec, true, DEFAULT_SWITCH_CEC, false);
-   SETTING_BOOL("bluetooth_ertm_disable",        &settings->bools.bluetooth_ertm_disable, true, DEFAULT_BLUETOOTH_ERTM, false);
-   SETTING_BOOL("reboot_force_self_on_update",   &settings->bools.reboot_force_self_on_update, true, DEFAULT_REBOOT_FORCE_SELF_ON_UPDATE, false);
-#endif
-   SETTING_BOOL("audio_rate_control",            &settings->bools.audio_rate_control, true, DEFAULT_RATE_CONTROL, false);
-   SETTING_BOOL("audio_enable_menu_ok",          &settings->bools.audio_enable_menu_ok, true, DEFAULT_AUDIO_ENABLE_MENU_OK, false);
-   SETTING_BOOL("audio_enable_menu_cancel",      &settings->bools.audio_enable_menu_cancel, true, DEFAULT_AUDIO_ENABLE_MENU_CANCEL, false);
-   SETTING_BOOL("audio_enable_menu_notice",      &settings->bools.audio_enable_menu_notice, true, DEFAULT_AUDIO_ENABLE_MENU_NOTICE, false);
-   SETTING_BOOL("audio_enable_menu_bgm",         &settings->bools.audio_enable_menu_bgm, true, DEFAULT_AUDIO_ENABLE_MENU_BGM, false);
-   SETTING_BOOL("audio_enable_menu_scroll",      &settings->bools.audio_enable_menu_scroll, true, DEFAULT_AUDIO_ENABLE_MENU_SCROLL, false);
-   SETTING_BOOL("audio_mute_enable",             audio_get_bool_ptr(AUDIO_ACTION_MUTE_ENABLE), true, false, false);
-#ifdef HAVE_AUDIOMIXER
-   SETTING_BOOL("audio_mixer_mute_enable",       audio_get_bool_ptr(AUDIO_ACTION_MIXER_MUTE_ENABLE), true, false, false);
-#endif
-
-
-
-   SETTING_BOOL("video_shader_deferred_loading", &settings->bools.video_shader_deferred_loading, true, DEFAULT_SHADER_DEFERRED_LOADING, false);
-   SETTING_BOOL("video_shader_preset_save_reference_enable", &settings->bools.video_shader_preset_save_reference_enable, true, DEFAULT_VIDEO_SHADER_PRESET_SAVE_REFERENCE_ENABLE, false);
-
-   /* Let implementation decide if automatic, or 1:1 PAR. */
-   SETTING_BOOL("video_aspect_ratio_auto",       &settings->bools.video_aspect_ratio_auto, true, DEFAULT_ASPECT_RATIO_AUTO, false);
-
-
-   SETTING_BOOL("video_allow_rotate",            &settings->bools.video_allow_rotate, true, DEFAULT_ALLOW_ROTATE, false);
-   SETTING_BOOL("video_force_aspect",            &settings->bools.video_force_aspect, true, DEFAULT_FORCE_ASPECT, false);
-   SETTING_BOOL("video_threaded",                video_driver_get_threaded(), true, DEFAULT_VIDEO_THREADED, false);
-   SETTING_BOOL("video_shared_context",          &settings->bools.video_shared_context, true, DEFAULT_VIDEO_SHARED_CONTEXT, false);
-   /* Rows with no default in the configuration table. The generated
-    * grammar always applies a default, so these are registered here
-    * instead and excluded from the configuration pass in their
-    * settings/ def file, the same as accessibility_enable. */
-   SETTING_BOOL("rgui_show_start_screen",        &settings->bools.menu_show_start_screen, false, DEFAULT_MENU_SHOW_START_SCREEN, false);
-#ifdef HAVE_NETWORKING
-   SETTING_BOOL("netplay_start_as_spectator",    &settings->bools.netplay_start_as_spectator, false, DEFAULT_NETPLAY_START_AS_SPECTATOR, false);
-#endif
-#ifdef HAVE_NETWORKGAMEPAD
-   SETTING_BOOL("network_remote_enable",         &settings->bools.network_remote_enable, false, false, false);
-#endif
-#ifdef HAVE_COMPANION_WIMP
-   SETTING_BOOL("ui_companion_toggle",           &settings->bools.ui_companion_toggle, false, DEFAULT_UI_COMPANION_TOGGLE, false);
-   SETTING_BOOL("desktop_menu_save_dock_positions", &settings->bools.desktop_menu_save_dock_positions, true, DEFAULT_DESKTOP_MENU_SAVE_DOCK_POSITIONS, false);
-#endif
-   /* GENERATED: single-source setting rows (bool kind emits here) */
+static const struct config_bool_row config_bool_rows[] = {
+/* GENERATED: single-source setting rows (bool kind emits here) */
 #define S_BOOL(f, T, n, d, sd, df, c, us, sub) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_BOOL_NS(f, T, n, d, sd, df, c, us) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_UINT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
 #define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
 #define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
@@ -2332,9 +2355,9 @@ static struct config_bool_setting *populate_settings_bool(
 #define S_ACTION(T, n, us, sub)
 #define S_ACTION_NS(T, n, us)
 #define S_BOOL_EX(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_BOOL_EX_NS(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_UINT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_INT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
@@ -2344,9 +2367,9 @@ static struct config_bool_setting *populate_settings_bool(
 #define S_ACTION_EX(T, n, sd, ok, rp, c, us, sub)
 #define S_ACTION_EX_NS(T, n, sd, ok, rp, c, us)
 #define S_BOOL_LV(f, T, TV, n, d, sd, df, c, us, sub) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_BOOL_LV_NS(f, T, TV, n, d, sd, df, c, us) \
-   SETTING_BOOL(n, &settings->bools.f, true, d, false);
+   CFG_ROW(bools.f, T, d),
 #define S_FLOAT_LV(f, T, TV, n, d, rnd, sd, df, c, us, sub)
 #define S_FLOAT_LV_NS(f, T, TV, n, d, rnd, sd, df, c, us)
 #define S_STRING_LV(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
@@ -2510,6 +2533,8 @@ static struct config_bool_setting *populate_settings_bool(
 #endif
 #include "settings/settings_def_input_bind_timeouts.h"
 #include "settings/settings_def_video_hdr_toggles.h"
+#include "settings/settings_def_video_upscaler.h"
+#include "settings/settings_def_vulkan_driver_path.h"
 #include "settings/settings_def_video_stereo.h"
 #include "settings/settings_def_video_headset.h"
 #include "settings/settings_def_rewind.h"
@@ -2585,6 +2610,7 @@ static struct config_bool_setting *populate_settings_bool(
 #endif
 #include "settings/settings_def_black_frame_insertion.h"
 #include "settings/settings_def_shader_delay.h"
+#include "settings/settings_def_shader_simulated_resolution.h"
 #include "settings/settings_def_screen_brightness.h"
 #include "settings/settings_def_video_rotation.h"
 #include "settings/settings_def_video_monitor_index.h"
@@ -2775,6 +2801,7 @@ static struct config_bool_setting *populate_settings_bool(
 #include "settings/settings_def_video_frame_time_sample.h"
 #include "settings/settings_def_video_adaptive_vsync.h"
 #include "settings/settings_def_video_gl_direct_spirv.h"
+#include "settings/settings_def_shader_compiler.h"
 #include "settings/settings_def_video_smooth.h"
 #include "settings/settings_def_frame_time_counter.h"
 #include "settings/settings_def_menu_filebrowser.h"
@@ -2907,10 +2934,141 @@ static struct config_bool_setting *populate_settings_bool(
 #undef S_UINT_AT_EX_NS
 #undef S_UINT_AT_EX_H
 #undef S_UINT_AT_EX_NS_H
-   SETTING_BOOL("video_notch_write_over_enable", &settings->bools.video_notch_write_over_enable, true, DEFAULT_NOTCH_WRITE_OVER_ENABLE, false);
+   CFG_ROW(bools.auto_overrides_enable, AUTO_OVERRIDES_ENABLE, DEFAULT_AUTO_OVERRIDES_ENABLE),
+   CFG_ROW(bools.auto_remaps_enable, AUTO_REMAPS_ENABLE, DEFAULT_AUTO_REMAPS_ENABLE),
+   CFG_ROW(bools.auto_shaders_enable, AUTO_SHADERS_ENABLE, DEFAULT_AUTO_SHADERS_ENABLE),
+   CFG_ROW(bools.block_sram_overwrite, BLOCK_SRAM_OVERWRITE, DEFAULT_BLOCK_SRAM_OVERWRITE),
+   CFG_ROW(bools.config_save_minimal, CONFIG_SAVE_MINIMAL, DEFAULT_CONFIG_SAVE_MINIMAL),
+   CFG_ROW(bools.config_save_on_exit, CONFIG_SAVE_ON_EXIT, DEFAULT_CONFIG_SAVE_ON_EXIT),
+   CFG_ROW(bools.core_info_savestate_bypass, CORE_INFO_SAVESTATE_BYPASS, DEFAULT_CORE_INFO_SAVESTATE_BYPASS),
+   CFG_ROW(bools.core_option_category_enable, CORE_OPTION_CATEGORY_ENABLE, DEFAULT_CORE_OPTION_CATEGORY_ENABLE),
+   CFG_ROW(bools.driver_switch_enable, DRIVER_SWITCH_ENABLE, DEFAULT_DRIVER_SWITCH_ENABLE),
+   CFG_ROW(bools.game_specific_options, GAME_SPECIFIC_OPTIONS, DEFAULT_GAME_SPECIFIC_OPTIONS),
+   CFG_ROW(bools.global_core_options, GLOBAL_CORE_OPTIONS, DEFAULT_GLOBAL_CORE_OPTIONS),
+   CFG_ROW(bools.initial_disk_change_enable, INITIAL_DISK_CHANGE_ENABLE, DEFAULT_INITIAL_DISK_CHANGE_ENABLE),
+   CFG_ROW(bools.input_descriptor_hide_unbound, INPUT_DESCRIPTOR_HIDE_UNBOUND, DEFAULT_INPUT_DESCRIPTOR_HIDE_UNBOUND),
+   CFG_ROW(bools.input_descriptor_label_show, INPUT_DESCRIPTOR_LABEL_SHOW, DEFAULT_INPUT_DESCRIPTOR_LABEL_SHOW),
+   CFG_ROW(bools.remap_save_on_exit, REMAP_SAVE_ON_EXIT, DEFAULT_REMAP_SAVE_ON_EXIT),
+   CFG_ROW(bools.savestate_auto_load, SAVESTATE_AUTO_LOAD, DEFAULT_SAVESTATE_AUTO_LOAD),
+   CFG_ROW(bools.savestate_auto_save, SAVESTATE_AUTO_SAVE, DEFAULT_SAVESTATE_AUTO_SAVE),
+   CFG_ROW(bools.sort_savefiles_by_content_enable, SORT_SAVEFILES_BY_CONTENT_ENABLE, DEFAULT_SORT_SAVEFILES_BY_CONTENT_ENABLE),
+   CFG_ROW(bools.sort_savefiles_enable, SORT_SAVEFILES_ENABLE, DEFAULT_SORT_SAVEFILES_ENABLE),
+   CFG_ROW(bools.sort_savestates_by_content_enable, SORT_SAVESTATES_BY_CONTENT_ENABLE, DEFAULT_SORT_SAVESTATES_BY_CONTENT_ENABLE),
+   CFG_ROW(bools.sort_savestates_enable, SORT_SAVESTATES_ENABLE, DEFAULT_SORT_SAVESTATES_ENABLE),
+   CFG_ROW(bools.sort_screenshots_by_content_enable, SORT_SCREENSHOTS_BY_CONTENT_ENABLE, DEFAULT_SORT_SCREENSHOTS_BY_CONTENT_ENABLE),
+   CFG_ROW(bools.video_allow_rotate, VIDEO_ALLOW_ROTATE, DEFAULT_ALLOW_ROTATE),
+   CFG_ROW(bools.video_shared_context, VIDEO_SHARED_CONTEXT, DEFAULT_VIDEO_SHARED_CONTEXT),
 #ifdef HAVE_PSGL
-   SETTING_BOOL("pal60_enable",                  &settings->bools.video_pal60_enable, true, DEFAULT_PAL60_ENABLE, false);
+   CFG_ROW(bools.video_pal60_enable, PAL60_ENABLE, DEFAULT_PAL60_ENABLE),
 #endif
+#ifdef HAVE_MENU
+   CFG_ROW(bools.menu_scroll_fast, MENU_SCROLL_FAST, DEFAULT_MENU_SCROLL_FAST),
+   CFG_ROW(bools.menu_show_quit_retroarch, MENU_SHOW_QUIT_RETROARCH, DEFAULT_MENU_SHOW_QUIT),
+#endif
+#ifdef HAVE_CHEEVOS
+   CFG_ROW(bools.cheevos_appearance_padding_auto, CHEEVOS_APPEARANCE_PADDING_AUTO, DEFAULT_CHEEVOS_APPEARANCE_PADDING_AUTO),
+   CFG_ROW(bools.cheevos_enable, CHEEVOS_ENABLE, DEFAULT_CHEEVOS_ENABLE),
+   CFG_ROW(bools.cheevos_hardcore_mode_enable, CHEEVOS_HARDCORE_MODE_ENABLE, true),
+   CFG_ROW(bools.cheevos_visibility_lboard_trackers, CHEEVOS_VISIBILITY_LBOARD_TRACKERS, DEFAULT_CHEEVOS_VISIBILITY_LBOARD_TRACKERS),
+#endif
+#ifdef HAVE_OVERLAY
+   CFG_ROW(bools.input_osk_overlay_auto_scale, INPUT_OSK_OVERLAY_AUTO_SCALE, DEFAULT_INPUT_OVERLAY_AUTO_SCALE),
+   CFG_ROW(bools.input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE, DEFAULT_OVERLAY_AUTO_ROTATE),
+   CFG_ROW(bools.input_overlay_touch_screen, INPUT_OVERLAY_TOUCH_SCREEN, DEFAULT_OVERLAY_TOUCH_SCREEN),
+#endif
+   { 0 }
+};
+CONFIG_ROWS_ADD(bool, bool)
+
+static struct config_bool_setting *populate_settings_bool(
+      settings_t *settings, int *size)
+{
+   unsigned cap                         = SETTINGS_BOOL_COUNT_MAX;
+   struct config_bool_setting  *tmp    = (struct config_bool_setting*)calloc(SETTINGS_BOOL_COUNT_MAX, sizeof(struct config_bool_setting));
+   unsigned count                      = 0;
+
+   if (!tmp)
+      return NULL;
+
+   SETTING_BOOL("accessibility_enable",          &settings->bools.accessibility_enable, true, DEFAULT_ACCESSIBILITY_ENABLE, false);
+   SETTING_BOOL("load_dummy_on_core_shutdown",   &settings->bools.load_dummy_on_core_shutdown, true, DEFAULT_LOAD_DUMMY_ON_CORE_SHUTDOWN, false);
+#if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
+   SETTING_BOOL("core_info_cache_enable",        &settings->bools.core_info_cache_enable, false, DEFAULT_CORE_INFO_CACHE_ENABLE, false);
+#else
+   SETTING_BOOL("core_info_cache_enable",        &settings->bools.core_info_cache_enable, true, DEFAULT_CORE_INFO_CACHE_ENABLE, false);
+#endif
+   SETTING_BOOL("core_firmware_notification_enable", &settings->bools.core_firmware_notification_enable, true, true, false);
+   SETTING_BOOL("core_set_supports_no_game_enable", &settings->bools.set_supports_no_game_enable, true, true, false);
+#ifndef HAVE_DYNAMIC
+   SETTING_BOOL("always_reload_core_on_run_content", &settings->bools.always_reload_core_on_run_content, true, DEFAULT_ALWAYS_RELOAD_CORE_ON_RUN_CONTENT, false);
+#endif
+   SETTING_BOOL("builtin_mediaplayer_enable",    &settings->bools.multimedia_builtin_mediaplayer_enable, true, DEFAULT_BUILTIN_MEDIAPLAYER_ENABLE, false);
+   SETTING_BOOL("builtin_imageviewer_enable",    &settings->bools.multimedia_builtin_imageviewer_enable, true, DEFAULT_BUILTIN_IMAGEVIEWER_ENABLE, false);
+   SETTING_BOOL("bundle_assets_extract_enable",  &settings->bools.bundle_assets_extract_enable, true, DEFAULT_BUNDLE_ASSETS_EXTRACT_ENABLE, false);
+   SETTING_BOOL("auto_screenshot_filename",      &settings->bools.auto_screenshot_filename, true, DEFAULT_AUTO_SCREENSHOT_FILENAME, false);
+   SETTING_BOOL("video_filter_enable",           &settings->bools.video_filter_enable, true, true, false);
+   SETTING_BOOL("apply_cheats_after_toggle",     &settings->bools.apply_cheats_after_toggle, true, DEFAULT_APPLY_CHEATS_AFTER_TOGGLE, false);
+   SETTING_BOOL("apply_cheats_after_load",       &settings->bools.apply_cheats_after_load, true, DEFAULT_APPLY_CHEATS_AFTER_LOAD, false);
+   SETTING_BOOL("run_ahead_enabled",             &settings->bools.run_ahead_enabled, true, false, false);
+   SETTING_BOOL("run_ahead_secondary_instance",  &settings->bools.run_ahead_secondary_instance, true, DEFAULT_RUN_AHEAD_SECONDARY_INSTANCE, false);
+   SETTING_BOOL("preemptive_frames_enable",      &settings->bools.preemptive_frames_enable, true, false, false);
+#if HAVE_MENU
+   SETTING_BOOL("kiosk_mode_enable",             &settings->bools.kiosk_mode_enable, true, DEFAULT_KIOSK_MODE_ENABLE, false);
+#endif
+   SETTING_BOOL("savestate_thumbnail_enable",    &settings->bools.savestate_thumbnail_enable, true, DEFAULT_SAVESTATE_THUMBNAIL_ENABLE, false);
+   SETTING_BOOL("savestates_in_content_dir",     &settings->bools.savestates_in_content_dir, true, DEFAULT_SAVESTATES_IN_CONTENT_DIR, false);
+   SETTING_BOOL("savefiles_in_content_dir",      &settings->bools.savefiles_in_content_dir, true, DEFAULT_SAVEFILES_IN_CONTENT_DIR, false);
+   SETTING_BOOL("systemfiles_in_content_dir",    &settings->bools.systemfiles_in_content_dir, true, DEFAULT_SYSTEMFILES_IN_CONTENT_DIR, false);
+   SETTING_BOOL("screenshots_in_content_dir",    &settings->bools.screenshots_in_content_dir, true, DEFAULT_SCREENSHOTS_IN_CONTENT_DIR, false);
+   SETTING_BOOL("show_hidden_files",             &settings->bools.show_hidden_files, true, DEFAULT_SHOW_HIDDEN_FILES, false);
+#ifndef HAVE_LAKKA
+   SETTING_BOOL("gamemode_enable",               &settings->bools.gamemode_enable, true, DEFAULT_GAMEMODE_ENABLE, false);
+#endif
+#ifdef HAVE_LAKKA_SWITCH
+   SETTING_BOOL("switch_oc",                     &settings->bools.switch_oc, true, DEFAULT_SWITCH_OC, false);
+   SETTING_BOOL("switch_cec",                    &settings->bools.switch_cec, true, DEFAULT_SWITCH_CEC, false);
+   SETTING_BOOL("bluetooth_ertm_disable",        &settings->bools.bluetooth_ertm_disable, true, DEFAULT_BLUETOOTH_ERTM, false);
+   SETTING_BOOL("reboot_force_self_on_update",   &settings->bools.reboot_force_self_on_update, true, DEFAULT_REBOOT_FORCE_SELF_ON_UPDATE, false);
+#endif
+   SETTING_BOOL("audio_rate_control",            &settings->bools.audio_rate_control, true, DEFAULT_RATE_CONTROL, false);
+   SETTING_BOOL("audio_enable_menu_ok",          &settings->bools.audio_enable_menu_ok, true, DEFAULT_AUDIO_ENABLE_MENU_OK, false);
+   SETTING_BOOL("audio_enable_menu_cancel",      &settings->bools.audio_enable_menu_cancel, true, DEFAULT_AUDIO_ENABLE_MENU_CANCEL, false);
+   SETTING_BOOL("audio_enable_menu_notice",      &settings->bools.audio_enable_menu_notice, true, DEFAULT_AUDIO_ENABLE_MENU_NOTICE, false);
+   SETTING_BOOL("audio_enable_menu_bgm",         &settings->bools.audio_enable_menu_bgm, true, DEFAULT_AUDIO_ENABLE_MENU_BGM, false);
+   SETTING_BOOL("audio_enable_menu_scroll",      &settings->bools.audio_enable_menu_scroll, true, DEFAULT_AUDIO_ENABLE_MENU_SCROLL, false);
+   SETTING_BOOL("audio_mute_enable",             audio_get_bool_ptr(AUDIO_ACTION_MUTE_ENABLE), true, false, false);
+#ifdef HAVE_AUDIOMIXER
+   SETTING_BOOL("audio_mixer_mute_enable",       audio_get_bool_ptr(AUDIO_ACTION_MIXER_MUTE_ENABLE), true, false, false);
+#endif
+
+
+
+   SETTING_BOOL("video_shader_deferred_loading", &settings->bools.video_shader_deferred_loading, true, DEFAULT_SHADER_DEFERRED_LOADING, false);
+   SETTING_BOOL("video_shader_preset_save_reference_enable", &settings->bools.video_shader_preset_save_reference_enable, true, DEFAULT_VIDEO_SHADER_PRESET_SAVE_REFERENCE_ENABLE, false);
+
+   /* Let implementation decide if automatic, or 1:1 PAR. */
+   SETTING_BOOL("video_aspect_ratio_auto",       &settings->bools.video_aspect_ratio_auto, true, DEFAULT_ASPECT_RATIO_AUTO, false);
+
+
+   SETTING_BOOL("video_force_aspect",            &settings->bools.video_force_aspect, true, DEFAULT_FORCE_ASPECT, false);
+   SETTING_BOOL("video_threaded",                video_driver_get_threaded(), true, DEFAULT_VIDEO_THREADED, false);
+   /* Rows with no default in the configuration table. The generated
+    * grammar always applies a default, so these are registered here
+    * instead and excluded from the configuration pass in their
+    * settings/ def file, the same as accessibility_enable. */
+   SETTING_BOOL("rgui_show_start_screen",        &settings->bools.menu_show_start_screen, false, DEFAULT_MENU_SHOW_START_SCREEN, false);
+#ifdef HAVE_NETWORKING
+   SETTING_BOOL("netplay_start_as_spectator",    &settings->bools.netplay_start_as_spectator, false, DEFAULT_NETPLAY_START_AS_SPECTATOR, false);
+#endif
+#ifdef HAVE_NETWORKGAMEPAD
+   SETTING_BOOL("network_remote_enable",         &settings->bools.network_remote_enable, false, false, false);
+#endif
+#ifdef HAVE_COMPANION_WIMP
+   SETTING_BOOL("ui_companion_toggle",           &settings->bools.ui_companion_toggle, false, DEFAULT_UI_COMPANION_TOGGLE, false);
+   SETTING_BOOL("desktop_menu_save_dock_positions", &settings->bools.desktop_menu_save_dock_positions, true, DEFAULT_DESKTOP_MENU_SAVE_DOCK_POSITIONS, false);
+#endif
+   count = config_bool_rows_add(tmp, count, cap, settings);
+   SETTING_BOOL("video_notch_write_over_enable", &settings->bools.video_notch_write_over_enable, true, DEFAULT_NOTCH_WRITE_OVER_ENABLE, false);
 #if defined(_XBOX1) || defined(HW_RVL)
    SETTING_BOOL("soft_filter_enable",            &settings->bools.video_soft_filter, true, DEFAULT_SOFT_FILTER, false);
 #endif
@@ -2927,7 +3085,6 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("menu_disable_search_button",    &settings->bools.menu_disable_search_button, true, false, false);
    SETTING_BOOL("menu_disable_left_analog",      &settings->bools.menu_disable_left_analog, true, false, false);
    SETTING_BOOL("menu_disable_right_analog",     &settings->bools.menu_disable_right_analog, true, false, false);
-   SETTING_BOOL("menu_scroll_fast",              &settings->bools.menu_scroll_fast, true, DEFAULT_MENU_SCROLL_FAST, false);
    SETTING_BOOL("menu_ignore_missing_assets",    &settings->bools.menu_ignore_missing_assets, true, DEFAULT_MENU_IGNORE_MISSING_ASSETS, false);
 
    /* Actually Quick Menu items, but too late to change without breaking old confs */
@@ -2935,7 +3092,6 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("menu_show_rewind",              &settings->bools.menu_show_rewind, true, DEFAULT_QUICK_MENU_SHOW_REWIND, false);
    SETTING_BOOL("menu_show_overlays",            &settings->bools.menu_show_overlays, true, DEFAULT_QUICK_MENU_SHOW_OVERLAYS, false);
 
-   SETTING_BOOL("menu_show_quit_retroarch",      &settings->bools.menu_show_quit_retroarch, true, DEFAULT_MENU_SHOW_QUIT, false);
    SETTING_BOOL("filter_by_current_core",        &settings->bools.filter_by_current_core, true, DEFAULT_FILTER_BY_CURRENT_CORE, false);
 #ifdef HAVE_RGUI
    SETTING_BOOL("rgui_background_filler_thickness_enable", &settings->bools.menu_rgui_background_filler_thickness_enable, true, true, false);
@@ -2944,12 +3100,6 @@ static struct config_bool_setting *populate_settings_bool(
 #endif
 #endif /* HAVE_MENU */
 
-#ifdef HAVE_CHEEVOS
-   SETTING_BOOL("cheevos_enable",                &settings->bools.cheevos_enable, true, DEFAULT_CHEEVOS_ENABLE, false);
-   SETTING_BOOL("cheevos_hardcore_mode_enable",  &settings->bools.cheevos_hardcore_mode_enable, true, true, false);
-   SETTING_BOOL("cheevos_appearance_padding_auto", &settings->bools.cheevos_appearance_padding_auto, true, DEFAULT_CHEEVOS_APPEARANCE_PADDING_AUTO, false);
-   SETTING_BOOL("cheevos_visibility_lboard_trackers", &settings->bools.cheevos_visibility_lboard_trackers, true, DEFAULT_CHEEVOS_VISIBILITY_LBOARD_TRACKERS, false);
-#endif
 #ifdef HAVE_OVERLAY
    SETTING_BOOL("input_overlay_enable",          &settings->bools.input_overlay_enable, true, config_overlay_enable_default(), false);
    SETTING_BOOL("input_overlay_enable_autopreferred", &settings->bools.input_overlay_enable_autopreferred, true, DEFAULT_OVERLAY_ENABLE_AUTOPREFERRED, false);
@@ -2957,8 +3107,6 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("input_overlay_hide_in_menu",    &settings->bools.input_overlay_hide_in_menu, true, DEFAULT_OVERLAY_HIDE_IN_MENU, false);
    SETTING_BOOL("input_overlay_hide_when_gamepad_connected", &settings->bools.input_overlay_hide_when_gamepad_connected, true, DEFAULT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED, false);
    SETTING_BOOL("input_overlay_show_mouse_cursor", &settings->bools.input_overlay_show_mouse_cursor, true, DEFAULT_OVERLAY_SHOW_MOUSE_CURSOR, false);
-   SETTING_BOOL("input_overlay_auto_rotate",     &settings->bools.input_overlay_auto_rotate, true, DEFAULT_OVERLAY_AUTO_ROTATE, false);
-   SETTING_BOOL("input_osk_overlay_auto_scale",  &settings->bools.input_osk_overlay_auto_scale, true, DEFAULT_INPUT_OVERLAY_AUTO_SCALE, false);
 #endif
 #if defined(VITA)
    SETTING_BOOL("input_backtouch_enable",        &settings->bools.input_backtouch_enable, false, DEFAULT_INPUT_BACKTOUCH_ENABLE, false);
@@ -2972,8 +3120,12 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("menu_swap_ok_cancel_buttons",   &settings->bools.input_menu_swap_ok_cancel_buttons, true, DEFAULT_MENU_SWAP_OK_CANCEL_BUTTONS, false);
    SETTING_BOOL("menu_swap_scroll_buttons",      &settings->bools.input_menu_swap_scroll_buttons, true, DEFAULT_MENU_SWAP_SCROLL_BUTTONS, false);
 #endif
+#ifdef ANDROID
    SETTING_BOOL("input_android_system_keyboard", &settings->bools.input_android_system_keyboard, true, DEFAULT_INPUT_ANDROID_SYSTEM_KEYBOARD, false);
+#endif
+#ifdef HAVE_SDL3
    SETTING_BOOL("input_sdl3_system_keyboard",    &settings->bools.input_sdl3_system_keyboard, true, DEFAULT_INPUT_SDL3_SYSTEM_KEYBOARD, false);
+#endif
 
 
 
@@ -3004,6 +3156,7 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("input_stylus_enable", &settings->bools.input_stylus_enable, true, true, false);
    SETTING_BOOL("input_stylus_require_contact_for_click", &settings->bools.input_stylus_require_contact_for_click, true, true, false);
    SETTING_BOOL("input_stylus_hover_moves_pointer", &settings->bools.input_stylus_hover_moves_pointer, true, true, false);
+   SETTING_BOOL("input_stylus_hide_overlay", &settings->bools.input_stylus_hide_overlay, true, true, false);
 #endif
 
 #ifdef _3DS
@@ -3015,24 +3168,15 @@ static struct config_bool_setting *populate_settings_bool(
    SETTING_BOOL("gcdwebserver_alert",            &settings->bools.gcdwebserver_alert, true, true, false);
 #endif
 
+   SETTING_OVERRIDE_FOR(bools.log_to_file, RARCH_OVERRIDE_SETTING_LOG_TO_FILE);
 
    *size = count;
 
    return tmp;
 }
 
-static struct config_float_setting *populate_settings_float(
-      settings_t *settings, int *size)
-{
-   unsigned count = 0;
-   unsigned cap                         = SETTINGS_FLOAT_COUNT_MAX;
-   struct config_float_setting  *tmp      = (struct config_float_setting*)calloc(SETTINGS_FLOAT_COUNT_MAX, sizeof(struct config_float_setting));
-
-   if (!tmp)
-      return NULL;
-
-#ifdef HAVE_MENU
-   /* GENERATED: single-source setting rows (float kind emits here) */
+static const struct config_float_row config_float_rows[] = {
+/* GENERATED: single-source setting rows (float kind emits here) */
 #define S_BOOL(f, T, n, d, sd, df, c, us, sub)
 #define S_BOOL_NS(f, T, n, d, sd, df, c, us)
 #define S_UINT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
@@ -3040,9 +3184,9 @@ static struct config_float_setting *populate_settings_float(
 #define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
 #define S_INT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
 #define S_FLOAT(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us, sub) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_FLOAT_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_STRING(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_STRING_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_DIR(f, T, n, d, el, sd, c, sta, us, sub)
@@ -3062,17 +3206,17 @@ static struct config_float_setting *populate_settings_float(
 #define S_INT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_INT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_FLOAT_EX(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_FLOAT_EX_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_ACTION_EX(T, n, sd, ok, rp, c, us, sub)
 #define S_ACTION_EX_NS(T, n, sd, ok, rp, c, us)
 #define S_BOOL_LV(f, T, TV, n, d, sd, df, c, us, sub)
 #define S_BOOL_LV_NS(f, T, TV, n, d, sd, df, c, us)
 #define S_FLOAT_LV(f, T, TV, n, d, rnd, sd, df, c, us, sub) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_FLOAT_LV_NS(f, T, TV, n, d, rnd, sd, df, c, us) \
-   SETTING_FLOAT(n, &settings->floats.f, true, d, false);
+   CFG_ROW(floats.f, T, d),
 #define S_STRING_LV(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_STRING_LV_NS(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_ACTION_LV(T, TV, n, sd, ok, rp, c, us, sub)
@@ -3234,6 +3378,8 @@ static struct config_float_setting *populate_settings_float(
 #endif
 #include "settings/settings_def_input_bind_timeouts.h"
 #include "settings/settings_def_video_hdr_toggles.h"
+#include "settings/settings_def_video_upscaler.h"
+#include "settings/settings_def_vulkan_driver_path.h"
 #include "settings/settings_def_video_stereo.h"
 #include "settings/settings_def_video_headset.h"
 #include "settings/settings_def_rewind.h"
@@ -3309,6 +3455,7 @@ static struct config_float_setting *populate_settings_float(
 #endif
 #include "settings/settings_def_black_frame_insertion.h"
 #include "settings/settings_def_shader_delay.h"
+#include "settings/settings_def_shader_simulated_resolution.h"
 #include "settings/settings_def_screen_brightness.h"
 #include "settings/settings_def_video_rotation.h"
 #include "settings/settings_def_video_monitor_index.h"
@@ -3499,6 +3646,7 @@ static struct config_float_setting *populate_settings_float(
 #include "settings/settings_def_video_frame_time_sample.h"
 #include "settings/settings_def_video_adaptive_vsync.h"
 #include "settings/settings_def_video_gl_direct_spirv.h"
+#include "settings/settings_def_shader_compiler.h"
 #include "settings/settings_def_video_smooth.h"
 #include "settings/settings_def_frame_time_counter.h"
 #include "settings/settings_def_menu_filebrowser.h"
@@ -3631,6 +3779,22 @@ static struct config_float_setting *populate_settings_float(
 #undef S_UINT_AT_EX_NS
 #undef S_UINT_AT_EX_H
 #undef S_UINT_AT_EX_NS_H
+   { 0 }
+};
+CONFIG_ROWS_ADD(float, float)
+
+static struct config_float_setting *populate_settings_float(
+      settings_t *settings, int *size)
+{
+   unsigned count = 0;
+   unsigned cap                         = SETTINGS_FLOAT_COUNT_MAX;
+   struct config_float_setting  *tmp      = (struct config_float_setting*)calloc(SETTINGS_FLOAT_COUNT_MAX, sizeof(struct config_float_setting));
+
+   if (!tmp)
+      return NULL;
+
+   count = config_float_rows_add(tmp, count, cap, settings);
+#ifdef HAVE_MENU
    SETTING_FLOAT("menu_footer_opacity",          &settings->floats.menu_footer_opacity,      true, DEFAULT_MENU_FOOTER_OPACITY, false);
    SETTING_FLOAT("menu_header_opacity",          &settings->floats.menu_header_opacity,      true, DEFAULT_MENU_HEADER_OPACITY, false);
 #ifdef HAVE_OZONE
@@ -3658,6 +3822,645 @@ static struct config_float_setting *populate_settings_float(
    return tmp;
 }
 
+static const struct config_uint_row config_uint_rows[] = {
+/* GENERATED: single-source setting rows (uint kind emits here) */
+#define S_BOOL(f, T, n, d, sd, df, c, us, sub)
+#define S_BOOL_NS(f, T, n, d, sd, df, c, us)
+#define S_UINT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub) \
+   CFG_ROW(uints.f, T, d),
+#define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us) \
+   CFG_ROW(uints.f, T, d),
+#define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
+#define S_INT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
+#define S_FLOAT(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us, sub)
+#define S_FLOAT_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us)
+#define S_STRING(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_STRING_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_DIR(f, T, n, d, el, sd, c, sta, us, sub)
+#define S_DIR_NS(f, T, n, d, el, sd, c, sta, us)
+#define S_STRING_P(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_STRING_P_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_PATH(f, T, n, d, sd, c, vals, rp, ui, us, sub)
+#define S_PATH_NS(f, T, n, d, sd, c, vals, rp, ui, us)
+#define S_PATH_DS(f, T, n, df2, sd, c, vals, rp, ui, us, sub)
+#define S_PATH_DS_NS(f, T, n, df2, sd, c, vals, rp, ui, us)
+#define S_ACTION(T, n, us, sub)
+#define S_ACTION_NS(T, n, us)
+#define S_BOOL_EX(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_BOOL_EX_NS(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub) \
+   CFG_ROW(uints.f, T, d),
+#define S_UINT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us) \
+   CFG_ROW(uints.f, T, d),
+#define S_INT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_INT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_FLOAT_EX(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_FLOAT_EX_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_ACTION_EX(T, n, sd, ok, rp, c, us, sub)
+#define S_ACTION_EX_NS(T, n, sd, ok, rp, c, us)
+#define S_BOOL_LV(f, T, TV, n, d, sd, df, c, us, sub)
+#define S_BOOL_LV_NS(f, T, TV, n, d, sd, df, c, us)
+#define S_FLOAT_LV(f, T, TV, n, d, rnd, sd, df, c, us, sub)
+#define S_FLOAT_LV_NS(f, T, TV, n, d, rnd, sd, df, c, us)
+#define S_STRING_LV(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_STRING_LV_NS(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
+#define S_ACTION_LV(T, TV, n, sd, ok, rp, c, us, sub)
+#define S_ACTION_LV_NS(T, TV, n, sd, ok, rp, c, us)
+#define S_INT_AT(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
+#define S_INT_AT_NS(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
+#define S_UINT_AT_EX(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
+#define S_UINT_AT_EX_NS(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
+#define SETTINGS_DEF_CONFIG_PASS
+#include "settings/settings_def_video_fullscreen.h"
+#include "settings/settings_def_video_sync.h"
+#ifdef HAVE_GAME_AI
+#include "settings/settings_def_game_ai.h"
+#endif
+#include "settings/settings_def_services_actions.h"
+#include "settings/settings_def_video_driver_actions.h"
+#include "settings/settings_def_gpu_index_metal.h"
+#include "settings/settings_def_gpu_index_d3d12.h"
+#include "settings/settings_def_gpu_index_d3d11.h"
+#include "settings/settings_def_gpu_index_d3d10.h"
+#include "settings/settings_def_gpu_index_egl_gl.h"
+#include "settings/settings_def_aspect_ratio.h"
+#include "settings/settings_def_viewport_size.h"
+#include "settings/settings_def_quit_visibility.h"
+#include "settings/settings_def_widget_scale_fullscreen.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_widget_scale.h"
+#endif
+#include "settings/settings_def_cheevos_account.h"
+#include "settings/settings_def_menu_show_restart.h"
+#include "settings/settings_def_quit_restart.h"
+#include "settings/settings_def_menu_frame_rate.h"
+#include "settings/settings_def_video_ctx_scaling.h"
+#include "settings/settings_def_input_sensors_extra.h"
+#ifdef HAVE_NETWORKING
+#include "settings/settings_def_netplay_advanced.h"
+#endif
+#include "settings/settings_def_menu_main_state.h"
+#include "settings/settings_def_playlist_management.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_privacy.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_menu_landscape.h"
+#endif
+#endif
+#include "settings/settings_def_cloud_sync_general.h"
+#ifdef HAVE_OVERLAY
+#include "settings/settings_def_overlay_appearance.h"
+#endif
+#include "settings/settings_def_notification_views.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_OZONE
+#include "settings/settings_def_ozone_typography.h"
+#endif
+#endif
+#include "settings/settings_def_saving.h"
+#include "settings/settings_def_notification_positions.h"
+#include "settings/settings_def_menu_main_lists_4.h"
+#include "settings/settings_def_menu_main_lists_3.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_MATERIALUI
+#include "settings/settings_def_ozone_extras.h"
+#endif
+#endif
+#include "settings/settings_def_menu_main_lists_2.h"
+#ifdef HAVE_OVERLAY
+#include "settings/settings_def_overlay_mouse.h"
+#endif
+#ifdef HAVE_OVERLAY
+#include "settings/settings_def_overlay_lightgun.h"
+#endif
+#include "settings/settings_def_input_turbo_fire.h"
+#ifdef _3DS
+#include "settings/settings_def_ui_appearance.h"
+#endif
+#include "settings/settings_def_menu_entry_display.h"
+#include "settings/settings_def_crt_switchres.h"
+#include "settings/settings_def_video_sdl_display_server.h"
+#include "settings/settings_def_audio_state.h"
+#include "settings/settings_def_analog_deadzone.h"
+#include "settings/settings_def_desktop_menu.h"
+#include "settings/settings_def_audio_device.h"
+#include "settings/settings_def_ai_service_options.h"
+#include "settings/settings_def_video_output_misc.h"
+#ifdef HAVE_NETWORKING
+#include "settings/settings_def_netplay_visibility.h"
+#endif
+#ifdef HAVE_MICROPHONE
+#include "settings/settings_def_microphone_general.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_startup.h"
+#endif
+#include "settings/settings_def_accessibility.h"
+#include "settings/settings_def_video_refresh_rate.h"
+#ifdef HAVE_MENU
+#if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
+#include "settings/settings_def_menu_header_footer.h"
+#endif
+#endif
+#include "settings/settings_def_logging.h"
+#include "settings/settings_def_frame_throttle_general.h"
+#include "settings/settings_def_refresh_autoswitch.h"
+#include "settings/settings_def_audio_skew.h"
+#include "settings/settings_def_wifi.h"
+#ifdef HAVE_MIST
+#include "settings/settings_def_steam_presence.h"
+#endif
+#include "settings/settings_def_playlist_sorting.h"
+#ifdef HAVE_MENU
+#if defined(HAVE_OZONE) || defined(HAVE_XMB)
+#include "settings/settings_def_playlist_flags.h"
+#endif
+#endif
+#include "settings/settings_def_notification_enable.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_rgui_particle_effect.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_savestate_resume.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_framebuffer_opacity.h"
+#endif
+#include "settings/settings_def_input_haptics.h"
+#include "settings/settings_def_input_general.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_ozone_appearance.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_XMB
+#include "settings/settings_def_rgui_appearance.h"
+#endif
+#endif
+#include "settings/settings_def_playlist_display.h"
+#ifdef HAVE_CHEEVOS
+#include "settings/settings_def_cheevos_general.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_appearance.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_visibility.h"
+#endif
+#ifdef HAVE_NETWORKING
+#include "settings/settings_def_netplay_sync.h"
+#endif
+#ifdef HAVE_MICROPHONE
+#ifdef HAVE_WASAPI
+#include "settings/settings_def_mic_wasapi.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_OZONE
+#include "settings/settings_def_ozone_sidebar.h"
+#endif
+#endif
+#include "settings/settings_def_input_bind_timeouts.h"
+#include "settings/settings_def_video_hdr_toggles.h"
+#include "settings/settings_def_video_upscaler.h"
+#include "settings/settings_def_vulkan_driver_path.h"
+#include "settings/settings_def_video_stereo.h"
+#include "settings/settings_def_video_headset.h"
+#include "settings/settings_def_rewind.h"
+#include "settings/settings_def_playlist_history.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_scroll.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_XMB
+#include "settings/settings_def_menu_thumbnails.h"
+#endif
+#endif
+#include "settings/settings_def_input_turbo.h"
+#include "settings/settings_def_frame_delay.h"
+#ifdef HAVE_WASAPI
+#include "settings/settings_def_audio_wasapi.h"
+#endif
+#include "settings/settings_def_audio_resampler_quality.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_wallpaper_opacity.h"
+#endif
+#ifdef HAVE_OVERLAY
+#include "settings/settings_def_overlay_opacity.h"
+#endif
+#ifdef HAVE_MENU
+#if !(defined(RARCH_CONSOLE) || defined(RARCH_MOBILE))
+#include "settings/settings_def_widget_scale_windowed.h"
+#endif
+#endif
+#include "settings/settings_def_video_hdr.h"
+#ifdef HAVE_WINDOW_OFFSET
+#include "settings/settings_def_video_window_offset.h"
+#endif
+#include "settings/settings_def_vulkan_gpu_index.h"
+#ifdef HAVE_SMBCLIENT
+#include "settings/settings_def_smb_client_auth.h"
+#endif
+#include "settings/settings_def_midi_volume.h"
+#ifdef HAVE_NETWORKING
+#include "settings/settings_def_netplay_ports.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_rgui_thumbnail_downscale.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_thumbnail_upscale.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_XMB
+#include "settings/settings_def_xmb_color_theme.h"
+#endif
+#endif
+#include "settings/settings_def_xmb_shader_pipeline.h"
+#include "settings/settings_def_xmb_animations.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_rgui_color_theme.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_rgui_aspect.h"
+#endif
+#endif
+#include "settings/settings_def_record_threads.h"
+#include "settings/settings_def_stream_quality.h"
+#include "settings/settings_def_record_quality.h"
+#include "settings/settings_def_input_touch_scale.h"
+#ifdef GEKKO
+#include "settings/settings_def_input_mouse_scale.h"
+#endif
+#include "settings/settings_def_black_frame_insertion.h"
+#include "settings/settings_def_shader_delay.h"
+#include "settings/settings_def_shader_simulated_resolution.h"
+#include "settings/settings_def_screen_brightness.h"
+#include "settings/settings_def_video_rotation.h"
+#include "settings/settings_def_video_monitor_index.h"
+#include "settings/settings_def_rewind_step.h"
+#ifdef ANDROID
+#include "settings/settings_def_frame_throttle_slowmotion.h"
+#endif
+#include "settings/settings_def_frame_throttle_fastforward.h"
+#if defined(DINGUX)
+#if defined(RS90) || defined(MIYOO)
+#include "settings/settings_def_dingux_rs90.h"
+#endif
+#endif
+#if defined(DINGUX)
+#if defined(DINGUX_BETA)
+#include "settings/settings_def_dingux_refresh_rate.h"
+#endif
+#endif
+#if defined(DINGUX)
+#include "settings/settings_def_dingux_ipu.h"
+#endif
+#include "settings/settings_def_ai_service.h"
+#include "settings/settings_def_video_window_custom_size.h"
+#include "settings/settings_def_video_window_save_position.h"
+#include "settings/settings_def_user_language_action.h"
+#ifdef _3DS
+#include "settings/settings_def_3ds_bottom_lcd.h"
+#endif
+#ifdef HAVE_OVERLAY
+#include "settings/settings_def_overlay_auto_scale.h"
+#endif
+#include "settings/settings_def_notification_widgets.h"
+#ifdef HAVE_SMBCLIENT
+#include "settings/settings_def_smb_client.h"
+#endif
+#ifdef HAVE_NETWORKING
+#ifdef HAVE_NETWORKGAMEPAD
+#include "settings/settings_def_netplay_stateless.h"
+#endif
+#endif
+#include "settings/settings_def_audio_format.h"
+#include "settings/settings_def_menu_main_actions_12.h"
+#include "settings/settings_def_menu_main_actions_11.h"
+#include "settings/settings_def_menu_main_actions_10.h"
+#include "settings/settings_def_audio_asio_action.h"
+#ifdef HAVE_COMMAND
+#include "settings/settings_def_netplay_nat.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_ex_pilot.h"
+#endif
+#include "settings/settings_def_accounts_streaming.h"
+#include "settings/settings_def_accounts_cheevos.h"
+#include "settings/settings_def_power_action.h"
+#include "settings/settings_def_netplay_action.h"
+#include "settings/settings_def_video_actions_5.h"
+#include "settings/settings_def_video_actions_3.h"
+#include "settings/settings_def_input_actions.h"
+#include "settings/settings_def_video_actions_2.h"
+#include "settings/settings_def_video_actions_1.h"
+#include "settings/settings_def_saving_actions.h"
+#include "settings/settings_def_menu_main_actions_9.h"
+#include "settings/settings_def_menu_main_actions_8.h"
+#include "settings/settings_def_menu_main_actions_7.h"
+#include "settings/settings_def_menu_main_actions_6.h"
+#include "settings/settings_def_menu_main_actions_5.h"
+#include "settings/settings_def_menu_main_actions_4.h"
+#include "settings/settings_def_menu_main_actions_2.h"
+#include "settings/settings_def_menu_main_actions_3.h"
+#include "settings/settings_def_menu_main_actions_1.h"
+#include "settings/settings_def_user_identity.h"
+#include "settings/settings_def_netplay_passwords.h"
+#include "settings/settings_def_netplay_server.h"
+#include "settings/settings_def_recording_paths.h"
+#include "settings/settings_def_streaming_paths.h"
+#include "settings/settings_def_settings_password.h"
+#include "settings/settings_def_kiosk_password.h"
+#include "settings/settings_def_ozone_font_path.h"
+#include "settings/settings_def_xmb_font_path.h"
+#include "settings/settings_def_rgui_theme_path.h"
+#include "settings/settings_def_overlay_preset_path.h"
+#include "settings/settings_def_notification_font_path.h"
+#include "settings/settings_def_menu_wallpaper_path.h"
+#include "settings/settings_def_audio_dsp_path.h"
+#include "settings/settings_def_video_filter_path.h"
+#include "settings/settings_def_dir_user.h"
+#include "settings/settings_def_dir_core.h"
+#include "settings/settings_def_dir_cache_log.h"
+#include "settings/settings_def_cloud_sync_s3.h"
+#include "settings/settings_def_cloud_sync_webdav.h"
+#ifdef HAVE_MICROPHONE
+#include "settings/settings_def_microphone_block.h"
+#endif
+#include "settings/settings_def_updater_backup.h"
+#include "settings/settings_def_updater_experimental.h"
+#include "settings/settings_def_updater_extract.h"
+#include "settings/settings_def_gamemode.h"
+#include "settings/settings_def_sustained_performance.h"
+#include "settings/settings_def_power_plan.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_quick_menu_shaders_view.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_online_updater_view.h"
+#endif
+#if defined(HAVE_MENU) && defined(HAVE_SMBCLIENT)
+#include "settings/settings_def_settings_show_smb.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_MIST
+#include "settings/settings_def_settings_show_steam.h"
+#endif
+#endif
+#ifdef HAVE_NETWORKING
+#include "settings/settings_def_network_ondemand_thumbnails.h"
+#endif
+#include "settings/settings_def_network_stdin_cmd.h"
+#include "settings/settings_def_privacy_discord.h"
+#include "settings/settings_def_privacy_location.h"
+#include "settings/settings_def_privacy_camera.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_core_updater_view.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_restart_view.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_thumbnail_background.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_menu_start_screen.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_content_settings_view.h"
+#endif
+#ifdef HAVE_THREADS
+#include "settings/settings_def_menu_threaded_data.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_wraparound.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_horizontal_animation.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_show_full_paths.h"
+#endif
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_menu_rgui_transparency.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_wallpaper.h"
+#endif
+#include "settings/settings_def_runahead_warnings.h"
+#include "settings/settings_def_input_auto_mouse_grab.h"
+#if defined(HAVE_DINPUT) || defined(HAVE_WINRAWINPUT)
+#include "settings/settings_def_input_nowinkey.h"
+#endif
+#include "settings/settings_def_overlay_enable.h"
+#ifdef HAVE_MICROPHONE
+#include "settings/settings_def_microphone.h"
+#endif
+#include "settings/settings_def_audio_sync.h"
+#include "settings/settings_def_audio_enable.h"
+#include "settings/settings_def_ui_menubar.h"
+#include "settings/settings_def_video_window_decorations.h"
+#include "settings/settings_def_video_srgb.h"
+#ifdef WIIU
+#include "settings/settings_def_video_wiiu_drc.h"
+#endif
+#include "settings/settings_def_shader_watch.h"
+#if defined(DINGUX)
+#include "settings/settings_def_video_dingux_ipu.h"
+#endif
+#include "settings/settings_def_video_notch.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_MIST
+#include "settings/settings_def_menu_steam.h"
+#endif
+#endif
+#ifdef ANDROID
+#include "settings/settings_def_input_android_workaround.h"
+#endif
+#include "settings/settings_def_video_frame_time_sample.h"
+#include "settings/settings_def_video_adaptive_vsync.h"
+#include "settings/settings_def_video_gl_direct_spirv.h"
+#include "settings/settings_def_shader_compiler.h"
+#include "settings/settings_def_video_smooth.h"
+#include "settings/settings_def_frame_time_counter.h"
+#include "settings/settings_def_menu_filebrowser.h"
+#include "settings/settings_def_video_filter_rotation.h"
+#ifdef HAVE_CHEEVOS
+#include "settings/settings_def_cheevos.h"
+#endif
+#include "settings/settings_def_video_suspend_screensaver.h"
+#ifdef HAVE_CHEEVOS
+#include "settings/settings_def_cheevos_visibility.h"
+#endif
+#include "settings/settings_def_ui_focus.h"
+#include "settings/settings_def_multimedia.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_menu_rgui_thumbnails.h"
+#endif
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_power_views.h"
+#endif
+#include "settings/settings_def_recording_video.h"
+#include "settings/settings_def_input_backtouch.h"
+#ifdef HAVE_MENU
+#ifdef HAVE_RGUI
+#include "settings/settings_def_menu_rgui_layout.h"
+#endif
+#endif
+#include "settings/settings_def_cheats_apply.h"
+#include "settings/settings_def_shader_preset.h"
+#ifdef UDEV_TOUCH_SUPPORT
+#include "settings/settings_def_input_vmouse.h"
+#endif
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_desktop.h"
+#endif
+#ifdef GEKKO
+#include "settings/settings_def_video_gamecube.h"
+#endif
+#include "settings/settings_def_menu_sounds.h"
+#ifdef HAVE_MENU
+#include "settings/settings_def_menu_main_views.h"
+#include "settings/settings_def_menu_quick_views.h"
+#include "settings/settings_def_menu_settings_views.h"
+#endif
+#include "settings/settings_def_video_bias.h"
+#include "settings/settings_def_video_window.h"
+#undef SETTINGS_DEF_CONFIG_PASS
+#undef S_BOOL
+#undef S_BOOL_NS
+#undef S_BOOL_H
+#undef S_BOOL_NS_H
+#undef S_UINT
+#undef S_UINT_NS
+#undef S_UINT_H
+#undef S_UINT_NS_H
+#undef S_INT
+#undef S_INT_NS
+#undef S_INT_H
+#undef S_INT_NS_H
+#undef S_FLOAT
+#undef S_FLOAT_NS
+#undef S_FLOAT_H
+#undef S_FLOAT_NS_H
+#undef S_STRING
+#undef S_STRING_NS
+#undef S_STRING_H
+#undef S_STRING_NS_H
+#undef S_DIR
+#undef S_DIR_NS
+#undef S_DIR_H
+#undef S_DIR_NS_H
+#undef S_STRING_P
+#undef S_STRING_P_NS
+#undef S_STRING_P_H
+#undef S_STRING_P_NS_H
+#undef S_PATH
+#undef S_PATH_NS
+#undef S_PATH_H
+#undef S_PATH_NS_H
+#undef S_PATH_DS
+#undef S_PATH_DS_NS
+#undef S_PATH_DS_H
+#undef S_PATH_DS_NS_H
+#undef S_ACTION
+#undef S_ACTION_NS
+#undef S_ACTION_H
+#undef S_ACTION_NS_H
+#undef S_BOOL_EX
+#undef S_BOOL_EX_NS
+#undef S_BOOL_EX_H
+#undef S_BOOL_EX_NS_H
+#undef S_UINT_EX
+#undef S_UINT_EX_NS
+#undef S_UINT_EX_H
+#undef S_UINT_EX_NS_H
+#undef S_INT_EX
+#undef S_INT_EX_NS
+#undef S_INT_EX_H
+#undef S_INT_EX_NS_H
+#undef S_FLOAT_EX
+#undef S_FLOAT_EX_NS
+#undef S_FLOAT_EX_H
+#undef S_FLOAT_EX_NS_H
+#undef S_ACTION_EX
+#undef S_ACTION_EX_NS
+#undef S_ACTION_EX_H
+#undef S_ACTION_EX_NS_H
+#undef S_BOOL_LV
+#undef S_BOOL_LV_NS
+#undef S_BOOL_LV_H
+#undef S_BOOL_LV_NS_H
+#undef S_FLOAT_LV
+#undef S_FLOAT_LV_NS
+#undef S_FLOAT_LV_H
+#undef S_FLOAT_LV_NS_H
+#undef S_STRING_LV
+#undef S_STRING_LV_NS
+#undef S_STRING_LV_H
+#undef S_STRING_LV_NS_H
+#undef S_ACTION_LV
+#undef S_ACTION_LV_NS
+#undef S_ACTION_LV_H
+#undef S_ACTION_LV_NS_H
+#undef S_INT_AT
+#undef S_INT_AT_NS
+#undef S_INT_AT_H
+#undef S_INT_AT_NS_H
+#undef S_UINT_AT_EX
+#undef S_UINT_AT_EX_NS
+#undef S_UINT_AT_EX_H
+#undef S_UINT_AT_EX_NS_H
+   CFG_ROW(uints.audio_latency_floor, AUDIO_LATENCY_FLOOR, DEFAULT_AUDIO_LATENCY_FLOOR),
+   CFG_ROW(uints.core_updater_auto_backup_history_size, CORE_UPDATER_AUTO_BACKUP_HISTORY_SIZE, DEFAULT_CORE_UPDATER_AUTO_BACKUP_HISTORY_SIZE),
+   CFG_ROW(uints.frontend_log_level, FRONTEND_LOG_LEVEL, DEFAULT_FRONTEND_LOG_LEVEL),
+   CFG_ROW(uints.run_ahead_frames, RUN_AHEAD_FRAMES, DEFAULT_RUN_AHEAD_FRAMES),
+#ifdef HAVE_MENU
+#ifdef HAVE_XMB
+   CFG_ROW(uints.menu_xmb_thumbnail_scale_factor, MENU_XMB_THUMBNAIL_SCALE_FACTOR, DEFAULT_XMB_THUMBNAIL_SCALE_FACTOR),
+#endif
+#endif
+#ifdef HAVE_NETWORKING
+   CFG_ROW(uints.netplay_input_latency_frames_min, NETPLAY_INPUT_LATENCY_FRAMES_MIN, 0),
+   CFG_ROW(uints.netplay_input_latency_frames_range, NETPLAY_INPUT_LATENCY_FRAMES_RANGE, 0),
+   CFG_ROW(uints.streaming_mode, STREAMING_MODE, STREAMING_MODE_TWITCH),
+#endif
+#if defined(HAVE_OVERLAY)
+   CFG_ROW(uints.input_overlay_abxy_diagonal_sensitivity, INPUT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY, DEFAULT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY),
+   CFG_ROW(uints.input_overlay_abxy_method, INPUT_OVERLAY_ABXY_METHOD, DEFAULT_OVERLAY_ABXY_METHOD),
+   CFG_ROW(uints.input_overlay_analog_recenter_zone, INPUT_OVERLAY_ANALOG_RECENTER_ZONE, DEFAULT_INPUT_OVERLAY_ANALOG_RECENTER_ZONE),
+   CFG_ROW(uints.input_overlay_contact_scale, INPUT_OVERLAY_CONTACT_SCALE, DEFAULT_OVERLAY_CONTACT_SCALE),
+   CFG_ROW(uints.input_overlay_dpad_diagonal_sensitivity, INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY, DEFAULT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY),
+   CFG_ROW(uints.input_overlay_dpad_method, INPUT_OVERLAY_DPAD_METHOD, DEFAULT_OVERLAY_DPAD_METHOD),
+   CFG_ROW(uints.input_overlay_show_inputs, INPUT_OVERLAY_SHOW_INPUTS, DEFAULT_OVERLAY_SHOW_INPUTS),
+   CFG_ROW(uints.input_overlay_show_inputs_port, INPUT_OVERLAY_SHOW_INPUTS_PORT, DEFAULT_OVERLAY_SHOW_INPUTS_PORT),
+#endif
+#ifdef HAVE_COMMAND
+   CFG_ROW(uints.network_cmd_port, NETWORK_CMD_PORT, DEFAULT_NETWORK_CMD_PORT),
+#endif
+#ifdef HAVE_NETWORKGAMEPAD
+   CFG_ROW(uints.network_remote_base_port, NETWORK_REMOTE_PORT, DEFAULT_NETWORK_REMOTE_BASE_PORT),
+#endif
+#ifdef HAVE_CHEEVOS
+   CFG_ROW(uints.cheevos_appearance_anchor, CHEEVOS_APPEARANCE_ANCHOR, DEFAULT_CHEEVOS_APPEARANCE_ANCHOR),
+#endif
+   { 0 }
+};
+CONFIG_ROWS_ADD(uint, unsigned)
+
 static struct config_uint_setting *populate_settings_uint(
       settings_t *settings, int *size)
 {
@@ -3668,7 +4471,6 @@ static struct config_uint_setting *populate_settings_uint(
    if (!tmp)
       return NULL;
 
-   SETTING_UINT("frontend_log_level",            &settings->uints.frontend_log_level, true, DEFAULT_FRONTEND_LOG_LEVEL, false);
 #ifdef HAVE_NFSCLIENT
    SETTING_UINT("nfs_timeout",                   &settings->uints.nfs_timeout, true, DEFAULT_NFS_TIMEOUT, false);
    SETTING_UINT("nfs_num_contexts",              &settings->uints.nfs_num_contexts, true, DEFAULT_NFS_NUM_CONTEXTS, false);
@@ -3677,8 +4479,6 @@ static struct config_uint_setting *populate_settings_uint(
    SETTING_UINT("nfs_version",                   &settings->uints.nfs_version, true, DEFAULT_NFS_VERSION, false);
    SETTING_UINT("nfs_readahead",                 &settings->uints.nfs_readahead, true, DEFAULT_NFS_READAHEAD, false);
 #endif
-   SETTING_UINT("core_updater_auto_backup_history_size", &settings->uints.core_updater_auto_backup_history_size, true, DEFAULT_CORE_UPDATER_AUTO_BACKUP_HISTORY_SIZE, false);
-   SETTING_UINT("run_ahead_frames",              &settings->uints.run_ahead_frames, true, DEFAULT_RUN_AHEAD_FRAMES,  false);
 #ifdef HAVE_MENU
    SETTING_UINT("menu_thumbnails",               &settings->uints.gfx_thumbnails, true, DEFAULT_GFX_THUMBNAILS_DEFAULT, false);
    SETTING_UINT("menu_left_thumbnails",          &settings->uints.menu_left_thumbnails, true, DEFAULT_MENU_LEFT_THUMBNAILS_DEFAULT, false);
@@ -3687,14 +4487,12 @@ static struct config_uint_setting *populate_settings_uint(
    SETTING_UINT("menu_xmb_animation_opening_main_menu",    &settings->uints.menu_xmb_animation_opening_main_menu, true, DEFAULT_XMB_ANIMATION, false);
    SETTING_UINT("menu_xmb_animation_horizontal_highlight", &settings->uints.menu_xmb_animation_horizontal_highlight, true, DEFAULT_XMB_ANIMATION, false);
    SETTING_UINT("menu_xmb_animation_move_up_down",         &settings->uints.menu_xmb_animation_move_up_down, true, DEFAULT_XMB_ANIMATION, false);
-   SETTING_UINT("menu_xmb_thumbnail_scale_factor",         &settings->uints.menu_xmb_thumbnail_scale_factor, true, DEFAULT_XMB_THUMBNAIL_SCALE_FACTOR, false);
    SETTING_UINT("menu_shader_pipeline",          &settings->uints.menu_xmb_shader_pipeline, true, DEFAULT_MENU_SHADER_PIPELINE, false);
 #endif
 #endif /* HAVE_MENU */
 
    SETTING_UINT("audio_out_rate",                &settings->uints.audio_output_sample_rate, true, DEFAULT_OUTPUT_RATE, false);
    SETTING_UINT("audio_latency",                 &settings->uints.audio_latency, false, 0 /* TODO */, false);
-   SETTING_UINT("audio_latency_floor",           &settings->uints.audio_latency_floor, true, DEFAULT_AUDIO_LATENCY_FLOOR, false);
 
 
 #ifdef HAVE_MICROPHONE
@@ -3735,603 +4533,11 @@ static struct config_uint_setting *populate_settings_uint(
 #ifdef _XBOX1
    SETTING_UINT("flicker_filter_index",             &settings->uints.video_flicker_filter, true, DEFAULT_FLICKER_FILTER, false);
 #endif
-   /* GENERATED: single-source setting rows (uint kind emits here) */
-#define S_BOOL(f, T, n, d, sd, df, c, us, sub)
-#define S_BOOL_NS(f, T, n, d, sd, df, c, us)
-#define S_UINT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub) \
-   SETTING_UINT(n, &settings->uints.f, true, d, false);
-#define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us) \
-   SETTING_UINT(n, &settings->uints.f, true, d, false);
-#define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
-#define S_INT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
-#define S_FLOAT(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us, sub)
-#define S_FLOAT_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us)
-#define S_STRING(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_STRING_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_DIR(f, T, n, d, el, sd, c, sta, us, sub)
-#define S_DIR_NS(f, T, n, d, el, sd, c, sta, us)
-#define S_STRING_P(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_STRING_P_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_PATH(f, T, n, d, sd, c, vals, rp, ui, us, sub)
-#define S_PATH_NS(f, T, n, d, sd, c, vals, rp, ui, us)
-#define S_PATH_DS(f, T, n, df2, sd, c, vals, rp, ui, us, sub)
-#define S_PATH_DS_NS(f, T, n, df2, sd, c, vals, rp, ui, us)
-#define S_ACTION(T, n, us, sub)
-#define S_ACTION_NS(T, n, us)
-#define S_BOOL_EX(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_BOOL_EX_NS(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_UINT(n, &settings->uints.f, true, d, false);
-#define S_UINT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_UINT(n, &settings->uints.f, true, d, false);
-#define S_INT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_INT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_FLOAT_EX(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_FLOAT_EX_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_ACTION_EX(T, n, sd, ok, rp, c, us, sub)
-#define S_ACTION_EX_NS(T, n, sd, ok, rp, c, us)
-#define S_BOOL_LV(f, T, TV, n, d, sd, df, c, us, sub)
-#define S_BOOL_LV_NS(f, T, TV, n, d, sd, df, c, us)
-#define S_FLOAT_LV(f, T, TV, n, d, rnd, sd, df, c, us, sub)
-#define S_FLOAT_LV_NS(f, T, TV, n, d, rnd, sd, df, c, us)
-#define S_STRING_LV(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_STRING_LV_NS(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us)
-#define S_ACTION_LV(T, TV, n, sd, ok, rp, c, us, sub)
-#define S_ACTION_LV_NS(T, TV, n, sd, ok, rp, c, us)
-#define S_INT_AT(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
-#define S_INT_AT_NS(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
-#define S_UINT_AT_EX(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
-#define S_UINT_AT_EX_NS(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
-#define SETTINGS_DEF_CONFIG_PASS
-#include "settings/settings_def_video_fullscreen.h"
-#include "settings/settings_def_video_sync.h"
-#ifdef HAVE_GAME_AI
-#include "settings/settings_def_game_ai.h"
-#endif
-#include "settings/settings_def_services_actions.h"
-#include "settings/settings_def_video_driver_actions.h"
-#include "settings/settings_def_gpu_index_metal.h"
-#include "settings/settings_def_gpu_index_d3d12.h"
-#include "settings/settings_def_gpu_index_d3d11.h"
-#include "settings/settings_def_gpu_index_d3d10.h"
-#include "settings/settings_def_gpu_index_egl_gl.h"
-#include "settings/settings_def_aspect_ratio.h"
-#include "settings/settings_def_viewport_size.h"
-#include "settings/settings_def_quit_visibility.h"
-#include "settings/settings_def_widget_scale_fullscreen.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_widget_scale.h"
-#endif
-#include "settings/settings_def_cheevos_account.h"
-#include "settings/settings_def_menu_show_restart.h"
-#include "settings/settings_def_quit_restart.h"
-#include "settings/settings_def_menu_frame_rate.h"
-#include "settings/settings_def_video_ctx_scaling.h"
-#include "settings/settings_def_input_sensors_extra.h"
-#ifdef HAVE_NETWORKING
-#include "settings/settings_def_netplay_advanced.h"
-#endif
-#include "settings/settings_def_menu_main_state.h"
-#include "settings/settings_def_playlist_management.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_privacy.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_menu_landscape.h"
-#endif
-#endif
-#include "settings/settings_def_cloud_sync_general.h"
-#ifdef HAVE_OVERLAY
-#include "settings/settings_def_overlay_appearance.h"
-#endif
-#include "settings/settings_def_notification_views.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_OZONE
-#include "settings/settings_def_ozone_typography.h"
-#endif
-#endif
-#include "settings/settings_def_saving.h"
-#include "settings/settings_def_notification_positions.h"
-#include "settings/settings_def_menu_main_lists_4.h"
-#include "settings/settings_def_menu_main_lists_3.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_MATERIALUI
-#include "settings/settings_def_ozone_extras.h"
-#endif
-#endif
-#include "settings/settings_def_menu_main_lists_2.h"
-#ifdef HAVE_OVERLAY
-#include "settings/settings_def_overlay_mouse.h"
-#endif
-#ifdef HAVE_OVERLAY
-#include "settings/settings_def_overlay_lightgun.h"
-#endif
-#include "settings/settings_def_input_turbo_fire.h"
-#ifdef _3DS
-#include "settings/settings_def_ui_appearance.h"
-#endif
-#include "settings/settings_def_menu_entry_display.h"
-#include "settings/settings_def_crt_switchres.h"
-#include "settings/settings_def_video_sdl_display_server.h"
-#include "settings/settings_def_audio_state.h"
-#include "settings/settings_def_analog_deadzone.h"
-#include "settings/settings_def_desktop_menu.h"
-#include "settings/settings_def_audio_device.h"
-#include "settings/settings_def_ai_service_options.h"
-#include "settings/settings_def_video_output_misc.h"
-#ifdef HAVE_NETWORKING
-#include "settings/settings_def_netplay_visibility.h"
-#endif
-#ifdef HAVE_MICROPHONE
-#include "settings/settings_def_microphone_general.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_startup.h"
-#endif
-#include "settings/settings_def_accessibility.h"
-#include "settings/settings_def_video_refresh_rate.h"
-#ifdef HAVE_MENU
-#if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
-#include "settings/settings_def_menu_header_footer.h"
-#endif
-#endif
-#include "settings/settings_def_logging.h"
-#include "settings/settings_def_frame_throttle_general.h"
-#include "settings/settings_def_refresh_autoswitch.h"
-#include "settings/settings_def_audio_skew.h"
-#include "settings/settings_def_wifi.h"
-#ifdef HAVE_MIST
-#include "settings/settings_def_steam_presence.h"
-#endif
-#include "settings/settings_def_playlist_sorting.h"
-#ifdef HAVE_MENU
-#if defined(HAVE_OZONE) || defined(HAVE_XMB)
-#include "settings/settings_def_playlist_flags.h"
-#endif
-#endif
-#include "settings/settings_def_notification_enable.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_rgui_particle_effect.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_savestate_resume.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_framebuffer_opacity.h"
-#endif
-#include "settings/settings_def_input_haptics.h"
-#include "settings/settings_def_input_general.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_ozone_appearance.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_XMB
-#include "settings/settings_def_rgui_appearance.h"
-#endif
-#endif
-#include "settings/settings_def_playlist_display.h"
-#ifdef HAVE_CHEEVOS
-#include "settings/settings_def_cheevos_general.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_appearance.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_visibility.h"
-#endif
-#ifdef HAVE_NETWORKING
-#include "settings/settings_def_netplay_sync.h"
-#endif
-#ifdef HAVE_MICROPHONE
-#ifdef HAVE_WASAPI
-#include "settings/settings_def_mic_wasapi.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_OZONE
-#include "settings/settings_def_ozone_sidebar.h"
-#endif
-#endif
-#include "settings/settings_def_input_bind_timeouts.h"
-#include "settings/settings_def_video_hdr_toggles.h"
-#include "settings/settings_def_video_stereo.h"
-#include "settings/settings_def_video_headset.h"
-#include "settings/settings_def_rewind.h"
-#include "settings/settings_def_playlist_history.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_scroll.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_XMB
-#include "settings/settings_def_menu_thumbnails.h"
-#endif
-#endif
-#include "settings/settings_def_input_turbo.h"
-#include "settings/settings_def_frame_delay.h"
-#ifdef HAVE_WASAPI
-#include "settings/settings_def_audio_wasapi.h"
-#endif
-#include "settings/settings_def_audio_resampler_quality.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_wallpaper_opacity.h"
-#endif
-#ifdef HAVE_OVERLAY
-#include "settings/settings_def_overlay_opacity.h"
-#endif
-#ifdef HAVE_MENU
-#if !(defined(RARCH_CONSOLE) || defined(RARCH_MOBILE))
-#include "settings/settings_def_widget_scale_windowed.h"
-#endif
-#endif
-#include "settings/settings_def_video_hdr.h"
-#ifdef HAVE_WINDOW_OFFSET
-#include "settings/settings_def_video_window_offset.h"
-#endif
-#include "settings/settings_def_vulkan_gpu_index.h"
-#ifdef HAVE_SMBCLIENT
-#include "settings/settings_def_smb_client_auth.h"
-#endif
-#include "settings/settings_def_midi_volume.h"
-#ifdef HAVE_NETWORKING
-#include "settings/settings_def_netplay_ports.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_rgui_thumbnail_downscale.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_thumbnail_upscale.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_XMB
-#include "settings/settings_def_xmb_color_theme.h"
-#endif
-#endif
-#include "settings/settings_def_xmb_shader_pipeline.h"
-#include "settings/settings_def_xmb_animations.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_rgui_color_theme.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_rgui_aspect.h"
-#endif
-#endif
-#include "settings/settings_def_record_threads.h"
-#include "settings/settings_def_stream_quality.h"
-#include "settings/settings_def_record_quality.h"
-#include "settings/settings_def_input_touch_scale.h"
-#ifdef GEKKO
-#include "settings/settings_def_input_mouse_scale.h"
-#endif
-#include "settings/settings_def_black_frame_insertion.h"
-#include "settings/settings_def_shader_delay.h"
-#include "settings/settings_def_screen_brightness.h"
-#include "settings/settings_def_video_rotation.h"
-#include "settings/settings_def_video_monitor_index.h"
-#include "settings/settings_def_rewind_step.h"
-#ifdef ANDROID
-#include "settings/settings_def_frame_throttle_slowmotion.h"
-#endif
-#include "settings/settings_def_frame_throttle_fastforward.h"
-#if defined(DINGUX)
-#if defined(RS90) || defined(MIYOO)
-#include "settings/settings_def_dingux_rs90.h"
-#endif
-#endif
-#if defined(DINGUX)
-#if defined(DINGUX_BETA)
-#include "settings/settings_def_dingux_refresh_rate.h"
-#endif
-#endif
-#if defined(DINGUX)
-#include "settings/settings_def_dingux_ipu.h"
-#endif
-#include "settings/settings_def_ai_service.h"
-#include "settings/settings_def_video_window_custom_size.h"
-#include "settings/settings_def_video_window_save_position.h"
-#include "settings/settings_def_user_language_action.h"
-#ifdef _3DS
-#include "settings/settings_def_3ds_bottom_lcd.h"
-#endif
-#ifdef HAVE_OVERLAY
-#include "settings/settings_def_overlay_auto_scale.h"
-#endif
-#include "settings/settings_def_notification_widgets.h"
-#ifdef HAVE_SMBCLIENT
-#include "settings/settings_def_smb_client.h"
-#endif
-#ifdef HAVE_NETWORKING
-#ifdef HAVE_NETWORKGAMEPAD
-#include "settings/settings_def_netplay_stateless.h"
-#endif
-#endif
-#include "settings/settings_def_audio_format.h"
-#include "settings/settings_def_menu_main_actions_12.h"
-#include "settings/settings_def_menu_main_actions_11.h"
-#include "settings/settings_def_menu_main_actions_10.h"
-#include "settings/settings_def_audio_asio_action.h"
-#ifdef HAVE_COMMAND
-#include "settings/settings_def_netplay_nat.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_ex_pilot.h"
-#endif
-#include "settings/settings_def_accounts_streaming.h"
-#include "settings/settings_def_accounts_cheevos.h"
-#include "settings/settings_def_power_action.h"
-#include "settings/settings_def_netplay_action.h"
-#include "settings/settings_def_video_actions_5.h"
-#include "settings/settings_def_video_actions_3.h"
-#include "settings/settings_def_input_actions.h"
-#include "settings/settings_def_video_actions_2.h"
-#include "settings/settings_def_video_actions_1.h"
-#include "settings/settings_def_saving_actions.h"
-#include "settings/settings_def_menu_main_actions_9.h"
-#include "settings/settings_def_menu_main_actions_8.h"
-#include "settings/settings_def_menu_main_actions_7.h"
-#include "settings/settings_def_menu_main_actions_6.h"
-#include "settings/settings_def_menu_main_actions_5.h"
-#include "settings/settings_def_menu_main_actions_4.h"
-#include "settings/settings_def_menu_main_actions_2.h"
-#include "settings/settings_def_menu_main_actions_3.h"
-#include "settings/settings_def_menu_main_actions_1.h"
-#include "settings/settings_def_user_identity.h"
-#include "settings/settings_def_netplay_passwords.h"
-#include "settings/settings_def_netplay_server.h"
-#include "settings/settings_def_recording_paths.h"
-#include "settings/settings_def_streaming_paths.h"
-#include "settings/settings_def_settings_password.h"
-#include "settings/settings_def_kiosk_password.h"
-#include "settings/settings_def_ozone_font_path.h"
-#include "settings/settings_def_xmb_font_path.h"
-#include "settings/settings_def_rgui_theme_path.h"
-#include "settings/settings_def_overlay_preset_path.h"
-#include "settings/settings_def_notification_font_path.h"
-#include "settings/settings_def_menu_wallpaper_path.h"
-#include "settings/settings_def_audio_dsp_path.h"
-#include "settings/settings_def_video_filter_path.h"
-#include "settings/settings_def_dir_user.h"
-#include "settings/settings_def_dir_core.h"
-#include "settings/settings_def_dir_cache_log.h"
-#include "settings/settings_def_cloud_sync_s3.h"
-#include "settings/settings_def_cloud_sync_webdav.h"
-#ifdef HAVE_MICROPHONE
-#include "settings/settings_def_microphone_block.h"
-#endif
-#include "settings/settings_def_updater_backup.h"
-#include "settings/settings_def_updater_experimental.h"
-#include "settings/settings_def_updater_extract.h"
-#include "settings/settings_def_gamemode.h"
-#include "settings/settings_def_sustained_performance.h"
-#include "settings/settings_def_power_plan.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_quick_menu_shaders_view.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_online_updater_view.h"
-#endif
-#if defined(HAVE_MENU) && defined(HAVE_SMBCLIENT)
-#include "settings/settings_def_settings_show_smb.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_MIST
-#include "settings/settings_def_settings_show_steam.h"
-#endif
-#endif
-#ifdef HAVE_NETWORKING
-#include "settings/settings_def_network_ondemand_thumbnails.h"
-#endif
-#include "settings/settings_def_network_stdin_cmd.h"
-#include "settings/settings_def_privacy_discord.h"
-#include "settings/settings_def_privacy_location.h"
-#include "settings/settings_def_privacy_camera.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_core_updater_view.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_restart_view.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_thumbnail_background.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_menu_start_screen.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_content_settings_view.h"
-#endif
-#ifdef HAVE_THREADS
-#include "settings/settings_def_menu_threaded_data.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_wraparound.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_horizontal_animation.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_show_full_paths.h"
-#endif
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_menu_rgui_transparency.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_wallpaper.h"
-#endif
-#include "settings/settings_def_runahead_warnings.h"
-#include "settings/settings_def_input_auto_mouse_grab.h"
-#if defined(HAVE_DINPUT) || defined(HAVE_WINRAWINPUT)
-#include "settings/settings_def_input_nowinkey.h"
-#endif
-#include "settings/settings_def_overlay_enable.h"
-#ifdef HAVE_MICROPHONE
-#include "settings/settings_def_microphone.h"
-#endif
-#include "settings/settings_def_audio_sync.h"
-#include "settings/settings_def_audio_enable.h"
-#include "settings/settings_def_ui_menubar.h"
-#include "settings/settings_def_video_window_decorations.h"
-#include "settings/settings_def_video_srgb.h"
-#ifdef WIIU
-#include "settings/settings_def_video_wiiu_drc.h"
-#endif
-#include "settings/settings_def_shader_watch.h"
-#if defined(DINGUX)
-#include "settings/settings_def_video_dingux_ipu.h"
-#endif
-#include "settings/settings_def_video_notch.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_MIST
-#include "settings/settings_def_menu_steam.h"
-#endif
-#endif
-#ifdef ANDROID
-#include "settings/settings_def_input_android_workaround.h"
-#endif
-#include "settings/settings_def_video_frame_time_sample.h"
-#include "settings/settings_def_video_adaptive_vsync.h"
-#include "settings/settings_def_video_gl_direct_spirv.h"
-#include "settings/settings_def_video_smooth.h"
-#include "settings/settings_def_frame_time_counter.h"
-#include "settings/settings_def_menu_filebrowser.h"
-#include "settings/settings_def_video_filter_rotation.h"
-#ifdef HAVE_CHEEVOS
-#include "settings/settings_def_cheevos.h"
-#endif
-#include "settings/settings_def_video_suspend_screensaver.h"
-#ifdef HAVE_CHEEVOS
-#include "settings/settings_def_cheevos_visibility.h"
-#endif
-#include "settings/settings_def_ui_focus.h"
-#include "settings/settings_def_multimedia.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_menu_rgui_thumbnails.h"
-#endif
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_power_views.h"
-#endif
-#include "settings/settings_def_recording_video.h"
-#include "settings/settings_def_input_backtouch.h"
-#ifdef HAVE_MENU
-#ifdef HAVE_RGUI
-#include "settings/settings_def_menu_rgui_layout.h"
-#endif
-#endif
-#include "settings/settings_def_cheats_apply.h"
-#include "settings/settings_def_shader_preset.h"
-#ifdef UDEV_TOUCH_SUPPORT
-#include "settings/settings_def_input_vmouse.h"
-#endif
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_desktop.h"
-#endif
-#ifdef GEKKO
-#include "settings/settings_def_video_gamecube.h"
-#endif
-#include "settings/settings_def_menu_sounds.h"
-#ifdef HAVE_MENU
-#include "settings/settings_def_menu_main_views.h"
-#include "settings/settings_def_menu_quick_views.h"
-#include "settings/settings_def_menu_settings_views.h"
-#endif
-#include "settings/settings_def_video_bias.h"
-#include "settings/settings_def_video_window.h"
-#undef SETTINGS_DEF_CONFIG_PASS
-#undef S_BOOL
-#undef S_BOOL_NS
-#undef S_BOOL_H
-#undef S_BOOL_NS_H
-#undef S_UINT
-#undef S_UINT_NS
-#undef S_UINT_H
-#undef S_UINT_NS_H
-#undef S_INT
-#undef S_INT_NS
-#undef S_INT_H
-#undef S_INT_NS_H
-#undef S_FLOAT
-#undef S_FLOAT_NS
-#undef S_FLOAT_H
-#undef S_FLOAT_NS_H
-#undef S_STRING
-#undef S_STRING_NS
-#undef S_STRING_H
-#undef S_STRING_NS_H
-#undef S_DIR
-#undef S_DIR_NS
-#undef S_DIR_H
-#undef S_DIR_NS_H
-#undef S_STRING_P
-#undef S_STRING_P_NS
-#undef S_STRING_P_H
-#undef S_STRING_P_NS_H
-#undef S_PATH
-#undef S_PATH_NS
-#undef S_PATH_H
-#undef S_PATH_NS_H
-#undef S_PATH_DS
-#undef S_PATH_DS_NS
-#undef S_PATH_DS_H
-#undef S_PATH_DS_NS_H
-#undef S_ACTION
-#undef S_ACTION_NS
-#undef S_ACTION_H
-#undef S_ACTION_NS_H
-#undef S_BOOL_EX
-#undef S_BOOL_EX_NS
-#undef S_BOOL_EX_H
-#undef S_BOOL_EX_NS_H
-#undef S_UINT_EX
-#undef S_UINT_EX_NS
-#undef S_UINT_EX_H
-#undef S_UINT_EX_NS_H
-#undef S_INT_EX
-#undef S_INT_EX_NS
-#undef S_INT_EX_H
-#undef S_INT_EX_NS_H
-#undef S_FLOAT_EX
-#undef S_FLOAT_EX_NS
-#undef S_FLOAT_EX_H
-#undef S_FLOAT_EX_NS_H
-#undef S_ACTION_EX
-#undef S_ACTION_EX_NS
-#undef S_ACTION_EX_H
-#undef S_ACTION_EX_NS_H
-#undef S_BOOL_LV
-#undef S_BOOL_LV_NS
-#undef S_BOOL_LV_H
-#undef S_BOOL_LV_NS_H
-#undef S_FLOAT_LV
-#undef S_FLOAT_LV_NS
-#undef S_FLOAT_LV_H
-#undef S_FLOAT_LV_NS_H
-#undef S_STRING_LV
-#undef S_STRING_LV_NS
-#undef S_STRING_LV_H
-#undef S_STRING_LV_NS_H
-#undef S_ACTION_LV
-#undef S_ACTION_LV_NS
-#undef S_ACTION_LV_H
-#undef S_ACTION_LV_NS_H
-#undef S_INT_AT
-#undef S_INT_AT_NS
-#undef S_INT_AT_H
-#undef S_INT_AT_NS_H
-#undef S_UINT_AT_EX
-#undef S_UINT_AT_EX_NS
-#undef S_UINT_AT_EX_H
-#undef S_UINT_AT_EX_NS_H
+#if defined(HAVE_MICROPHONE) && !defined(RARCH_MOBILE)
+   /* Its label exists on mobile only, so its def row does too. */
+   SETTING_UINT("microphone_block_frames",      &settings->uints.microphone_block_frames, true, 0, false);
+#endif
+   count = config_uint_rows_add(tmp, count, cap, settings);
 
    SETTING_UINT("video_stream_port",             &settings->uints.video_stream_port, true, RARCH_STREAM_DEFAULT_PORT, false);
    SETTING_UINT("video_record_scale_factor",     &settings->uints.video_record_scale_factor, true, 1, false);
@@ -4339,9 +4545,6 @@ static struct config_uint_setting *populate_settings_uint(
 
    SETTING_UINT("video_hdr_mode",                &settings->uints.video_hdr_mode, true, DEFAULT_VIDEO_HDR_MODE, false);
    SETTING_UINT("video_swapchain_bit_depth",     &settings->uints.video_swapchain_bit_depth, true, DEFAULT_VIDEO_SWAPCHAIN_BIT_DEPTH, false);
-#ifdef HAVE_NETWORKING
-   SETTING_UINT("streaming_mode",                &settings->uints.streaming_mode, true, STREAMING_MODE_TWITCH, false);
-#endif
 
 #ifdef ANDROID
    SETTING_UINT("input_stylus_pressure_sensitivity", &settings->uints.input_stylus_pressure_sensitivity, true, DEFAULT_INPUT_STYLUS_PRESSURE_SENSITIVITY, false);
@@ -4350,13 +4553,6 @@ static struct config_uint_setting *populate_settings_uint(
    SETTING_UINT("input_sensor_orientation",          &settings->uints.input_sensor_orientation, true, 1, false);
 #endif
 
-#if defined(HAVE_OVERLAY)
-   SETTING_UINT("input_overlay_show_inputs",               &settings->uints.input_overlay_show_inputs, true, DEFAULT_OVERLAY_SHOW_INPUTS, false);
-   SETTING_UINT("input_overlay_show_inputs_port",          &settings->uints.input_overlay_show_inputs_port, true, DEFAULT_OVERLAY_SHOW_INPUTS_PORT, false);
-   SETTING_UINT("input_overlay_dpad_diagonal_sensitivity", &settings->uints.input_overlay_dpad_diagonal_sensitivity, true, DEFAULT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY, false);
-   SETTING_UINT("input_overlay_abxy_diagonal_sensitivity", &settings->uints.input_overlay_abxy_diagonal_sensitivity, true, DEFAULT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY, false);
-   SETTING_UINT("input_overlay_analog_recenter_zone",      &settings->uints.input_overlay_analog_recenter_zone, true, DEFAULT_INPUT_OVERLAY_ANALOG_RECENTER_ZONE, false);
-#endif
 
 #ifdef HAVE_LIBNX
    SETTING_UINT("split_joycon_p1",               &settings->uints.input_split_joycon[0], true, 0, false);
@@ -4373,14 +4569,6 @@ static struct config_uint_setting *populate_settings_uint(
 #ifdef HAVE_NETWORKING
    SETTING_UINT("netplay_ip_port",                    &settings->uints.netplay_port, true, RARCH_DEFAULT_PORT, false);
    SETTING_OVERRIDE(RARCH_OVERRIDE_SETTING_NETPLAY_IP_PORT);
-   SETTING_UINT("netplay_input_latency_frames_min",   &settings->uints.netplay_input_latency_frames_min, true, 0, false);
-   SETTING_UINT("netplay_input_latency_frames_range", &settings->uints.netplay_input_latency_frames_range, true, 0, false);
-#endif
-#ifdef HAVE_COMMAND
-   SETTING_UINT("network_cmd_port",              &settings->uints.network_cmd_port,    true, DEFAULT_NETWORK_CMD_PORT, false);
-#endif
-#ifdef HAVE_NETWORKGAMEPAD
-   SETTING_UINT("network_remote_base_port",      &settings->uints.network_remote_base_port, true, DEFAULT_NETWORK_REMOTE_BASE_PORT, false);
 #endif
 
 #ifdef HAVE_LANGEXTRA
@@ -4392,9 +4580,6 @@ static struct config_uint_setting *populate_settings_uint(
    SETTING_UINT("bundle_assets_extract_last_version",    &settings->uints.bundle_assets_extract_last_version, true, 0, false);
 
 
-#ifdef HAVE_CHEEVOS
-   SETTING_UINT("cheevos_appearance_anchor",     &settings->uints.cheevos_appearance_anchor, true, DEFAULT_CHEEVOS_APPEARANCE_ANCHOR, false);
-#endif
 
 #ifdef HAVE_LIBNX
    SETTING_UINT("libnx_overclock",               &settings->uints.libnx_overclock, true, SWITCH_DEFAULT_CPU_PROFILE, false);
@@ -4437,52 +4622,16 @@ static struct config_size_setting *populate_settings_size(
    return tmp;
 }
 
-static struct config_int_setting *populate_settings_int(
-      settings_t *settings, int *size)
-{
-   unsigned count                     = 0;
-   unsigned cap                         = SETTINGS_INT_COUNT_MAX;
-   struct config_int_setting  *tmp    = (struct config_int_setting*)calloc(SETTINGS_INT_COUNT_MAX, sizeof(struct config_int_setting));
-
-   if (!tmp)
-      return NULL;
-
-
-
-   /* The custom viewport's origin. Signed, so it rides
-    * VIDEO_POS_PACK's layout in one word with its partner axis and
-    * the half accessors sign-extend it back out; a uint row would
-    * clamp a negative x to zero. */
-   SETTING_INT_HALF("custom_viewport_x", (int*)&settings->video_vp_custom.pos,
-         CFG_HALF_HI, false, 0, false);
-   SETTING_INT_HALF("custom_viewport_y", (int*)&settings->video_vp_custom.pos,
-         CFG_HALF_LO, false, 0, false);
-   /* The window's origin, signed for the same reason: a display
-    * left of or above the primary one puts an axis negative. */
-   SETTING_INT_HALF("video_windowed_position_x",
-         (int*)&settings->uints.window_position_pos,
-         CFG_HALF_HI, true, 0, false);
-   SETTING_INT_HALF("video_windowed_position_y",
-         (int*)&settings->uints.window_position_pos,
-         CFG_HALF_LO, true, 0, false);
-   SETTING_INT("crt_switch_center_adjust",       &settings->ints.crt_switch_center_adjust, false, DEFAULT_CRT_SWITCH_CENTER_ADJUST, false);
-   SETTING_INT("crt_switch_porch_adjust",        &settings->ints.crt_switch_porch_adjust, false, DEFAULT_CRT_SWITCH_PORCH_ADJUST, false);
-   SETTING_INT("crt_switch_vertical_adjust",     &settings->ints.crt_switch_vertical_adjust, false, DEFAULT_CRT_SWITCH_VERTICAL_ADJUST, false);
-   /* Rows with no default in the configuration table; see the note in
-    * populate_settings_bool(). */
-   SETTING_INT("state_slot",                     &settings->ints.state_slot, false, 0, false);
-#ifdef HAVE_BSV_MOVIE
-   SETTING_INT("replay_slot",                    &settings->ints.replay_slot, false, 0, false);
-#endif
-   /* GENERATED: single-source setting rows (int kind emits here) */
+static const struct config_int_row config_int_rows[] = {
+/* GENERATED: single-source setting rows (int kind emits here) */
 #define S_BOOL(f, T, n, d, sd, df, c, us, sub)
 #define S_BOOL_NS(f, T, n, d, sd, df, c, us)
 #define S_UINT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
 #define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us)
 #define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub) \
-   SETTING_INT(n, &settings->ints.f, true, d, false);
+   CFG_ROW(ints.f, T, d),
 #define S_INT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us) \
-   SETTING_INT(n, &settings->ints.f, true, d, false);
+   CFG_ROW(ints.f, T, d),
 #define S_FLOAT(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us, sub)
 #define S_FLOAT_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us)
 #define S_STRING(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
@@ -4502,9 +4651,9 @@ static struct config_int_setting *populate_settings_int(
 #define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_UINT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_INT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_INT(n, &settings->ints.f, true, d, false);
+   CFG_ROW(ints.f, T, d),
 #define S_INT_EX_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_INT(n, &settings->ints.f, true, d, false);
+   CFG_ROW(ints.f, T, d),
 #define S_FLOAT_EX(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us, sub)
 #define S_FLOAT_EX_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, sta, sel, lf, rt, ui, us)
 #define S_ACTION_EX(T, n, sd, ok, rp, c, us, sub)
@@ -4674,6 +4823,8 @@ static struct config_int_setting *populate_settings_int(
 #endif
 #include "settings/settings_def_input_bind_timeouts.h"
 #include "settings/settings_def_video_hdr_toggles.h"
+#include "settings/settings_def_video_upscaler.h"
+#include "settings/settings_def_vulkan_driver_path.h"
 #include "settings/settings_def_video_stereo.h"
 #include "settings/settings_def_video_headset.h"
 #include "settings/settings_def_rewind.h"
@@ -4749,6 +4900,7 @@ static struct config_int_setting *populate_settings_int(
 #endif
 #include "settings/settings_def_black_frame_insertion.h"
 #include "settings/settings_def_shader_delay.h"
+#include "settings/settings_def_shader_simulated_resolution.h"
 #include "settings/settings_def_screen_brightness.h"
 #include "settings/settings_def_video_rotation.h"
 #include "settings/settings_def_video_monitor_index.h"
@@ -4939,6 +5091,7 @@ static struct config_int_setting *populate_settings_int(
 #include "settings/settings_def_video_frame_time_sample.h"
 #include "settings/settings_def_video_adaptive_vsync.h"
 #include "settings/settings_def_video_gl_direct_spirv.h"
+#include "settings/settings_def_shader_compiler.h"
 #include "settings/settings_def_video_smooth.h"
 #include "settings/settings_def_frame_time_counter.h"
 #include "settings/settings_def_menu_filebrowser.h"
@@ -5071,6 +5224,48 @@ static struct config_int_setting *populate_settings_int(
 #undef S_UINT_AT_EX_NS
 #undef S_UINT_AT_EX_H
 #undef S_UINT_AT_EX_NS_H
+   { 0 }
+};
+CONFIG_ROWS_ADD(int, int)
+
+static struct config_int_setting *populate_settings_int(
+      settings_t *settings, int *size)
+{
+   unsigned count                     = 0;
+   unsigned cap                         = SETTINGS_INT_COUNT_MAX;
+   struct config_int_setting  *tmp    = (struct config_int_setting*)calloc(SETTINGS_INT_COUNT_MAX, sizeof(struct config_int_setting));
+
+   if (!tmp)
+      return NULL;
+
+
+
+   /* The custom viewport's origin. Signed, so it rides
+    * VIDEO_POS_PACK's layout in one word with its partner axis and
+    * the half accessors sign-extend it back out; a uint row would
+    * clamp a negative x to zero. */
+   SETTING_INT_HALF("custom_viewport_x", (int*)&settings->video_vp_custom.pos,
+         CFG_HALF_HI, false, 0, false);
+   SETTING_INT_HALF("custom_viewport_y", (int*)&settings->video_vp_custom.pos,
+         CFG_HALF_LO, false, 0, false);
+   /* The window's origin, signed for the same reason: a display
+    * left of or above the primary one puts an axis negative. */
+   SETTING_INT_HALF("video_windowed_position_x",
+         (int*)&settings->uints.window_position_pos,
+         CFG_HALF_HI, true, 0, false);
+   SETTING_INT_HALF("video_windowed_position_y",
+         (int*)&settings->uints.window_position_pos,
+         CFG_HALF_LO, true, 0, false);
+   SETTING_INT("crt_switch_center_adjust",       &settings->ints.crt_switch_center_adjust, false, DEFAULT_CRT_SWITCH_CENTER_ADJUST, false);
+   SETTING_INT("crt_switch_porch_adjust",        &settings->ints.crt_switch_porch_adjust, false, DEFAULT_CRT_SWITCH_PORCH_ADJUST, false);
+   SETTING_INT("crt_switch_vertical_adjust",     &settings->ints.crt_switch_vertical_adjust, false, DEFAULT_CRT_SWITCH_VERTICAL_ADJUST, false);
+   /* Rows with no default in the configuration table; see the note in
+    * populate_settings_bool(). */
+   SETTING_INT("state_slot",                     &settings->ints.state_slot, false, 0, false);
+#ifdef HAVE_BSV_MOVIE
+   SETTING_INT("replay_slot",                    &settings->ints.replay_slot, false, 0, false);
+#endif
+   count = config_int_rows_add(tmp, count, cap, settings);
 
    /* GENERATED: single-source setting rows (string kind emits here) */
 #define S_BOOL(f, T, n, d, sd, df, c, us, sub)
@@ -5082,9 +5277,9 @@ static struct config_int_setting *populate_settings_int(
 #define S_FLOAT(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us, sub)
 #define S_FLOAT_NS(f, T, n, d, rnd, sd, df, c, mn, mx, st, ok, rp, us)
 #define S_STRING(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_ARRAY(n, settings->arrays.f, false, NULL, true);
+   SETTING_ARRAY(MENU_ENUM_LABEL_##T##_STR, settings->arrays.f, false, NULL, true);
 #define S_STRING_NS(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_ARRAY(n, settings->arrays.f, false, NULL, true);
+   SETTING_ARRAY(MENU_ENUM_LABEL_##T##_STR, settings->arrays.f, false, NULL, true);
 #define S_DIR(f, T, n, d, el, sd, c, sta, us, sub)
 #define S_DIR_NS(f, T, n, d, el, sd, c, sta, us)
 #define S_STRING_P(f, T, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub)
@@ -5110,9 +5305,9 @@ static struct config_int_setting *populate_settings_int(
 #define S_FLOAT_LV(f, T, TV, n, d, rnd, sd, df, c, us, sub)
 #define S_FLOAT_LV_NS(f, T, TV, n, d, rnd, sd, df, c, us)
 #define S_STRING_LV(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us, sub) \
-   SETTING_ARRAY(n, settings->arrays.f, false, NULL, true);
+   SETTING_ARRAY(MENU_ENUM_LABEL_##T##_STR, settings->arrays.f, false, NULL, true);
 #define S_STRING_LV_NS(f, T, TV, n, d, sd, c, ok, rp, sta, sel, lf, rt, ui, us) \
-   SETTING_ARRAY(n, settings->arrays.f, false, NULL, true);
+   SETTING_ARRAY(MENU_ENUM_LABEL_##T##_STR, settings->arrays.f, false, NULL, true);
 #define S_ACTION_LV(T, TV, n, sd, ok, rp, c, us, sub)
 #define S_ACTION_LV_NS(T, TV, n, sd, ok, rp, c, us)
 #define S_INT_AT(offs, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub)
@@ -5272,6 +5467,8 @@ static struct config_int_setting *populate_settings_int(
 #endif
 #include "settings/settings_def_input_bind_timeouts.h"
 #include "settings/settings_def_video_hdr_toggles.h"
+#include "settings/settings_def_video_upscaler.h"
+#include "settings/settings_def_vulkan_driver_path.h"
 #include "settings/settings_def_video_stereo.h"
 #include "settings/settings_def_video_headset.h"
 #include "settings/settings_def_rewind.h"
@@ -5347,6 +5544,7 @@ static struct config_int_setting *populate_settings_int(
 #endif
 #include "settings/settings_def_black_frame_insertion.h"
 #include "settings/settings_def_shader_delay.h"
+#include "settings/settings_def_shader_simulated_resolution.h"
 #include "settings/settings_def_screen_brightness.h"
 #include "settings/settings_def_video_rotation.h"
 #include "settings/settings_def_video_monitor_index.h"
@@ -5537,6 +5735,7 @@ static struct config_int_setting *populate_settings_int(
 #include "settings/settings_def_video_frame_time_sample.h"
 #include "settings/settings_def_video_adaptive_vsync.h"
 #include "settings/settings_def_video_gl_direct_spirv.h"
+#include "settings/settings_def_shader_compiler.h"
 #include "settings/settings_def_video_smooth.h"
 #include "settings/settings_def_frame_time_counter.h"
 #include "settings/settings_def_menu_filebrowser.h"
@@ -5690,7 +5889,8 @@ static struct config_int_setting *populate_settings_int(
 #endif
 
 #ifdef HAVE_NETWORKING
-   SETTING_OVERRIDE(RARCH_OVERRIDE_SETTING_NETPLAY_CHECK_FRAMES);
+   SETTING_OVERRIDE_FOR(ints.netplay_check_frames,
+         RARCH_OVERRIDE_SETTING_NETPLAY_CHECK_FRAMES);
 #endif
 
 
@@ -5729,6 +5929,127 @@ static struct config_int_setting *populate_settings_int(
    if (*new_file) \
       strlcpy(playlist_path, new_file, sizeof(playlist_path)); \
 } \
+
+void config_reset_video_screen_xr(settings_t *settings,
+      unsigned first, unsigned count)
+{
+   video_screen_xr_t screen;
+   unsigned i;
+
+   if (!settings || first >= RETRO_VIDEO_VIEWS_MAX)
+      return;
+   if (count > RETRO_VIDEO_VIEWS_MAX - first)
+      count = RETRO_VIDEO_VIEWS_MAX - first;
+
+   video_views_xr_reset(&screen, 1);
+   for (i = first; i < first + count; i++)
+   {
+      settings->floats.video_screen_xr_x[i] = screen.x;
+      settings->floats.video_screen_xr_y[i] = screen.y;
+      settings->floats.video_screen_xr_z[i] = screen.z;
+      settings->floats.video_screen_xr_yaw[i] = screen.yaw;
+      settings->floats.video_screen_xr_pitch[i] = screen.pitch;
+      settings->floats.video_screen_xr_roll[i] = screen.roll;
+      settings->floats.video_screen_xr_scale[i] = screen.scale;
+      settings->bools.video_screen_xr_visible[i] = screen.visible;
+   }
+}
+
+void config_reset_video_menu_xr(settings_t *settings)
+{
+   video_screen_xr_t menu;
+   if (!settings)
+      return;
+   video_views_xr_reset(&menu, 1);
+   settings->floats.video_openxr_menu_xr_x     = menu.x;
+   settings->floats.video_openxr_menu_xr_y     = menu.y;
+   settings->floats.video_openxr_menu_xr_z     = menu.z;
+   settings->floats.video_openxr_menu_xr_yaw   = menu.yaw;
+   settings->floats.video_openxr_menu_xr_pitch = menu.pitch;
+   settings->floats.video_openxr_menu_xr_roll  = menu.roll;
+   settings->floats.video_openxr_menu_xr_scale = menu.scale;
+   settings->bools.video_openxr_menu_placed    = false;
+}
+
+void config_get_video_screen_xr(unsigned screen, video_screen_xr_t *out)
+{
+   settings_t *settings = config_get_ptr();
+   video_views_xr_reset(out, 1);
+   if (!settings || screen >= RETRO_VIDEO_VIEWS_MAX)
+      return;
+   out->x       = settings->floats.video_screen_xr_x[screen];
+   out->y       = settings->floats.video_screen_xr_y[screen];
+   out->z       = settings->floats.video_screen_xr_z[screen];
+   out->yaw     = settings->floats.video_screen_xr_yaw[screen];
+   out->pitch   = settings->floats.video_screen_xr_pitch[screen];
+   out->roll    = settings->floats.video_screen_xr_roll[screen];
+   out->scale   = settings->floats.video_screen_xr_scale[screen];
+   out->visible = settings->bools.video_screen_xr_visible[screen];
+}
+
+bool config_get_video_menu_xr(video_screen_xr_t *out)
+{
+   settings_t *settings = config_get_ptr();
+   video_views_xr_reset(out, 1);
+   if (!settings)
+      return false;
+   out->x     = settings->floats.video_openxr_menu_xr_x;
+   out->y     = settings->floats.video_openxr_menu_xr_y;
+   out->z     = settings->floats.video_openxr_menu_xr_z;
+   out->yaw   = settings->floats.video_openxr_menu_xr_yaw;
+   out->pitch = settings->floats.video_openxr_menu_xr_pitch;
+   out->roll  = settings->floats.video_openxr_menu_xr_roll;
+   out->scale = settings->floats.video_openxr_menu_xr_scale;
+   return settings->bools.video_openxr_menu_placed;
+}
+
+void config_set_video_screen_xr(unsigned screen,
+      const video_screen_xr_t *values)
+{
+   video_screen_xr_t s;
+   settings_t *settings = config_get_ptr();
+   if (!settings || screen >= RETRO_VIDEO_VIEWS_MAX)
+      return;
+   if (!values)
+      config_reset_video_screen_xr(settings, screen, 1);
+   else
+   {
+      s = *values;
+      video_views_xr_normalize(&s);
+      settings->floats.video_screen_xr_x[screen]     = s.x;
+      settings->floats.video_screen_xr_y[screen]     = s.y;
+      settings->floats.video_screen_xr_z[screen]     = s.z;
+      settings->floats.video_screen_xr_yaw[screen]   = s.yaw;
+      settings->floats.video_screen_xr_pitch[screen] = s.pitch;
+      settings->floats.video_screen_xr_roll[screen]  = s.roll;
+      settings->floats.video_screen_xr_scale[screen] = s.scale;
+   }
+   settings->flags |= SETTINGS_FLG_MODIFIED;
+}
+
+void config_set_video_menu_xr(const video_screen_xr_t *values)
+{
+   video_screen_xr_t s;
+   settings_t *settings = config_get_ptr();
+   if (!settings)
+      return;
+   if (!values)
+      config_reset_video_menu_xr(settings);
+   else
+   {
+      s = *values;
+      video_views_xr_normalize(&s);
+      settings->floats.video_openxr_menu_xr_x     = s.x;
+      settings->floats.video_openxr_menu_xr_y     = s.y;
+      settings->floats.video_openxr_menu_xr_z     = s.z;
+      settings->floats.video_openxr_menu_xr_yaw   = s.yaw;
+      settings->floats.video_openxr_menu_xr_pitch = s.pitch;
+      settings->floats.video_openxr_menu_xr_roll  = s.roll;
+      settings->floats.video_openxr_menu_xr_scale = s.scale;
+      settings->bools.video_openxr_menu_placed    = true;
+   }
+   settings->flags |= SETTINGS_FLG_MODIFIED;
+}
 
 /**
  * config_set_defaults:
@@ -6079,7 +6400,36 @@ void config_set_defaults(settings_t *target)
       settings->uints.input_mouse_index[i] = (unsigned)i;
       settings->uints.input_keyboard_index[i] = 0;
       settings->uints.input_aim_stick[i]      = INPUT_AIM_STICK_NONE;
+      settings->uints.input_touchpad[i]       = INPUT_TOUCHPAD_POINTER;
+      settings->uints.input_touchpad_left[i]  = RETRO_DEVICE_ID_JOYPAD_SELECT;
+      settings->uints.input_touchpad_right[i] = RETRO_DEVICE_ID_JOYPAD_START;
    }
+
+   config_reset_video_screen_xr(settings, 0, RETRO_VIDEO_VIEWS_MAX);
+   config_reset_video_menu_xr(settings);
+
+#ifdef HAVE_VIDEO_WINDOWS
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   {
+      settings->uints.video_screen_window_pos[i] = 0;
+      settings->uints.video_screen_window_dims[i] = 0;
+      settings->bools.video_screen_window_fullscreen[i] = false;
+      settings->bools.video_screen_window_pos_set[i] = false;
+      settings->arrays.video_screen_display[i][0] = '\0';
+   }
+   settings->arrays.video_menu_display[0] = '\0';
+   if (!config_hdr_displays_held)
+   {
+      for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+      {
+         settings->uints.video_hdr_display_mode[i] = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+         settings->floats.video_hdr_display_paper_white_nits[i] = 0.0f;
+         settings->floats.video_hdr_display_menu_nits[i] = 0.0f;
+         settings->arrays.video_hdr_display_name[i][0] = '\0';
+      }
+      settings->arrays.video_hdr_main_display[0] = '\0';
+   }
+#endif
 
    custom_vp->dims   = 0;
    custom_vp->pos    = 0;
@@ -6116,6 +6466,9 @@ void config_set_defaults(settings_t *target)
    *settings->paths.directory_video_shader = '\0';
    *settings->paths.directory_video_filter = '\0';
    *settings->paths.directory_audio_filter = '\0';
+   *settings->paths.directory_dlss = '\0';
+   *settings->paths.directory_fsr = '\0';
+   *settings->paths.directory_xess = '\0';
 
    retroarch_ctl(RARCH_CTL_UNSET_UPS_PREF, NULL);
    retroarch_ctl(RARCH_CTL_UNSET_BPS_PREF, NULL);
@@ -6138,6 +6491,7 @@ void config_set_defaults(settings_t *target)
    *settings->paths.bundle_assets_dst_subdir     = '\0';
 #endif
    *settings->paths.path_cheat_database    = '\0';
+   *settings->paths.path_cheat_user        = '\0';
    *settings->paths.path_menu_wallpaper    = '\0';
    *settings->paths.path_rgui_theme_preset = '\0';
    *settings->paths.path_content_database  = '\0';
@@ -6149,6 +6503,9 @@ void config_set_defaults(settings_t *target)
    *settings->paths.path_softfilter_plugin = '\0';
 
    *settings->paths.path_audio_dsp_plugin = '\0';
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   *settings->paths.path_vulkan_driver    = '\0';
+#endif
 
    *settings->paths.log_dir = '\0';
 
@@ -6229,6 +6586,10 @@ void config_set_defaults(settings_t *target)
       configuration_set_string(settings,
             settings->paths.path_cheat_database,
             g_defaults.dirs[DEFAULT_DIR_CHEATS]);
+   if (*g_defaults.dirs[DEFAULT_DIR_CHEATS_USER])
+      configuration_set_string(settings,
+            settings->paths.path_cheat_user,
+            g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]);
    if (*g_defaults.dirs[DEFAULT_DIR_CORE_INFO])
       fill_pathname_expand_special(settings->paths.path_libretro_info,
             g_defaults.dirs[DEFAULT_DIR_CORE_INFO],
@@ -6483,7 +6844,8 @@ static bool check_menu_driver_compatibility(settings_t *settings)
              || (memcmp(video_driver, "d3d9_cg",  7) == 0 && video_driver[7]  == '\0')
              || (memcmp(video_driver, "d3d10",    5) == 0 && video_driver[5]  == '\0')
              || (memcmp(video_driver, "d3d11",    5) == 0 && video_driver[5]  == '\0')
-             || (memcmp(video_driver, "d3d12",    5) == 0 && video_driver[5]  == '\0');
+             || (memcmp(video_driver, "d3d12",    5) == 0 && video_driver[5]  == '\0')
+             || (memcmp(video_driver, "deko3d",   6) == 0 && video_driver[6]  == '\0');
       case 'g':
          if (video_driver[1] == 'l')
             return (memcmp(video_driver, "gl",     2) == 0 && video_driver[2] == '\0')
@@ -6512,7 +6874,8 @@ static bool check_menu_driver_compatibility(settings_t *settings)
           * of the runtime SDL version. sdl3 always has
           * SDL_RenderGeometry. */
          return (memcmp(video_driver, "sdl2",   4) == 0 && video_driver[4] == '\0')
-             || (memcmp(video_driver, "sdl3",   4) == 0 && video_driver[4] == '\0');
+             || (memcmp(video_driver, "sdl3",   4) == 0 && video_driver[4] == '\0')
+             || (memcmp(video_driver, "switch", 6) == 0 && video_driver[6] == '\0');
       case 'c':
          return (memcmp(video_driver, "ctr",    3) == 0 && video_driver[3] == '\0');
       default:
@@ -6536,7 +6899,7 @@ static config_file_t *open_default_config_file(void)
 #ifndef RARCH_CONSOLE
    char application_data[PATH_MAX_LENGTH] = {0};
 #endif
-#if defined(_WIN32) && !defined(_XBOX)
+#if defined(_WIN32) && !defined(RARCH_CONSOLE)
    char app_path[PATH_MAX_LENGTH]         = {0};
 #if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
    /* On UWP, the app install directory is not writable so use the writable LocalState dir instead */
@@ -6753,6 +7116,182 @@ static void config_sanitize_turbo_binds(settings_t *settings)
       settings->uints.input_turbo_button  = DEFAULT_TURBO_BUTTON;
 }
 
+/* A config without cheat_user_path whose Cheat Files is neither default
+ * starts with User Cheat Files off */
+/* Equal folders, trailing separators aside */
+static bool config_dir_is_equal(const char *a, const char *b)
+{
+   size_t a_len = strlen(a);
+   size_t b_len = strlen(b);
+   while (a_len > 1 && PATH_CHAR_IS_SLASH(a[a_len - 1]))
+      a_len--;
+   while (b_len > 1 && PATH_CHAR_IS_SLASH(b[b_len - 1]))
+      b_len--;
+   return a_len == b_len && !strncmp(a, b, a_len);
+}
+
+static void config_load_cheat_user_path(config_file_t *conf,
+      settings_t *settings)
+{
+   const char *path_cheat_database = settings->paths.path_cheat_database;
+   if (     !*g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]
+         || config_get_entry(conf, "cheat_user_path"))
+      return;
+   if (     !config_dir_is_equal(path_cheat_database,
+               g_defaults.dirs[DEFAULT_DIR_CHEATS])
+         && !config_dir_is_equal(path_cheat_database,
+               g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]))
+      *settings->paths.path_cheat_user = '\0';
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* Keep indexed-load scratch out of config_load_file's frame. */
+#if defined(__OPTIMIZE_SIZE__)
+#define CONFIG_NOINLINE
+#elif defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 3))
+#define CONFIG_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define CONFIG_NOINLINE __declspec(noinline)
+#else
+#define CONFIG_NOINLINE
+#endif
+
+CONFIG_NOINLINE static void config_load_video_windows(settings_t *settings, config_file_t *conf)
+{
+   unsigned i;
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   {
+      char cfg[64];
+      int x = 0, y = 0;
+      unsigned width = 0, height = 0;
+      unsigned old_mode = VIDEO_WINDOW_ATTACHED;
+      bool had_mode;
+      size_t len = snprintf(cfg, sizeof(cfg), "video_screen%u_window_", i + 1);
+
+      settings->bools.video_screen_window_fullscreen[i] = false;
+      settings->bools.video_screen_window_pos_set[i] = false;
+      settings->arrays.video_screen_display[i][0] = '\0';
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      had_mode = config_get_uint(conf, cfg, &old_mode);
+      strlcpy_lit(cfg + len, "x", sizeof(cfg) - len);
+      config_get_int(conf, cfg, &x);
+      strlcpy_lit(cfg + len, "y", sizeof(cfg) - len);
+      config_get_int(conf, cfg, &y);
+      strlcpy_lit(cfg + len, "width", sizeof(cfg) - len);
+      config_get_uint(conf, cfg, &width);
+      strlcpy_lit(cfg + len, "height", sizeof(cfg) - len);
+      config_get_uint(conf, cfg, &height);
+      strlcpy_lit(cfg + len, "pos_set", sizeof(cfg) - len);
+      config_get_bool(conf, cfg, &settings->bools.video_screen_window_pos_set[i]);
+      strlcpy_lit(cfg + len, "fullscreen", sizeof(cfg) - len);
+      config_get_bool(conf, cfg, &settings->bools.video_screen_window_fullscreen[i]);
+      settings->uints.video_screen_window_pos[i] =
+         x >= VIDEO_POS_MIN && x <= VIDEO_POS_MAX
+         && y >= VIDEO_POS_MIN && y <= VIDEO_POS_MAX ? VIDEO_POS_PACK(x, y) : 0;
+      settings->uints.video_screen_window_dims[i] =
+         width && height && VIDEO_SCALE_FITS(width, height)
+         ? VIDEO_SCALE_PACK(width, height) : 0;
+      snprintf(cfg, sizeof(cfg), "video_screen%u_display", i + 1);
+      config_get_array(conf, cfg, settings->arrays.video_screen_display[i],
+            sizeof(settings->arrays.video_screen_display[i]));
+      /* Saved before the display rows. Auto does not stop it: a full
+       * save writes every display, "" included */
+      if (had_mode && !settings->arrays.video_screen_display[i][0])
+      {
+         if (old_mode == VIDEO_WINDOW_HIDDEN)
+            strlcpy(settings->arrays.video_screen_display[i],
+                  VIDEO_WINDOW_DISPLAY_OFF,
+                  sizeof(settings->arrays.video_screen_display[i]));
+#ifndef VIDEO_WINDOWS_PLACED
+         /* Attached was the main window's */
+         else if (i && old_mode == VIDEO_WINDOW_ATTACHED)
+            strlcpy(settings->arrays.video_screen_display[i],
+                  VIDEO_WINDOW_DISPLAY_MAIN,
+                  sizeof(settings->arrays.video_screen_display[i]));
+#endif
+      }
+   }
+   settings->arrays.video_menu_display[0] = '\0';
+   config_get_array(conf, "video_menu_display",
+         settings->arrays.video_menu_display,
+         sizeof(settings->arrays.video_menu_display));
+   if (settings->uints.video_menu_follows > VIDEO_MENU_FOLLOWS_SEPARATE)
+      settings->uints.video_menu_follows = 0;
+   if (settings->uints.video_notifications_window
+         > VIDEO_NOTIFICATIONS_WITH_MENU)
+      settings->uints.video_notifications_window =
+         VIDEO_NOTIFICATIONS_WITH_GAME;
+   if (settings->uints.video_blank_unused_screens
+         > VIDEO_BLANK_UNUSED_ALWAYS)
+      settings->uints.video_blank_unused_screens =
+         VIDEO_BLANK_UNUSED_OFF;
+}
+
+/* A slot left all Default, nameless or naming an earlier slot's display
+ * is dropped */
+CONFIG_NOINLINE static void config_load_hdr_displays(settings_t *settings, config_file_t *conf)
+{
+   unsigned i, j;
+   if (config_hdr_displays_held)
+      return;
+   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      char cfg[64];
+      unsigned value = 0;
+      unsigned mode  = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+      float paper    = 0.0f;
+      float menu     = 0.0f;
+      float nits     = 0.0f;
+      char *name     = settings->arrays.video_hdr_display_name[i];
+      size_t len     = snprintf(cfg, sizeof(cfg), "video_hdr_display%u_", i + 1);
+
+      /* video_hdr_mode's values */
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      if (config_get_uint(conf, cfg, &value) && value <= 2)
+         mode = value ? value : VIDEO_HDR_DISPLAY_MODE_OFF;
+      strlcpy_lit(cfg + len, "paper_white_nits", sizeof(cfg) - len);
+      if (config_get_float(conf, cfg, &nits))
+      {
+         nits = roundf(nits);
+         if (nits >= 1.0f && nits <= 10000.0f)
+            paper = nits;
+      }
+      strlcpy_lit(cfg + len, "menu_nits", sizeof(cfg) - len);
+      if (config_get_float(conf, cfg, &nits))
+      {
+         nits = roundf(nits);
+         if (nits >= 40.0f && nits <= 1000.0f)
+            menu = nits;
+      }
+      name[0] = '\0';
+      if (mode != VIDEO_HDR_DISPLAY_MODE_DEFAULT || paper != 0.0f || menu != 0.0f)
+      {
+         strlcpy_lit(cfg + len, "name", sizeof(cfg) - len);
+         config_get_array(conf, cfg, name,
+               sizeof(settings->arrays.video_hdr_display_name[i]));
+      }
+      for (j = 0; j < i && name[0]; j++)
+         if (string_is_equal(name, settings->arrays.video_hdr_display_name[j]))
+            name[0] = '\0';
+      if (!name[0])
+      {
+         mode  = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+         paper = 0.0f;
+         menu  = 0.0f;
+      }
+      settings->uints.video_hdr_display_mode[i]              = mode;
+      settings->floats.video_hdr_display_paper_white_nits[i] = paper;
+      settings->floats.video_hdr_display_menu_nits[i]        = menu;
+   }
+   settings->arrays.video_hdr_main_display[0] = '\0';
+   config_get_array(conf, "video_hdr_main_display",
+         settings->arrays.video_hdr_main_display,
+         sizeof(settings->arrays.video_hdr_main_display));
+}
+
+#undef CONFIG_NOINLINE
+#endif
+
 /**
  * config_load:
  * @path                : path to be read from.
@@ -6942,6 +7481,10 @@ static bool config_load_file(const char *path, settings_t *settings)
       check_verbosity_settings(conf, settings);
    }
 
+   /* the controllers' own players, the main config's; each override's
+    * go over them by controller as it is appended */
+   input_plays_as_read(conf);
+
    if (!path_is_empty(RARCH_PATH_CONFIG_OVERRIDE) && !without_overrides)
    {
       char tmp_append_path[PATH_MAX_LENGTH];
@@ -6961,7 +7504,14 @@ static bool config_load_file(const char *path, settings_t *settings)
             *next++ = '\0';
 
          {
-            bool result = config_append_file(conf, extra_path);
+            bool result          = false;
+            config_file_t *extra =
+               config_file_new_from_path_to_string(extra_path);
+            if (extra)
+            {
+               input_plays_as_merge(extra);
+               result = config_file_append_conf(conf, extra);
+            }
             if (!first_load)
             {
                RARCH_LOG("[Config] Appending override config: \"%s\".\n", extra_path);
@@ -6980,6 +7530,9 @@ static bool config_load_file(const char *path, settings_t *settings)
          retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_OVERLAY_PRESET, NULL);
 #endif
    }
+
+   /* once every override is in, against the entries before the read */
+   input_plays_as_hand_out();
 
    /* Special case for perfcnt_enable */
    {
@@ -7074,6 +7627,68 @@ static bool config_load_file(const char *path, settings_t *settings)
             *size_settings[i].ptr  = *size_settings[i].ptr * 1024 * 1024;
    }
 
+#ifdef HAVE_VIDEO_WINDOWS
+   config_load_video_windows(settings, conf);
+   config_load_hdr_displays(settings, conf);
+#endif
+
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   {
+      video_screen_xr_t screen;
+      char prefix[64];
+      size_t len = snprintf(prefix, sizeof(prefix), "video_screen%u_xr_", i + 1);
+
+      video_views_xr_reset(&screen, 1);
+      strlcpy_lit(prefix + len, "x", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.x);
+      strlcpy_lit(prefix + len, "y", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.y);
+      strlcpy_lit(prefix + len, "z", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.z);
+      strlcpy_lit(prefix + len, "yaw", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.yaw);
+      strlcpy_lit(prefix + len, "pitch", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.pitch);
+      strlcpy_lit(prefix + len, "roll", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.roll);
+      strlcpy_lit(prefix + len, "scale", sizeof(prefix) - len);
+      config_get_float(conf, prefix, &screen.scale);
+      strlcpy_lit(prefix + len, "visible", sizeof(prefix) - len);
+      config_get_bool(conf, prefix, &screen.visible);
+      video_views_xr_normalize(&screen);
+      settings->floats.video_screen_xr_x[i] = screen.x;
+      settings->floats.video_screen_xr_y[i] = screen.y;
+      settings->floats.video_screen_xr_z[i] = screen.z;
+      settings->floats.video_screen_xr_yaw[i] = screen.yaw;
+      settings->floats.video_screen_xr_pitch[i] = screen.pitch;
+      settings->floats.video_screen_xr_roll[i] = screen.roll;
+      settings->floats.video_screen_xr_scale[i] = screen.scale;
+      settings->bools.video_screen_xr_visible[i] = screen.visible;
+   }
+
+   {
+      video_screen_xr_t menu;
+      bool placed = false;
+      video_views_xr_reset(&menu, 1);
+      config_get_float(conf, "video_openxr_menu_xr_x", &menu.x);
+      config_get_float(conf, "video_openxr_menu_xr_y", &menu.y);
+      config_get_float(conf, "video_openxr_menu_xr_z", &menu.z);
+      config_get_float(conf, "video_openxr_menu_xr_yaw", &menu.yaw);
+      config_get_float(conf, "video_openxr_menu_xr_pitch", &menu.pitch);
+      config_get_float(conf, "video_openxr_menu_xr_roll", &menu.roll);
+      config_get_float(conf, "video_openxr_menu_xr_scale", &menu.scale);
+      config_get_bool(conf, "video_openxr_menu_placed", &placed);
+      video_views_xr_normalize(&menu);
+      settings->floats.video_openxr_menu_xr_x     = menu.x;
+      settings->floats.video_openxr_menu_xr_y     = menu.y;
+      settings->floats.video_openxr_menu_xr_z     = menu.z;
+      settings->floats.video_openxr_menu_xr_yaw   = menu.yaw;
+      settings->floats.video_openxr_menu_xr_pitch = menu.pitch;
+      settings->floats.video_openxr_menu_xr_roll  = menu.roll;
+      settings->floats.video_openxr_menu_xr_scale = menu.scale;
+      settings->bools.video_openxr_menu_placed    = placed;
+   }
+
    {
       char prefix[64];
       size_t _len    = strlcpy_lit(prefix, "input_player", sizeof(prefix));
@@ -7094,6 +7709,21 @@ static bool config_load_file(const char *path, settings_t *settings)
          if (settings->uints.input_aim_stick[i] >= INPUT_AIM_STICK_LAST)
             settings->uints.input_aim_stick[i] = INPUT_AIM_STICK_NONE;
 
+         strlcpy_lit(prefix + _len, "_touchpad", sizeof(prefix) - _len);
+         CONFIG_GET_INT_BASE(conf, settings, uints.input_touchpad[i], prefix);
+         if (settings->uints.input_touchpad[i] >= INPUT_TOUCHPAD_LAST)
+            settings->uints.input_touchpad[i] = INPUT_TOUCHPAD_POINTER;
+
+         strlcpy_lit(prefix + _len, "_touchpad_left", sizeof(prefix) - _len);
+         CONFIG_GET_INT_BASE(conf, settings, uints.input_touchpad_left[i], prefix);
+         if (settings->uints.input_touchpad_left[i] >= RARCH_FIRST_CUSTOM_BIND)
+            settings->uints.input_touchpad_left[i] = RETRO_DEVICE_ID_JOYPAD_SELECT;
+
+         strlcpy_lit(prefix + _len, "_touchpad_right", sizeof(prefix) - _len);
+         CONFIG_GET_INT_BASE(conf, settings, uints.input_touchpad_right[i], prefix);
+         if (settings->uints.input_touchpad_right[i] >= RARCH_FIRST_CUSTOM_BIND)
+            settings->uints.input_touchpad_right[i] = RETRO_DEVICE_ID_JOYPAD_START;
+
          strlcpy_lit(prefix + _len, "_joypad_index", sizeof(prefix) - _len);
          CONFIG_GET_INT_BASE(conf, settings, uints.input_joypad_index[i], prefix);
 
@@ -7104,11 +7734,8 @@ static bool config_load_file(const char *path, settings_t *settings)
          CONFIG_GET_INT_BASE(conf, settings, uints.input_device_reservation_type[i], prefix);
       }
 
-      /* Nothing constrains 'input_playerN_joypad_index' in the file,
-       * and overrides are applied per key, so the mapping read back
-       * here can point two players at one pad or point a player past
-       * the end of the device array. Neither is recoverable later:
-       * autoconfiguration only ever transposes this array. */
+      /* Nothing keeps 'input_playerN_joypad_index' in range in the
+       * file. Two players on one pad is allowed. */
       input_config_sanitize_joypad_indices();
    }
 
@@ -7160,6 +7787,8 @@ static bool config_load_file(const char *path, settings_t *settings)
       if (config_get_path(conf, path_settings[i].ident, tmp_str, sizeof(tmp_str)))
          strlcpy(path_settings[i].ptr, tmp_str, PATH_MAX_LENGTH);
    }
+   if (path_is_empty(RARCH_PATH_CONFIG_OVERRIDE) || without_overrides)
+      config_load_cheat_user_path(conf, settings);
 
 #if !TARGET_OS_IPHONE
    if (config_get_path(conf, "libretro_directory", tmp_str, sizeof(tmp_str)))
@@ -7237,6 +7866,15 @@ static bool config_load_file(const char *path, settings_t *settings)
       if (wasapi_sh_buffer_length < 0)
          settings->uints.audio_wasapi_sh_buffer_length = 0;
    }
+#endif
+
+#if defined(HAVE_BLUETOOTH) && defined(_WIN32)
+   /* "null" was the only Bluetooth driver a Windows build had, so a
+    * saved one was never chosen: Windows' own is the default now */
+   if (string_is_equal(settings->arrays.bluetooth_driver, "null"))
+      configuration_set_string(settings,
+            settings->arrays.bluetooth_driver,
+            config_get_default_bluetooth());
 #endif
 
    /* MIDI fallback for old OFF-string */
@@ -7401,6 +8039,12 @@ static bool config_load_file(const char *path, settings_t *settings)
 
    if (string_is_equal(settings->paths.directory_audio_filter, "default"))
       *settings->paths.directory_audio_filter = '\0';
+   if (string_is_equal(settings->paths.directory_dlss, "default"))
+      *settings->paths.directory_dlss = '\0';
+   if (string_is_equal(settings->paths.directory_fsr, "default"))
+      *settings->paths.directory_fsr = '\0';
+   if (string_is_equal(settings->paths.directory_xess, "default"))
+      *settings->paths.directory_xess = '\0';
    if (string_is_equal(settings->paths.directory_core_assets, "default"))
       *settings->paths.directory_core_assets = '\0';
 
@@ -7421,6 +8065,10 @@ static bool config_load_file(const char *path, settings_t *settings)
             settings->paths.directory_bottom_assets,
             g_defaults.dirs[DEFAULT_DIR_BOTTOM_ASSETS]);
 #endif
+   if (string_is_equal(settings->paths.directory_input_remapping, "default"))
+      configuration_set_string(settings,
+            settings->paths.directory_input_remapping,
+            g_defaults.dirs[DEFAULT_DIR_REMAP]);
    if (string_is_equal(settings->paths.directory_dynamic_wallpapers, "default"))
       *settings->paths.directory_dynamic_wallpapers = '\0';
    if (string_is_equal(settings->paths.directory_thumbnails, "default"))
@@ -7642,10 +8290,7 @@ static bool config_load_file(const char *path, settings_t *settings)
 
 #ifdef HAVE_LIBNX
    /* Apply initial clocks */
-   {
-      extern void libnx_apply_overclock(void);
-      libnx_apply_overclock();
-   }
+   libnx_apply_overclock();
 #endif
 
 #ifdef HAVE_LAKKA_SWITCH
@@ -7703,13 +8348,11 @@ static bool config_load_file(const char *path, settings_t *settings)
    if (!config_get_entry(conf, "user_language"))
       msg_hash_set_uint(MSG_HASH_USER_LANGUAGE, frontend_driver_get_user_language());
 
-   /* If GameMode is enabled in the config but libgamemode is not
-    * available, warn once. Do NOT clear the setting: that would
-    * silently overwrite the user's preference in retroarch.cfg, so
-    * a transient failure (sandbox path issue, library not yet
-    * installed, etc.) would force them to re-enable it manually on
-    * every subsequent launch. The probe is latched inside the
-    * frontend driver, so it will not be retried this session. */
+   /* Enter Game Mode when the config asks for it. Do NOT clear the
+    * setting when part of it is unavailable (no power profile
+    * service, say): that would silently overwrite the user's
+    * preference in retroarch.cfg. Entering again on a later config
+    * load is a no-op in the frontend driver. */
    if (     settings->bools.gamemode_enable
          && frontend_driver_has_gamemode())
       frontend_driver_set_gamemode(true);
@@ -7798,6 +8441,7 @@ static bool config_load_file(const char *path, settings_t *settings)
  */
 bool config_load_override(void *data)
 {
+   bool loaded;
    const char *a = NULL;
    char core_path[PATH_MAX_LENGTH];
    char game_path[PATH_MAX_LENGTH];
@@ -7944,7 +8588,16 @@ bool config_load_override(void *data)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
-   if (!config_load_file(path_get(RARCH_PATH_CONFIG), settings))
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+   config_hdr_displays_held = false;
+#else
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+#endif
+   if (!loaded)
       return false;
 
    a = path_get(RARCH_PATH_CONFIG_OVERRIDE);
@@ -7974,6 +8627,7 @@ bool config_load_override(void *data)
 
 bool config_load_override_file(const char *config_path)
 {
+   bool loaded;
    const char *a        = NULL;
    settings_t *settings = config_st;
 
@@ -7991,7 +8645,16 @@ bool config_load_override_file(const char *config_path)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
-   if (!config_load_file(path_get(RARCH_PATH_CONFIG), settings))
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+   config_hdr_displays_held = false;
+#else
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+#endif
+   if (!loaded)
       return false;
 
    if (settings->bools.notification_show_config_override_load)
@@ -8027,6 +8690,7 @@ bool config_load_override_file(const char *config_path)
  */
 bool config_unload_override(void)
 {
+   bool loaded;
    settings_t *settings        = config_st;
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    bool fullscreen_prev        = settings->bools.video_fullscreen;
@@ -8038,6 +8702,9 @@ bool config_unload_override(void)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+#endif
    /* When using minimal config, reset to defaults first.
     * This ensures settings not present in the config file
     * get their default values restored after override unload. */
@@ -8047,8 +8714,11 @@ bool config_unload_override(void)
    if (settings->bools.config_save_minimal)
       config_set_defaults(config_st);
 
-   if (!config_load_file(
-            path_get(RARCH_PATH_CONFIG), config_st))
+   loaded = config_load_file(path_get(RARCH_PATH_CONFIG), config_st);
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = false;
+#endif
+   if (!loaded)
       return false;
 
    if (settings->bools.video_fullscreen != fullscreen_prev)
@@ -8237,41 +8907,35 @@ success:
 static void config_parse_file(void)
 {
    const char *config_path = path_get(RARCH_PATH_CONFIG);
+#ifdef __PS3__
+   char imported_path[PATH_MAX_LENGTH];
+
+   if (   config_path && *config_path
+       && !string_is_equal(config_path, g_defaults.path_config))
+   {
+      if (!ps3_config_import(config_path, imported_path, sizeof(imported_path)))
+      {
+         RARCH_ERR("[Config] Failed to import configuration: %s\n", config_path);
+         path_set(RARCH_PATH_CONFIG, g_defaults.path_config);
+      }
+      else
+         path_set(RARCH_PATH_CONFIG, imported_path);
+      config_path = path_get(RARCH_PATH_CONFIG);
+   }
+#endif
 
    if (!config_load_file(config_path, config_st))
    {
       RARCH_ERR("[Config] Config not found at: \"%s\".\n",
             config_path);
+#ifdef ANDROID
+      /* No config at all: a fresh install's first start.  A config
+       * that exists but would not open is not one, and keeps the
+       * built-in defaults. */
+      if (config_path && *config_path && !path_is_valid(config_path))
+         android_apply_device_defaults(config_st);
+#endif
    }
-}
-
-static void save_keybind_hat(config_file_t *conf, const char *key,
-      const struct retro_keybind *bind)
-{
-   size_t _len;
-   char s[16];
-   s[0]      = '\0';
-   _len      = snprintf(s, sizeof(s), "h%u", GET_HAT(bind->joykey));
-
-   switch (GET_HAT_DIR(bind->joykey))
-   {
-      case HAT_UP_MASK:
-         strlcpy_lit(s + _len, "up", sizeof(s) - _len);
-         break;
-      case HAT_DOWN_MASK:
-         strlcpy_lit(s + _len, "down", sizeof(s) - _len);
-         break;
-      case HAT_LEFT_MASK:
-         strlcpy_lit(s + _len, "left", sizeof(s) - _len);
-         break;
-      case HAT_RIGHT_MASK:
-         strlcpy_lit(s + _len, "right", sizeof(s) - _len);
-         break;
-      default:
-         break;
-   }
-
-   config_set_string(conf, key, s);
 }
 
 static void save_keybind_joykey(config_file_t *conf,
@@ -8281,19 +8945,15 @@ static void save_keybind_joykey(config_file_t *conf,
       bool save_empty)
 {
    char key[64];
+   char val[16];
    size_t _len = fill_pathname_join_delim(key, prefix,
          base, '_', sizeof(key));
    strlcpy_lit(key + _len, "_btn", sizeof(key) - _len);
 
-   if (bind->joykey == NO_BTN)
-   {
-       if (save_empty)
-         config_set_string(conf, key, "nul");
-   }
-   else if (GET_HAT_DIR(bind->joykey))
-      save_keybind_hat(conf, key, bind);
-   else
-      config_set_uint64(conf, key, bind->joykey);
+   if (bind->joykey == NO_BTN && !save_empty)
+      return;
+   input_config_format_joykey(val, sizeof(val), bind->joykey);
+   config_set_string(conf, key, val);
 }
 
 static void save_keybind_joykey_label(config_file_t *conf,
@@ -8323,23 +8983,9 @@ static void save_keybind_axis(config_file_t *conf,
    size_t _len = fill_pathname_join_delim(key, prefix, base, '_', sizeof(key));
    strlcpy_lit(key + _len, "_axis", sizeof(key) - _len);
 
-   if (bind->joyaxis == AXIS_NONE)
-   {
-      if (save_empty)
-         config_set_string(conf, key, "nul");
+   if (bind->joyaxis == AXIS_NONE && !save_empty)
       return;
-   }
-
-   if (AXIS_NEG_GET(bind->joyaxis) != AXIS_DIR_NONE)
-   {
-      snprintf(config, sizeof(config), "-%lu",
-            (unsigned long)AXIS_NEG_GET(bind->joyaxis));
-   }
-   else if (AXIS_POS_GET(bind->joyaxis) != AXIS_DIR_NONE)
-   {
-      snprintf(config, sizeof(config), "+%lu",
-            (unsigned long)AXIS_POS_GET(bind->joyaxis));
-   }
+   input_config_format_joyaxis(config, sizeof(config), bind->joyaxis);
    config_set_string(conf, key, config);
 }
 
@@ -8806,6 +9452,24 @@ bool config_save_autoconf_profile(const char *device_name, unsigned user)
       }
    }
 
+   /* The profile's own hotkeys: the port's binds never hold them, and a
+    * profile saved under a new name would lose them. */
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END && valid; i++)
+   {
+      const struct retro_keybind *bind   = input_autoconf_bind(dev, i);
+      const struct input_bind_label *lbl = input_autoconf_bind_names(dev, i);
+      const char *base                   = input_config_bind_map_get_base(i);
+
+      if (!base)
+         continue;
+      save_keybind_joykey(conf, "input", base, bind, false);
+      save_keybind_axis(conf, "input", base, bind, false);
+      if (lbl->joykey && *lbl->joykey)
+         save_keybind_joykey_label(conf, "input", base, lbl);
+      if (lbl->joyaxis && *lbl->joyaxis)
+         save_keybind_axis_label(conf, "input", base, lbl);
+   }
+
    if (valid)
    {
       ret = config_file_write(conf, autoconf_file, false);
@@ -8855,6 +9519,16 @@ static void config_path_strip_trailing_slash(char *s)
    s[len - 1] = '\0';
 }
 
+static void config_save_cheat_user_path(config_file_t *conf,
+      const settings_t *settings)
+{
+   /* config_load_cheat_user_path() reads a missing key as never saved */
+   if (     *g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]
+         && !config_get_entry(conf, "cheat_user_path"))
+      config_set_path(conf, "cheat_user_path",
+            settings->paths.path_cheat_user);
+}
+
 /**
  * config_get_credentials_path:
  *
@@ -8866,16 +9540,22 @@ static void config_path_strip_trailing_slash(char *s)
 static size_t config_get_credentials_path(char *s, size_t len)
 {
    char config_directory[DIR_MAX_LENGTH];
+   const char *config_path =
+#ifdef __PS3__
+      g_defaults.path_config;
+#else
+      path_get(RARCH_PATH_CONFIG);
+#endif
    config_directory[0] = '\0';
 
-   if (path_is_empty(RARCH_PATH_CONFIG))
+   if (!config_path || !*config_path)
    {
       s[0] = '\0';
       return 0;
    }
 
    fill_pathname_basedir(config_directory,
-         path_get(RARCH_PATH_CONFIG),
+         config_path,
          sizeof(config_directory));
 
    return fill_pathname_join_special(s, config_directory,
@@ -9264,6 +9944,7 @@ bool config_save_file(const char *path)
             config_unset(conf, path_settings[i].ident);
       }
    }
+   config_save_cheat_user_path(conf, settings);
 
 #ifdef HAVE_MENU
    /* xmb_font */
@@ -9458,6 +10139,230 @@ bool config_save_file(const char *path)
       }
    }
 
+#ifdef HAVE_VIDEO_WINDOWS
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   {
+      char cfg[64];
+      size_t len = snprintf(cfg, sizeof(cfg), "video_screen%u_window_", i + 1);
+
+      /* Migrated or retired on load; a mode left in the file would
+       * hide the screen again */
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      config_unset(conf, cfg);
+      strlcpy_lit(cfg + len, "monitor", sizeof(cfg) - len);
+      config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "x", sizeof(cfg) - len);
+      if (   !minimal
+          || VIDEO_POS_X(settings->uints.video_screen_window_pos[i]) != VIDEO_POS_X(defaults->uints.video_screen_window_pos[i]))
+         config_set_int(conf, cfg, VIDEO_POS_X(settings->uints.video_screen_window_pos[i]));
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "y", sizeof(cfg) - len);
+      if (   !minimal
+          || VIDEO_POS_Y(settings->uints.video_screen_window_pos[i]) != VIDEO_POS_Y(defaults->uints.video_screen_window_pos[i]))
+         config_set_int(conf, cfg, VIDEO_POS_Y(settings->uints.video_screen_window_pos[i]));
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "width", sizeof(cfg) - len);
+      if (   !minimal
+          || VIDEO_SCALE_W(settings->uints.video_screen_window_dims[i]) != VIDEO_SCALE_W(defaults->uints.video_screen_window_dims[i]))
+         config_set_int(conf, cfg, VIDEO_SCALE_W(settings->uints.video_screen_window_dims[i]));
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "height", sizeof(cfg) - len);
+      if (   !minimal
+          || VIDEO_SCALE_H(settings->uints.video_screen_window_dims[i]) != VIDEO_SCALE_H(defaults->uints.video_screen_window_dims[i]))
+         config_set_int(conf, cfg, VIDEO_SCALE_H(settings->uints.video_screen_window_dims[i]));
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "pos_set", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->bools.video_screen_window_pos_set[i] != defaults->bools.video_screen_window_pos_set[i])
+         config_set_string(conf, cfg, settings->bools.video_screen_window_pos_set[i] ? "true" : "false");
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "fullscreen", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->bools.video_screen_window_fullscreen[i] != defaults->bools.video_screen_window_fullscreen[i])
+         config_set_string(conf, cfg, settings->bools.video_screen_window_fullscreen[i] ? "true" : "false");
+      else
+         config_unset(conf, cfg);
+
+      snprintf(cfg, sizeof(cfg), "video_screen%u_display", i + 1);
+      if (   !minimal
+          || !string_is_equal(settings->arrays.video_screen_display[i],
+                defaults->arrays.video_screen_display[i]))
+         config_set_string(conf, cfg, settings->arrays.video_screen_display[i]);
+      else
+         config_unset(conf, cfg);
+   }
+   if (   !minimal
+       || !string_is_equal(settings->arrays.video_menu_display,
+             defaults->arrays.video_menu_display))
+      config_set_string(conf, "video_menu_display",
+            settings->arrays.video_menu_display);
+   else
+      config_unset(conf, "video_menu_display");
+
+   /* Each slot at its own index, minimal or not; one left all Default
+    * is free */
+   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      char cfg[64];
+      unsigned mode = settings->uints.video_hdr_display_mode[i];
+      float paper   = settings->floats.video_hdr_display_paper_white_nits[i];
+      float menu    = settings->floats.video_hdr_display_menu_nits[i];
+      bool used     = settings->arrays.video_hdr_display_name[i][0]
+            && (   mode  != VIDEO_HDR_DISPLAY_MODE_DEFAULT
+                || paper != 0.0f
+                || menu  != 0.0f);
+      size_t len    = snprintf(cfg, sizeof(cfg), "video_hdr_display%u_", i + 1);
+
+      strlcpy_lit(cfg + len, "name", sizeof(cfg) - len);
+      if (used)
+         config_set_string(conf, cfg, settings->arrays.video_hdr_display_name[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      if (used && mode != VIDEO_HDR_DISPLAY_MODE_DEFAULT)
+         config_set_uint(conf, cfg,
+               mode == VIDEO_HDR_DISPLAY_MODE_OFF ? 0 : mode);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "paper_white_nits", sizeof(cfg) - len);
+      if (used && paper != 0.0f)
+         config_set_float(conf, cfg, paper);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "menu_nits", sizeof(cfg) - len);
+      if (used && menu != 0.0f)
+         config_set_float(conf, cfg, menu);
+      else
+         config_unset(conf, cfg);
+   }
+   if (   !minimal
+       || !string_is_equal(settings->arrays.video_hdr_main_display,
+             defaults->arrays.video_hdr_main_display))
+      config_set_string(conf, "video_hdr_main_display",
+            settings->arrays.video_hdr_main_display);
+   else
+      config_unset(conf, "video_hdr_main_display");
+#endif
+
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   {
+      char cfg[64];
+      size_t len = snprintf(cfg, sizeof(cfg), "video_screen%u_xr_", i + 1);
+
+      strlcpy_lit(cfg + len, "x", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_x[i] != defaults->floats.video_screen_xr_x[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_x[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "y", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_y[i] != defaults->floats.video_screen_xr_y[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_y[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "z", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_z[i] != defaults->floats.video_screen_xr_z[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_z[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "yaw", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_yaw[i] != defaults->floats.video_screen_xr_yaw[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_yaw[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "pitch", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_pitch[i] != defaults->floats.video_screen_xr_pitch[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_pitch[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "roll", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_roll[i] != defaults->floats.video_screen_xr_roll[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_roll[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "scale", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->floats.video_screen_xr_scale[i] != defaults->floats.video_screen_xr_scale[i])
+         config_set_float(conf, cfg, settings->floats.video_screen_xr_scale[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "visible", sizeof(cfg) - len);
+      if (   !minimal
+          || settings->bools.video_screen_xr_visible[i] != defaults->bools.video_screen_xr_visible[i])
+         config_set_string(conf, cfg,
+               settings->bools.video_screen_xr_visible[i] ? "true" : "false");
+      else
+         config_unset(conf, cfg);
+   }
+
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_x != defaults->floats.video_openxr_menu_xr_x)
+      config_set_float(conf, "video_openxr_menu_xr_x", settings->floats.video_openxr_menu_xr_x);
+   else
+      config_unset(conf, "video_openxr_menu_xr_x");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_y != defaults->floats.video_openxr_menu_xr_y)
+      config_set_float(conf, "video_openxr_menu_xr_y", settings->floats.video_openxr_menu_xr_y);
+   else
+      config_unset(conf, "video_openxr_menu_xr_y");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_z != defaults->floats.video_openxr_menu_xr_z)
+      config_set_float(conf, "video_openxr_menu_xr_z", settings->floats.video_openxr_menu_xr_z);
+   else
+      config_unset(conf, "video_openxr_menu_xr_z");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_yaw != defaults->floats.video_openxr_menu_xr_yaw)
+      config_set_float(conf, "video_openxr_menu_xr_yaw", settings->floats.video_openxr_menu_xr_yaw);
+   else
+      config_unset(conf, "video_openxr_menu_xr_yaw");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_pitch != defaults->floats.video_openxr_menu_xr_pitch)
+      config_set_float(conf, "video_openxr_menu_xr_pitch", settings->floats.video_openxr_menu_xr_pitch);
+   else
+      config_unset(conf, "video_openxr_menu_xr_pitch");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_roll != defaults->floats.video_openxr_menu_xr_roll)
+      config_set_float(conf, "video_openxr_menu_xr_roll", settings->floats.video_openxr_menu_xr_roll);
+   else
+      config_unset(conf, "video_openxr_menu_xr_roll");
+   if (   !minimal
+       || settings->floats.video_openxr_menu_xr_scale != defaults->floats.video_openxr_menu_xr_scale)
+      config_set_float(conf, "video_openxr_menu_xr_scale", settings->floats.video_openxr_menu_xr_scale);
+   else
+      config_unset(conf, "video_openxr_menu_xr_scale");
+   if (   !minimal
+       || settings->bools.video_openxr_menu_placed != defaults->bools.video_openxr_menu_placed)
+      config_set_string(conf, "video_openxr_menu_placed",
+            settings->bools.video_openxr_menu_placed ? "true" : "false");
+   else
+      config_unset(conf, "video_openxr_menu_placed");
+
    for (i = 0; i < MAX_USERS; i++)
    {
       size_t _len;
@@ -9496,6 +10401,27 @@ bool config_save_file(const char *path)
       if (   !minimal
           || settings->uints.input_aim_stick[i] != defaults->uints.input_aim_stick[i])
          config_set_int(conf, cfg, settings->uints.input_aim_stick[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + _len, "_touchpad",          sizeof(cfg) - _len);
+      if (   !minimal
+          || settings->uints.input_touchpad[i] != defaults->uints.input_touchpad[i])
+         config_set_int(conf, cfg, settings->uints.input_touchpad[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + _len, "_touchpad_left",     sizeof(cfg) - _len);
+      if (   !minimal
+          || settings->uints.input_touchpad_left[i] != defaults->uints.input_touchpad_left[i])
+         config_set_int(conf, cfg, settings->uints.input_touchpad_left[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + _len, "_touchpad_right",    sizeof(cfg) - _len);
+      if (   !minimal
+          || settings->uints.input_touchpad_right[i] != defaults->uints.input_touchpad_right[i])
+         config_set_int(conf, cfg, settings->uints.input_touchpad_right[i]);
       else
          config_unset(conf, cfg);
 
@@ -9684,6 +10610,8 @@ bool config_save_file(const char *path)
 
    /* the entries and macros, as they are now */
    input_entries_write(conf);
+   /* and the controllers' own players */
+   input_plays_as_write(conf);
 
    /* Remove unused "quit_press_twice" after migrating to "confirm_quit" */
    {
@@ -9704,6 +10632,10 @@ bool config_save_file(const char *path)
 
    ret = config_file_write(conf, path, true);
    config_file_free(conf);
+
+   /* the session's Plays As entries as the main config now has them */
+   if (ret && string_is_equal(path, path_get(RARCH_PATH_CONFIG)))
+      input_plays_as_lay_out();
 
 #if TARGET_OS_TV
    if (ret && string_is_equal(path, path_get(RARCH_PATH_CONFIG)))
@@ -9756,6 +10688,36 @@ bool config_save_file(const char *path)
  *
  * Returns: true (1) on success, (-1) if nothing to write, otherwise returns false (0).
  **/
+/* The active override list (config_load_override() joins the files it
+ * applied with '|') without @path; as it is when @path is not in it */
+static void config_override_path_drop(const char *path)
+{
+   char *list, *p;
+   size_t _len        = strlen(path);
+   const char *active = path_get(RARCH_PATH_CONFIG_OVERRIDE);
+   if (!active || !*active || !(list = strdup(active)))
+      return;
+   for (p = list; p; )
+   {
+      char *end  = strchr(p, '|');
+      size_t seg = end ? (size_t)(end - p) : strlen(p);
+      if (seg == _len && !strncmp(p, path, _len))
+      {
+         if (end)
+            memmove(p, end + 1, strlen(end + 1) + 1);
+         else
+            p[p > list ? -1 : 0] = '\0';
+         if (*list)
+            path_set(RARCH_PATH_CONFIG_OVERRIDE, list);
+         else
+            path_clear(RARCH_PATH_CONFIG_OVERRIDE);
+         break;
+      }
+      p = end ? end + 1 : NULL;
+   }
+   free(list);
+}
+
 int8_t config_save_overrides(enum override_type type,
       void *data, bool remove, const char *path)
 {
@@ -9763,6 +10725,7 @@ int8_t config_save_overrides(enum override_type type,
    unsigned i                                  = 0;
    int8_t ret                                  = 0;
    input_config_binds_copy_t *input_override_binds = NULL;
+   input_plays_as_copy_t *input_override_plays_as  = NULL;
    config_file_t *conf                         = NULL;
    settings_t *settings                        = NULL;
    struct config_bool_setting *bool_settings   = NULL;
@@ -9811,11 +10774,12 @@ int8_t config_save_overrides(enum override_type type,
 
    settings = (settings_t*)calloc(1, sizeof(settings_t));
    conf     = config_file_new_alloc();
-   /* A copy of the binds is kept off the stack (this function is
-    * reachable on small-stack platforms such as the 3DS). Made here so
-    * it shares the OOM bail below and is freed at the function-end
-    * cleanup. */
-   input_override_binds = input_config_binds_copy_new();
+   /* A copy of the binds, and one of the Plays As entries, is kept off
+    * the stack (this function is reachable on small-stack platforms
+    * such as the 3DS). Made here so it shares the OOM bail below and is
+    * freed at the function-end cleanup. */
+   input_override_binds    = input_config_binds_copy_new();
+   input_override_plays_as = input_plays_as_copy_new();
 
    /* NULL-check: both calloc and config_file_new_alloc can
     * return NULL on OOM.  config_load_file at line ~6552
@@ -9829,13 +10793,15 @@ int8_t config_save_overrides(enum override_type type,
     * Return -1 to signal hard failure (as distinct from
     * 'override was not needed' = false/0 at line 6529).
     * int8_t return value accommodates -1. */
-   if (!settings || !conf || !input_override_binds)
+   if (!settings || !conf || !input_override_binds || !input_override_plays_as)
    {
       if (conf)
          config_file_free(conf);
       free(settings);
       if (input_override_binds)
          input_config_binds_copy_free(input_override_binds);
+      if (input_override_plays_as)
+         input_plays_as_copy_free(input_override_plays_as);
       return -1;
    }
 
@@ -10065,6 +11031,120 @@ int8_t config_save_overrides(enum override_type type,
          }
       }
 
+#ifdef HAVE_VIDEO_WINDOWS
+      for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      {
+         char cfg[64];
+         size_t len = snprintf(cfg, sizeof(cfg), "video_screen%u_window_", i + 1);
+
+         strlcpy_lit(cfg + len, "x", sizeof(cfg) - len);
+         if (VIDEO_POS_X(settings->uints.video_screen_window_pos[i]) != VIDEO_POS_X(overrides->uints.video_screen_window_pos[i]))
+            config_set_int(conf, cfg, VIDEO_POS_X(overrides->uints.video_screen_window_pos[i]));
+
+         strlcpy_lit(cfg + len, "y", sizeof(cfg) - len);
+         if (VIDEO_POS_Y(settings->uints.video_screen_window_pos[i]) != VIDEO_POS_Y(overrides->uints.video_screen_window_pos[i]))
+            config_set_int(conf, cfg, VIDEO_POS_Y(overrides->uints.video_screen_window_pos[i]));
+
+         strlcpy_lit(cfg + len, "width", sizeof(cfg) - len);
+         if (VIDEO_SCALE_W(settings->uints.video_screen_window_dims[i]) != VIDEO_SCALE_W(overrides->uints.video_screen_window_dims[i]))
+            config_set_int(conf, cfg, VIDEO_SCALE_W(overrides->uints.video_screen_window_dims[i]));
+
+         strlcpy_lit(cfg + len, "height", sizeof(cfg) - len);
+         if (VIDEO_SCALE_H(settings->uints.video_screen_window_dims[i]) != VIDEO_SCALE_H(overrides->uints.video_screen_window_dims[i]))
+            config_set_int(conf, cfg, VIDEO_SCALE_H(overrides->uints.video_screen_window_dims[i]));
+
+         strlcpy_lit(cfg + len, "pos_set", sizeof(cfg) - len);
+         if (settings->bools.video_screen_window_pos_set[i] != overrides->bools.video_screen_window_pos_set[i])
+            config_set_string(conf, cfg, overrides->bools.video_screen_window_pos_set[i] ? "true" : "false");
+
+         strlcpy_lit(cfg + len, "fullscreen", sizeof(cfg) - len);
+         if (settings->bools.video_screen_window_fullscreen[i] != overrides->bools.video_screen_window_fullscreen[i])
+            config_set_string(conf, cfg, overrides->bools.video_screen_window_fullscreen[i] ? "true" : "false");
+
+         snprintf(cfg, sizeof(cfg), "video_screen%u_display", i + 1);
+         if (!string_is_equal(settings->arrays.video_screen_display[i],
+                  overrides->arrays.video_screen_display[i]))
+            config_set_string(conf, cfg, overrides->arrays.video_screen_display[i]);
+      }
+      if (!string_is_equal(settings->arrays.video_menu_display,
+               overrides->arrays.video_menu_display))
+         config_set_string(conf, "video_menu_display",
+               overrides->arrays.video_menu_display);
+#endif
+
+      for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      {
+         char cfg[64];
+         size_t len = snprintf(cfg, sizeof(cfg), "video_screen%u_xr_", i + 1);
+
+         if (settings->floats.video_screen_xr_x[i] != overrides->floats.video_screen_xr_x[i])
+         {
+            strlcpy_lit(cfg + len, "x", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_x[i]);
+         }
+
+         if (settings->floats.video_screen_xr_y[i] != overrides->floats.video_screen_xr_y[i])
+         {
+            strlcpy_lit(cfg + len, "y", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_y[i]);
+         }
+
+         if (settings->floats.video_screen_xr_z[i] != overrides->floats.video_screen_xr_z[i])
+         {
+            strlcpy_lit(cfg + len, "z", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_z[i]);
+         }
+
+         if (settings->floats.video_screen_xr_yaw[i] != overrides->floats.video_screen_xr_yaw[i])
+         {
+            strlcpy_lit(cfg + len, "yaw", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_yaw[i]);
+         }
+
+         if (settings->floats.video_screen_xr_pitch[i] != overrides->floats.video_screen_xr_pitch[i])
+         {
+            strlcpy_lit(cfg + len, "pitch", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_pitch[i]);
+         }
+
+         if (settings->floats.video_screen_xr_roll[i] != overrides->floats.video_screen_xr_roll[i])
+         {
+            strlcpy_lit(cfg + len, "roll", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_roll[i]);
+         }
+
+         if (settings->floats.video_screen_xr_scale[i] != overrides->floats.video_screen_xr_scale[i])
+         {
+            strlcpy_lit(cfg + len, "scale", sizeof(cfg) - len);
+            config_set_float(conf, cfg, overrides->floats.video_screen_xr_scale[i]);
+         }
+
+         if (settings->bools.video_screen_xr_visible[i] != overrides->bools.video_screen_xr_visible[i])
+         {
+            strlcpy_lit(cfg + len, "visible", sizeof(cfg) - len);
+            config_set_string(conf, cfg,
+                  overrides->bools.video_screen_xr_visible[i] ? "true" : "false");
+         }
+      }
+
+      if (settings->floats.video_openxr_menu_xr_x != overrides->floats.video_openxr_menu_xr_x)
+         config_set_float(conf, "video_openxr_menu_xr_x", overrides->floats.video_openxr_menu_xr_x);
+      if (settings->floats.video_openxr_menu_xr_y != overrides->floats.video_openxr_menu_xr_y)
+         config_set_float(conf, "video_openxr_menu_xr_y", overrides->floats.video_openxr_menu_xr_y);
+      if (settings->floats.video_openxr_menu_xr_z != overrides->floats.video_openxr_menu_xr_z)
+         config_set_float(conf, "video_openxr_menu_xr_z", overrides->floats.video_openxr_menu_xr_z);
+      if (settings->floats.video_openxr_menu_xr_yaw != overrides->floats.video_openxr_menu_xr_yaw)
+         config_set_float(conf, "video_openxr_menu_xr_yaw", overrides->floats.video_openxr_menu_xr_yaw);
+      if (settings->floats.video_openxr_menu_xr_pitch != overrides->floats.video_openxr_menu_xr_pitch)
+         config_set_float(conf, "video_openxr_menu_xr_pitch", overrides->floats.video_openxr_menu_xr_pitch);
+      if (settings->floats.video_openxr_menu_xr_roll != overrides->floats.video_openxr_menu_xr_roll)
+         config_set_float(conf, "video_openxr_menu_xr_roll", overrides->floats.video_openxr_menu_xr_roll);
+      if (settings->floats.video_openxr_menu_xr_scale != overrides->floats.video_openxr_menu_xr_scale)
+         config_set_float(conf, "video_openxr_menu_xr_scale", overrides->floats.video_openxr_menu_xr_scale);
+      if (settings->bools.video_openxr_menu_placed != overrides->bools.video_openxr_menu_placed)
+         config_set_string(conf, "video_openxr_menu_placed",
+               overrides->bools.video_openxr_menu_placed ? "true" : "false");
+
       for (i = 0; i < MAX_USERS; i++)
       {
          size_t _len;
@@ -10111,6 +11191,30 @@ int8_t config_save_overrides(enum override_type type,
             RARCH_DBG("[Override] %s = \"%u\"\n", cfg, overrides->uints.input_aim_stick[i]);
          }
 
+         if (settings->uints.input_touchpad[i]
+               != overrides->uints.input_touchpad[i])
+         {
+            strlcpy_lit(cfg + _len, "_touchpad", sizeof(cfg) - _len);
+            config_set_int(conf, cfg, overrides->uints.input_touchpad[i]);
+            RARCH_DBG("[Override] %s = \"%u\"\n", cfg, overrides->uints.input_touchpad[i]);
+         }
+
+         if (settings->uints.input_touchpad_left[i]
+               != overrides->uints.input_touchpad_left[i])
+         {
+            strlcpy_lit(cfg + _len, "_touchpad_left", sizeof(cfg) - _len);
+            config_set_int(conf, cfg, overrides->uints.input_touchpad_left[i]);
+            RARCH_DBG("[Override] %s = \"%u\"\n", cfg, overrides->uints.input_touchpad_left[i]);
+         }
+
+         if (settings->uints.input_touchpad_right[i]
+               != overrides->uints.input_touchpad_right[i])
+         {
+            strlcpy_lit(cfg + _len, "_touchpad_right", sizeof(cfg) - _len);
+            config_set_int(conf, cfg, overrides->uints.input_touchpad_right[i]);
+            RARCH_DBG("[Override] %s = \"%u\"\n", cfg, overrides->uints.input_touchpad_right[i]);
+         }
+
          /* The live value is what the user configured, not a port a
           * driver restart handed back. */
          if (settings->uints.input_joypad_index[i]
@@ -10143,6 +11247,9 @@ int8_t config_save_overrides(enum override_type type,
                input_config_save_keybinds_user_override(conf, i, j, override_bind);
          }
       }
+
+      /* the controllers' own players and hotkeys, where they differ */
+      input_plays_as_write_changed(conf, input_override_plays_as);
 
       ret = 0;
 
@@ -10203,6 +11310,8 @@ int8_t config_save_overrides(enum override_type type,
             if (filestream_delete(override_path) == 0)
             {
                ret = -1;
+               /* The menu shows the overrides still applied */
+               config_override_path_drop(override_path);
                RARCH_LOG("[Override] %s: \"%s\".\n",
                      "Deleted", override_path);
             }
@@ -10230,6 +11339,8 @@ int8_t config_save_overrides(enum override_type type,
 
    /* Since config_load_file resets binds, restore overrides back to current binds */
    input_config_binds_copy_restore(input_override_binds);
+   /* and the Plays As entries it replaced */
+   input_plays_as_copy_restore(input_override_plays_as);
 
    if (bool_settings)
       free(bool_settings);
@@ -10261,6 +11372,7 @@ int8_t config_save_overrides(enum override_type type,
       free(size_overrides);
    free(settings);
    input_config_binds_copy_free(input_override_binds);
+   input_plays_as_copy_free(input_override_plays_as);
 
    return ret;
 }
@@ -10272,6 +11384,16 @@ bool config_replace(bool config_replace_save_on_exit, char *path)
 {
    content_ctx_info_t content_info = {0};
    const char *rarch_path_config   = path_get(RARCH_PATH_CONFIG);
+#ifdef __PS3__
+   char imported_path[PATH_MAX_LENGTH];
+
+   if (!ps3_config_import(path, imported_path, sizeof(imported_path)))
+   {
+      RARCH_ERR("[Config] Failed to import configuration: %s\n", path);
+      return false;
+   }
+   path = imported_path;
+#endif
 
    /* If config file to be replaced is the same as the
     * current config file, exit. */
@@ -10769,6 +11891,10 @@ void config_save_file_salamander(void)
 
    /* Update config file */
    config_set_path(conf, "libretro_path", libretro_path);
+   /* Leaving for another core: it stays marked, as salamander marks a
+    * core it launches, until its frontend comes up. */
+   if (frontend_driver_get_fork() != FRONTEND_FORK_NONE)
+      config_set_path(conf, SALAMANDER_CONFIG_PENDING_KEY, libretro_path);
 
    /* Save config file
     * > Only one entry - no need to sort */
@@ -10781,6 +11907,31 @@ void config_save_file_salamander(void)
 
    if (conf)
       config_file_free(conf);
+}
+
+/* This frontend came up: the core salamander launched is not to be
+ * passed over at the next boot. */
+void config_clear_salamander_pending(void)
+{
+   config_file_t *conf = NULL;
+   char config_path[PATH_MAX_LENGTH];
+   char pending[PATH_MAX_LENGTH];
+
+   if (!config_file_salamander_get_path(config_path, sizeof(config_path)))
+      return;
+   if (!(conf = config_file_new_from_path_to_string(config_path)))
+      return;
+
+   if (config_get_path(conf, SALAMANDER_CONFIG_PENDING_KEY,
+            pending, sizeof(pending)))
+   {
+      config_unset(conf, SALAMANDER_CONFIG_PENDING_KEY);
+      if (!config_file_write(conf, config_path, false))
+         RARCH_ERR("[Config] Failed to update salamander config file in: \"%s\".\n",
+               config_path);
+   }
+
+   config_file_free(conf);
 }
 #endif
 
@@ -10995,29 +12146,11 @@ void input_config_parse_joy_axis(char *s,
 
    fill_pathname_join_delim(key, s, "axis", '_', sizeof(key));
 
-   if (config_get_array(conf, key, tmp, sizeof(tmp)))
-   {
-      if (     tmp[0] == 'n'
-            && tmp[1] == 'u'
-            && tmp[2] == 'l'
-            && tmp[3] == '\0'
-         )
-         bind->joyaxis = AXIS_NONE;
-      else if
-         (     tmp[0] != '\0'
-          &&   tmp[1] != '\0'
-          && (*tmp    == '+'
-          ||  *tmp    == '-'))
-      {
-         int i_axis = (int)strtol(tmp + 1, NULL, 0);
-         if (*tmp == '+')
-            bind->joyaxis = AXIS_POS(i_axis);
-         else
-            bind->joyaxis = AXIS_NEG(i_axis);
-
-         RETRO_KEYBIND_SET_VALID(bind, true);
-      }
-   }
+   /* "nul" clears it; an axis read makes the bind a set one */
+   if (     config_get_array(conf, key, tmp, sizeof(tmp))
+         && input_config_parse_joyaxis(tmp, &bind->joyaxis)
+         && !string_is_equal(tmp, "nul"))
+      RETRO_KEYBIND_SET_VALID(bind, true);
 
    fill_pathname_join_delim(key, s,
          "axis_label", '_', sizeof(key));
@@ -11030,42 +12163,6 @@ void input_config_parse_joy_axis(char *s,
          free(label->joyaxis);
       label->joyaxis = strdup(tmp_a->value);
    }
-}
-
-static uint16_t input_config_parse_hat(const char *dir)
-{
-   if (     dir[0] == 'u'
-         && dir[1] == 'p'
-         && dir[2] == '\0'
-      )
-      return HAT_UP_MASK;
-   else if (
-            dir[0] == 'd'
-         && dir[1] == 'o'
-         && dir[2] == 'w'
-         && dir[3] == 'n'
-         && dir[4] == '\0'
-         )
-      return HAT_DOWN_MASK;
-   else if (
-            dir[0] == 'l'
-         && dir[1] == 'e'
-         && dir[2] == 'f'
-         && dir[3] == 't'
-         && dir[4] == '\0'
-         )
-      return HAT_LEFT_MASK;
-   else if (
-            dir[0] == 'r'
-         && dir[1] == 'i'
-         && dir[2] == 'g'
-         && dir[3] == 'h'
-         && dir[4] == 't'
-         && dir[5] == '\0'
-         )
-      return HAT_RIGHT_MASK;
-
-   return 0;
 }
 
 void input_config_parse_joy_button(
@@ -11082,32 +12179,10 @@ void input_config_parse_joy_button(
    fill_pathname_join_delim(key, s, "btn", '_', sizeof(key));
    if (config_get_array(conf, key, tmp, sizeof(tmp)))
    {
-      btn = tmp;
-      if (     btn[0] == 'n'
-            && btn[1] == 'u'
-            && btn[2] == 'l'
-            && btn[3] == '\0'
-         )
-         bind->joykey = NO_BTN;
-      else
-      {
-         if (*btn == 'h')
-         {
-            const char *str = btn + 1;
-            /* Parse hat? */
-            if (str && *str >= '0' && *str <= '9')
-            {
-               char        *dir = NULL;
-               uint16_t     hat = strtoul(str, &dir, 0);
-               uint16_t hat_dir = dir ? input_config_parse_hat(dir) : 0;
-               if (hat_dir)
-                  bind->joykey = HAT_MAP(hat, hat_dir);
-            }
-         }
-         else
-            bind->joykey = strtoull(tmp, NULL, 0);
+      input_config_parse_joykey(tmp, &bind->joykey);
+      /* any value but "nul" makes the bind a set one, read or not */
+      if (!string_is_equal(tmp, "nul"))
          RETRO_KEYBIND_SET_VALID(bind, true);
-      }
    }
    fill_pathname_join_delim(key, s,
          "btn_label", '_', sizeof(key));

@@ -26,7 +26,32 @@
 #endif
 
 #include "vulkan_common.h"
-#ifdef HAVE_RMP4
+#include "vulkan_encode_device.h"
+#ifdef HAVE_VAAPI
+#include "vaapi_hevc_vulkan_cache.h"
+#include "vulkan_prime_device.h"
+#endif
+#if defined(ANDROID) && defined(HAVE_THREADS)
+#include "../../record/record_android_capture_device.h"
+#endif
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+#include "vulkan_android_device.h"
+#include "vulkan_android_cache.h"
+#endif
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#include "vulkan_custom_driver.h"
+#endif
+#ifdef HAVE_TEMPORAL_UPSCALER
+#include "vulkan_upscaler.h"
+#include "../video_upscaler.h"
+#if defined(_WIN64) && !defined(__WINRT__) && !defined(_XBOX)
+#define VULKAN_SESSION_CACHE
+#include "vulkan_session_key.h"
+#endif
+#endif
+#if defined(HAVE_RMP4) || defined(HAVE_RWEBM)
 #include "vulkan_video_decode.h"
 #endif
 #include "vulkan_video_caps.h"
@@ -35,6 +60,16 @@
 #include "vulkan_swapchain_extent.h"
 #include "../include/vulkan/vulkan.h"
 #include "vksym.h"
+#ifdef __SWITCH2__
+#include "../include/vulkan/vulkan_vi.h"
+extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName);
+static VkSurfaceKHR sw2_kept_surface;
+static VkInstance   sw2_kept_instance;
+static VkSwapchainKHR sw2_kept_swapchain;
+static VkDevice       sw2_kept_device;
+static bool           sw2_keep_swapchain_now;
+static void sw2_kept_release(gfx_ctx_vulkan_data_t *vk, bool surface);
+#endif
 #ifdef HAVE_OPENXR
 #include "vulkan_openxr.h"
 #endif
@@ -86,31 +121,167 @@
  * Vulkan contexts (multi-window, etc.). The cached_device_vk
  * mechanism assumes single-context ownership. */
 static dylib_t                       vulkan_library;
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+/* From vulkan_custom_driver_open(), which keeps it: never closed here. */
+static bool                          vulkan_library_custom;
+#ifndef ANDROID
+/* The driver this init loads directly; NULL: the system's. */
+static PFN_vkGetInstanceProcAddrLUNARG vulkan_custom_icd;
+#endif
+#endif
 static VkInstance                    cached_instance_vk;
+static uint32_t                      cached_instance_api_vk;
+#ifdef HAVE_VAAPI
+static bool                          cached_instance_properties2_vk;
+static bool                          cached_prime_import_vk;
+#endif
 #if defined(_WIN32) && !defined(__WINRT__)
 #include "win_vulkan_dxgi.h"
 #endif
 
 static VkDevice                      cached_device_vk;
+#ifdef HAVE_THREADS
+/* Every context's queue_lock, made once and never freed: a core that
+ * keeps its context is not told of a restart, nor of one that refused
+ * to keep it, and its threads go on taking the lock it was handed. */
+static slock_t                      *queue_lock_vk;
+#endif
 static VkPhysicalDevice              cached_gpu_vk;
 static int                           cached_gpu_index_vk;
 static retro_vulkan_destroy_device_t cached_destroy_device_vk;
 static bool                          cached_instance_hdr_vk;
 static bool                          cached_timeline_vk;
+#ifdef HAVE_TEMPORAL_UPSCALER
+static vulkan_context_t cached_upscaler_session;
+
+static void vulkan_session_move(vulkan_context_t *to, vulkan_context_t *from)
+{
+   to->session_instance_key = from->session_instance_key;
+   to->session_device_key   = from->session_device_key;
+   to->session_upscaler     = from->session_upscaler;
+   to->session_upscaler_dir = from->session_upscaler_dir;
+   to->upscaler_instance_owner = from->upscaler_instance_owner;
+   to->upscaler_device_owner = from->upscaler_device_owner;
+   from->upscaler_instance_owner = NULL;
+   from->upscaler_device_owner = NULL;
+   from->session_instance_key = NULL;
+   from->session_device_key   = NULL;
+   from->session_upscaler     = NULL;
+   from->session_upscaler_dir = NULL;
+}
+
+static void vulkan_session_release(vulkan_context_t *ctx)
+{
+   vulkan_upscaler_free(ctx->session_upscaler);
+   ctx->session_upscaler = NULL;
+   free(ctx->session_upscaler_dir);
+   ctx->session_upscaler_dir = NULL;
+#ifdef VULKAN_SESSION_CACHE
+   if (ctx->session_instance_key)
+      vulkan_session_key_free(ctx->session_instance_key);
+   if (ctx->session_device_key)
+      vulkan_session_key_free(ctx->session_device_key);
+#endif
+   free(ctx->session_instance_key);
+   free(ctx->session_device_key);
+   ctx->session_instance_key = NULL;
+   ctx->session_device_key = NULL;
+}
+#endif
+
+#ifdef VULKAN_SESSION_CACHE
+static vulkan_context_t kept_dlss_session;
+static VkInstance kept_dlss_borrowed_instance;
+static PFN_vkDestroyDevice kept_dlss_destroy_device;
+static PFN_vkDestroyInstance kept_dlss_destroy_instance;
+
+static void vulkan_session_discard(void)
+{
+   video_upscaler_set_cached_retire(NULL);
+   vulkan_session_release(&kept_dlss_session);
+   if (kept_dlss_session.upscaler_device_owner)
+      vulkan_upscaler_device_release(kept_dlss_session.upscaler_device_owner);
+   else if (kept_dlss_session.device)
+      kept_dlss_destroy_device(kept_dlss_session.device, NULL);
+   if (kept_dlss_session.upscaler_instance_owner)
+      vulkan_upscaler_instance_release(kept_dlss_session.upscaler_instance_owner);
+   else if (kept_dlss_session.instance)
+      kept_dlss_destroy_instance(kept_dlss_session.instance, NULL);
+   kept_dlss_session.upscaler_device_owner = NULL;
+   kept_dlss_session.upscaler_instance_owner = NULL;
+   kept_dlss_session.device = VK_NULL_HANDLE;
+   kept_dlss_session.instance = VK_NULL_HANDLE;
+   kept_dlss_session.gpu = VK_NULL_HANDLE;
+   kept_dlss_borrowed_instance = VK_NULL_HANDLE;
+   kept_dlss_destroy_device = NULL;
+   kept_dlss_destroy_instance = NULL;
+}
+
+static void vulkan_session_key_store(struct vulkan_session_key **out,
+      vulkan_session_key_t *key)
+{
+   if (*out)
+   {
+      vulkan_session_key_free(*out);
+      free(*out);
+   }
+   *out = NULL;
+   if (!key->failed)
+      *out = (vulkan_session_key_t*)malloc(sizeof(**out));
+   if (*out)
+   {
+      **out = *key;
+      memset(key, 0, sizeof(*key));
+   }
+   vulkan_session_key_free(key);
+}
+#endif
+
+bool vulkan_context_session_cache_prune(const char *keep_dir)
+{
+#ifdef VULKAN_SESSION_CACHE
+   if (!keep_dir || video_upscaler_optiscaler()
+         || !kept_dlss_session.session_upscaler_dir
+         || strcmp(keep_dir, kept_dlss_session.session_upscaler_dir))
+      vulkan_session_discard();
+   return kept_dlss_session.device != VK_NULL_HANDLE;
+#else
+   (void)keep_dir;
+   return false;
+#endif
+}
+
+void vulkan_context_session_cache_free(void)
+{
+   vulkan_context_session_cache_prune(NULL);
+#ifdef VULKAN_SESSION_CACHE
+   if (vulkan_library && !cached_instance_vk)
+   {
+      dylib_close(vulkan_library);
+      vulkan_library = NULL;
+   }
+#endif
+}
 /* The video decode queues a cached device was made with */
 static uint32_t                      cached_video_vk[6];
+static uint32_t                      cached_recording_vk[5];
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+static bool cached_android_images_vk, cached_android_legacy_vk;
+static unsigned cached_android_descriptors_vk;
+#endif
 #ifdef HAVE_OPENXR
 /* Kept with a cached device: the runtime made it. */
 static vulkan_openxr_t              *cached_xr;
 #endif
 
 #ifdef __APPLE__
-/* On Apple platforms the Vulkan implementation is provided by MoltenVK
- * (loaded dynamically, either directly or through the Vulkan loader).
- * The version string is captured once, when the physical device is
- * selected, and cached here so that the System Information menu can
+/* The MoltenVK version, captured each time a physical device is
+ * selected and cached here so that the System Information menu can
  * report it without needing a live Vulkan context. Empty until a
- * context has been brought up at least once. */
+ * context has been brought up, and while the device's driver is not
+ * MoltenVK (a custom driver such as KosmicKrisp). */
 static char                          moltenvk_version_str[64];
 
 const char *vulkan_get_moltenvk_version(void)
@@ -146,6 +317,18 @@ static bool trigger_spurious_error(void)
 #endif
 
 #ifdef VULKAN_DEBUG
+static bool vulkan_debug_msg_has_id(const char *msg, const char *id)
+{
+   size_t      len = strlen(id);
+   const char *s   = strstr(msg, id);
+   for (; s; s = strstr(s + 1, id))
+      if (     s - msg >= 2
+            && s[-2] == '[' && s[-1] == ' '
+            && s[len] == ' ' && s[len + 1] == ']')
+         return true;
+   return false;
+}
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_cb(
       VkDebugUtilsMessageSeverityFlagBitsEXT msg_severity,
       VkDebugUtilsMessageTypeFlagsEXT msg_type,
@@ -154,6 +337,9 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_cb(
 {
    const char *severity = "";
    const char *type     = "";
+   const char *prefix   = "";
+   const char *id       = "";
+   const char *close    = "";
 
    switch (msg_severity)
    {
@@ -184,16 +370,36 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_cb(
          break;
    }
 
+   /* Validation layers before 1.4 began each message with
+    * "Validation Error: [ VUID-... ]"; later ones name the ID only in
+    * pMessageIdName and the spec link. Put it back in front, in the old
+    * shape, so a log names what fired either way. */
+   if (     pCallbackData->pMessageIdName
+         && *pCallbackData->pMessageIdName
+         && pCallbackData->pMessage
+         && !vulkan_debug_msg_has_id(pCallbackData->pMessage,
+               pCallbackData->pMessageIdName))
+   {
+      prefix = (msg_severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT
+            && msg_type == VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT)
+         ? "Validation Error: [ " : "[ ";
+      id     = pCallbackData->pMessageIdName;
+      close  = " ] ";
+   }
+
    switch (msg_severity)
    {
       case VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT:
-         RARCH_ERR("[Vulkan] %s %s: %s.\n", severity, type, pCallbackData->pMessage);
+         RARCH_ERR("[Vulkan] %s %s: %s%s%s%s.\n", severity, type,
+               prefix, id, close, pCallbackData->pMessage);
          break;
       case VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT:
-         RARCH_WARN("[Vulkan] %s %s: %s.\n", severity, type, pCallbackData->pMessage);
+         RARCH_WARN("[Vulkan] %s %s: %s%s%s%s.\n", severity, type,
+               prefix, id, close, pCallbackData->pMessage);
          break;
       default:
-         RARCH_LOG("[Vulkan] %s %s: %s.\n", severity, type, pCallbackData->pMessage);
+         RARCH_LOG("[Vulkan] %s %s: %s%s%s%s.\n", severity, type,
+               prefix, id, close, pCallbackData->pMessage);
          break;
    }
    return VK_FALSE;
@@ -280,17 +486,17 @@ static VkResult vulkan_emulated_mailbox_acquire_next_image_blocking(
       unsigned *index)
 {
    VkResult res = VK_SUCCESS;
-   retro_time_t deadline;
+   cpu_features_bound_t bound;
 
    vulkan_emulated_mailbox_request(mailbox);
 
-   /* One deadline for the whole wait, not one per iteration: a wake
+   /* One bound for the whole wait, not one per iteration: a wake
     * that is not the answer would otherwise re-arm the full timeout,
     * and enough of them would be a bound on nothing. */
-   deadline = cpu_features_get_time_usec() + mailbox->timeout_us;
+   cpu_features_bound_begin(&bound, mailbox->timeout_us);
    for (;;)
    {
-      retro_time_t now;
+      retro_time_t left;
       int key = retro_eventcount_prepare_wait(&mailbox->answered);
 
       if (retro_atomic_load_acquire_int(&mailbox->acquired))
@@ -300,14 +506,12 @@ static VkResult vulkan_emulated_mailbox_acquire_next_image_blocking(
       }
       /* A finite wait also covers a background thread still
        * waiting on its acquire or its fence. */
-      now = cpu_features_get_time_usec();
-      if (now >= deadline)
+      if ((left = cpu_features_bound_left(&bound)) <= 0)
       {
          retro_eventcount_cancel_wait(&mailbox->answered);
          return VK_TIMEOUT;
       }
-      retro_eventcount_commit_wait_timeout(&mailbox->answered, key,
-            (int64_t)(deadline - now));
+      retro_eventcount_commit_wait_timeout(&mailbox->answered, key, left);
    }
 
    if ((res = mailbox->result) == VK_SUCCESS)
@@ -399,6 +603,10 @@ static void vulkan_emulated_mailbox_loop(void *userdata)
             dead = retro_atomic_load_acquire_int(&mailbox->dead) != 0;
             if (dead)
                break;
+#ifdef __APPLE__
+            /* See vulkan_acquire_next_image(). */
+            break;
+#endif
          }
 
          if (dead)
@@ -410,6 +618,19 @@ static void vulkan_emulated_mailbox_loop(void *userdata)
                RARCH_ERR("[Vulkan] Mailbox acquire fence still pending at teardown.\n");
             break;
          }
+
+#ifdef __APPLE__
+         /* The image may never come back: have the swapchain rebuilt,
+          * on a new fence, as the old image may still signal this one. */
+         if (wait_res == VK_TIMEOUT)
+         {
+            vkDestroyFence(mailbox->device, fence, NULL);
+            vkCreateFence(mailbox->device, &info, NULL, &fence);
+            mailbox->result = VK_ERROR_OUT_OF_DATE_KHR;
+            vulkan_emulated_mailbox_answer(mailbox);
+            continue;
+         }
+#endif
 
          /* A lost device reaches the main thread as an error, not an image. */
          mailbox->result = wait_res;
@@ -555,6 +776,66 @@ static bool vulkan_find_extensions(const char * const *exts, unsigned num_exts,
    return true;
 }
 
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+/* From vk_icd.h, which needs <stdbool.h>. Direct loading needs
+ * interface 7. */
+typedef VkResult (VKAPI_PTR *vulkan_icd_negotiate_t)(uint32_t *version);
+#define VULKAN_CUSTOM_ICD_INTERFACE 7
+#endif
+
+/* vkEnumerateInstanceExtensionProperties(NULL, ...) for the instance this
+ * init makes. With only the custom driver loaded, that is its list and
+ * the loader's own, not the system drivers' that the loader lists. */
+static VkResult vulkan_instance_extension_properties(uint32_t *count,
+      VkExtensionProperties *props)
+{
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   PFN_vkEnumerateInstanceExtensionProperties enumerate;
+   vulkan_icd_negotiate_t negotiate;
+   VkResult res;
+   uint32_t cap;
+   uint32_t version = VULKAN_CUSTOM_ICD_INTERFACE;
+
+   if (!vulkan_custom_icd)
+      return vkEnumerateInstanceExtensionProperties(NULL, count, props);
+   /* As the loader does: the interface before any other call. */
+   negotiate = (vulkan_icd_negotiate_t)vulkan_custom_icd(VK_NULL_HANDLE,
+         "vk_icdNegotiateLoaderICDInterfaceVersion");
+   if (     !negotiate
+         || negotiate(&version) != VK_SUCCESS
+         || version < VULKAN_CUSTOM_ICD_INTERFACE)
+   {
+      RARCH_WARN("[Vulkan] Custom driver does not offer loader interface 7.\n");
+      vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_MISSING_FEATURES);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+   if (!(enumerate = (PFN_vkEnumerateInstanceExtensionProperties)
+            vulkan_custom_icd(VK_NULL_HANDLE,
+               "vkEnumerateInstanceExtensionProperties")))
+   {
+      RARCH_WARN("[Vulkan] Custom driver does not export vkEnumerateInstanceExtensionProperties.\n");
+      vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_MISSING_FEATURES);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+   if (!props)
+   {
+      if ((res = enumerate(NULL, count, NULL)) == VK_SUCCESS)
+         *count += VULKAN_CUSTOM_DRIVER_LOADER_EXTS;
+      return res;
+   }
+   if ((cap = *count) < VULKAN_CUSTOM_DRIVER_LOADER_EXTS)
+      return VK_INCOMPLETE;
+   *count -= VULKAN_CUSTOM_DRIVER_LOADER_EXTS;
+   if ((res = enumerate(NULL, count, props)) != VK_SUCCESS)
+      return res;
+   *count = (uint32_t)vulkan_custom_driver_loader_exts((char*)props,
+         sizeof(*props), *count, cap);
+   return VK_SUCCESS;
+#else
+   return vkEnumerateInstanceExtensionProperties(NULL, count, props);
+#endif
+}
+
 static bool vulkan_find_instance_extensions(
       const char **enabled, unsigned *inout_enabled_count,
       const char **exts, unsigned num_exts,
@@ -566,7 +847,7 @@ static bool vulkan_find_instance_extensions(
    bool ret                          = true;
    VkExtensionProperties *properties = NULL;
 
-   if (vkEnumerateInstanceExtensionProperties(NULL, &property_count, NULL) != VK_SUCCESS)
+   if (vulkan_instance_extension_properties(&property_count, NULL) != VK_SUCCESS)
       return false;
 
    if (!(properties = (VkExtensionProperties*)malloc(property_count *
@@ -576,7 +857,7 @@ static bool vulkan_find_instance_extensions(
       goto end;
    }
 
-   if (vkEnumerateInstanceExtensionProperties(NULL, &property_count, properties) != VK_SUCCESS)
+   if (vulkan_instance_extension_properties(&property_count, properties) != VK_SUCCESS)
    {
       ret = false;
       goto end;
@@ -585,6 +866,17 @@ static bool vulkan_find_instance_extensions(
    if (!vulkan_find_extensions(exts, num_exts, properties, property_count))
    {
       RARCH_ERR("[Vulkan] Could not find required instance extensions. Will attempt without them.\n");
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+      if (vulkan_custom_icd)
+      {
+         for (i = 0; i < num_exts; i++)
+            if (!vulkan_find_extensions(&exts[i], 1, properties,
+                     property_count))
+               RARCH_WARN("[Vulkan] Custom driver lacks instance extension \"%s\".\n",
+                     exts[i]);
+         vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_MISSING_FEATURES);
+      }
+#endif
       ret = false;
       goto end;
    }
@@ -671,7 +963,7 @@ end:
    return ret;
 }
 
-#ifdef HAVE_OPENXR
+#if defined(HAVE_OPENXR) || (defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID))
 /* Appends name unless the list has it. */
 static void vulkan_append_ext(const char **list, uint32_t *count,
       uint32_t cap, const char *name)
@@ -683,7 +975,9 @@ static void vulkan_append_ext(const char **list, uint32_t *count,
    if (*count < cap)
       list[(*count)++] = name;
 }
+#endif
 
+#ifdef HAVE_OPENXR
 /* Whether a queue family init_device() can use presents to the window. */
 static bool vulkan_context_gpu_presents(gfx_ctx_vulkan_data_t *vk,
       VkPhysicalDevice gpu)
@@ -744,6 +1038,36 @@ static bool vulkan_context_openxr_gpu(gfx_ctx_vulkan_data_t *vk,
    vulkan_openxr_drop(vk->context.xr);
    vk->context.xr = NULL;
    return false;
+}
+#endif
+
+#ifdef __APPLE__
+/* True when the GPU vk picked reports a driverID other than MoltenVK's.
+ * An ID it cannot read counts as MoltenVK.
+ * gpu_api is its apiVersion: the ID is core from Vulkan 1.2, and the
+ * query needs an instance of 1.1 or later. */
+static bool vulkan_gpu_not_moltenvk(gfx_ctx_vulkan_data_t *vk,
+      uint32_t gpu_api)
+{
+   VkPhysicalDeviceDriverProperties driver;
+   VkPhysicalDeviceProperties2 props;
+   PFN_vkGetPhysicalDeviceProperties2 get_props2;
+   uint32_t version = VK_API_VERSION_1_0;
+   if (vkEnumerateInstanceVersion)
+      vkEnumerateInstanceVersion(&version);
+   if (version < VK_API_VERSION_1_1 || gpu_api < VK_API_VERSION_1_2)
+      return false;
+   if (!(get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
+            vulkan_symbol_wrapper_instance_proc_addr()(vk->context.instance,
+               "vkGetPhysicalDeviceProperties2")))
+      return false;
+   driver.sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+   driver.pNext    = NULL;
+   driver.driverID = (VkDriverId)0;
+   props.sType     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+   props.pNext     = &driver;
+   get_props2(vk->context.gpu, &props);
+   return driver.driverID && driver.driverID != VK_DRIVER_ID_MOLTENVK;
 }
 #endif
 
@@ -839,27 +1163,30 @@ static bool vulkan_context_init_gpu(gfx_ctx_vulkan_data_t *vk)
    free(gpus);
 
 #ifdef __APPLE__
-   /* Capture the MoltenVK version from the selected physical device.
-    * MoltenVK encodes its version into VkPhysicalDeviceProperties's
+   /* MoltenVK encodes its version into VkPhysicalDeviceProperties's
     * driverVersion field as a decimal (major * 10000 + minor * 100 +
     * patch) and derives the string it logs to the console the exact same
-    * way, so decode it identically here. This uses only core Vulkan 1.0
-    * data that is always populated; the legacy vkGetVersionStringsMVK
-    * entry point is no longer vended through the Vulkan loader, and the
-    * VK_KHR_driver_properties driverInfo string is not reliably filled
-    * for a standalone query. */
-   if (!moltenvk_version_str[0] && vk->context.gpu)
+    * way, so decode it identically here. Other drivers encode it their
+    * own way: a device reporting another driverID gets no version. The
+    * legacy vkGetVersionStringsMVK entry point is no longer vended
+    * through the Vulkan loader, and the VK_KHR_driver_properties
+    * driverInfo string is not reliably filled for a standalone query. */
+   moltenvk_version_str[0] = '\0';
+   if (vk->context.gpu)
    {
       VkPhysicalDeviceProperties props;
       unsigned dv, major, minor, patch;
       vkGetPhysicalDeviceProperties(vk->context.gpu, &props);
-      dv    = (unsigned)props.driverVersion;
-      major = dv / 10000;
-      minor = (dv % 10000) / 100;
-      patch = dv % 100;
-      snprintf(moltenvk_version_str, sizeof(moltenvk_version_str),
-            "%u.%u.%u", major, minor, patch);
-      RARCH_LOG("[Vulkan] MoltenVK version: %s.\n", moltenvk_version_str);
+      if (!vulkan_gpu_not_moltenvk(vk, props.apiVersion))
+      {
+         dv    = (unsigned)props.driverVersion;
+         major = dv / 10000;
+         minor = (dv % 10000) / 100;
+         patch = dv % 100;
+         snprintf(moltenvk_version_str, sizeof(moltenvk_version_str),
+               "%u.%u.%u", major, minor, patch);
+         RARCH_LOG("[Vulkan] MoltenVK version: %s.\n", moltenvk_version_str);
+      }
    }
 #endif
 
@@ -893,6 +1220,28 @@ static const char *vulkan_optional_device_extensions[] = {
     * older NVIDIA Linux and pre-25.1 Mesa) the metadata call is skipped and
     * HDR still works via the colour space alone. */
    , "VK_EXT_hdr_metadata"
+#endif
+#ifdef HAVE_VAAPI
+   , "VK_KHR_external_memory_fd"
+   , "VK_EXT_external_memory_dma_buf"
+   , "VK_EXT_image_drm_format_modifier"
+   , "VK_EXT_queue_family_foreign"
+   , "VK_KHR_image_format_list"
+#endif
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   , "VK_ANDROID_external_memory_android_hardware_buffer"
+   , "VK_EXT_queue_family_foreign"
+   , "VK_KHR_external_semaphore_fd"
+   , "VK_KHR_external_memory"
+   , "VK_KHR_external_semaphore"
+   , "VK_KHR_sampler_ycbcr_conversion"
+   , "VK_KHR_bind_memory2"
+   , "VK_KHR_maintenance1"
+   , "VK_KHR_get_memory_requirements2"
+   , "VK_KHR_dedicated_allocation"
+   , "VK_KHR_maintenance6"
 #endif
 #if defined(_WIN32) && !defined(__WINRT__)
    , "VK_KHR_external_memory"
@@ -975,10 +1324,11 @@ static bool vulkan_video_probe(gfx_ctx_vulkan_data_t *vk,
          || !(out->codecs = vulkan_video_supported_codecs(props, nprops)))
       goto end;
 
-   sync2.sType            =
+   sync2.sType        =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
-   memset(&vp9, 0, sizeof(vp9));
-   vp9.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
+   vp9.sType          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
+   vp9.pNext          = NULL;
+   vp9.videoDecodeVP9 = VK_FALSE;
    out->codecs &= allowed;
 #ifndef HAVE_RAV1
    out->codecs &= ~VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
@@ -1079,12 +1429,32 @@ static void vulkan_dxgi_pacing_deinit(gfx_ctx_vulkan_data_t *vk);
 static void vulkan_low_latency_marker(gfx_ctx_vulkan_data_t *vk,
       uint64_t frame_id, unsigned marker);
 
-static unsigned vulkan_optional_device_count(const gfx_ctx_vulkan_data_t *vk)
+static unsigned vulkan_optional_device_count(
+      const gfx_ctx_vulkan_data_t *vk, bool own_device)
 {
    unsigned count = ARRAY_SIZE(vulkan_optional_device_extensions);
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   if (!own_device)
+      while (count && vulkan_android_device_extension(
+                        vulkan_optional_device_extensions[count - 1]))
+         count--;
+#elif defined(HAVE_VAAPI)
+   if (!own_device || vk->context.xr)
+      while (count && vulkan_prime_device_extension(
+                        vulkan_optional_device_extensions[count - 1]))
+         count--;
+#else
+   (void)own_device;
+#endif
 #if defined(_WIN32) && !defined(__WINRT__)
+#if !defined(HAVE_RAV1) || (!defined(HAVE_D3D11) && !defined(HAVE_D3D12))
    if (!vk->context.swapchain_settings.dxgi_present)
       count -= 6;
+#else
+   (void)vk;
+#endif
 #else
    (void)vk;
 #endif
@@ -1093,19 +1463,65 @@ static unsigned vulkan_optional_device_count(const gfx_ctx_vulkan_data_t *vk)
 
 /* vkCreateDevice, or the runtime's, which adds what it needs. A device
  * the runtime refuses drops the headset, not the device. */
-static VkResult vulkan_context_create_device(gfx_ctx_vulkan_data_t *vk,
-      VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
-      VkDevice *device)
+/* The temporal upscaler's device extensions, the ones @gpu has, when
+ * the setting is on: a device made without them cannot run it */
+#ifdef HAVE_TEMPORAL_UPSCALER
+#define VULKAN_UPSCALER_EXTS VULKAN_UPSCALER_MAX_EXTS
+static enum video_temporal_upscaler vulkan_upscaler_kind(char *dir, size_t len)
 {
-   VkDeviceCreateInfo local = *info;
+   enum video_temporal_upscaler kind = video_upscaler_wanted()
+      ? (enum video_temporal_upscaler)config_get_ptr()->uints.video_temporal_upscaler
+      : VIDEO_TEMPORAL_UPSCALER_OFF;
+   video_upscaler_dir(kind, dir, len);
+   return kind;
+}
+
+static unsigned vulkan_upscaler_device_exts(gfx_ctx_vulkan_data_t *vk,
+      VkPhysicalDevice gpu, const char **list, unsigned count, unsigned cap)
+{
+   char dir[DIR_MAX_LENGTH];
+   enum video_temporal_upscaler kind = vulkan_upscaler_kind(dir, sizeof(dir));
+   if (!kind)
+      return count;
+   return vulkan_upscaler_device_extensions(kind, dir, gpu,
+         vulkan_symbol_wrapper_instance_proc_addr(), vk->context.instance,
+         list, count, cap);
+}
+
+/* The features the upscaler's library needs, chained ahead of a
+ * device's @pnext */
+static const void *vulkan_upscaler_features(gfx_ctx_vulkan_data_t *vk,
+      VkPhysicalDevice gpu, const void *pnext)
+{
+   char dir[DIR_MAX_LENGTH];
+   enum video_temporal_upscaler kind = vulkan_upscaler_kind(dir, sizeof(dir));
+   if (!kind)
+      return pnext;
+   return vulkan_upscaler_device_features(kind, dir, gpu,
+         vulkan_symbol_wrapper_instance_proc_addr(), vk->context.instance,
+         pnext);
+}
+#else
+#define VULKAN_UPSCALER_EXTS 0
+#define vulkan_upscaler_device_exts(vk, gpu, list, count, cap) (count)
+#define vulkan_upscaler_features(vk, gpu, pnext) (pnext)
+#endif
+
+static VkResult vulkan_context_create_device_plain(gfx_ctx_vulkan_data_t *vk,
+      VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
+      const VkAllocationCallbacks *allocator, VkDevice *device)
+{
+   unsigned i;
+   const VkBaseInStructure *chain;
    VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unified;
    VkPhysicalDeviceFeatures2 features;
-   const VkBaseInStructure *chain;
    PFN_vkGetPhysicalDeviceFeatures2 get;
-   unsigned i;
-   bool enabled = false;
-   memset(&unified, 0, sizeof(unified));
+   VkDeviceCreateInfo local         = *info;
+   bool enabled                     = false;
    unified.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR;
+   unified.pNext                    = NULL;
+   unified.unifiedImageLayouts      = VK_FALSE;
+   unified.unifiedImageLayoutsVideo = VK_FALSE;
    for (chain = (const VkBaseInStructure*)info->pNext; chain; chain = chain->pNext)
       if (chain->sType == unified.sType)
       {
@@ -1122,18 +1538,21 @@ static VkResult vulkan_context_create_device(gfx_ctx_vulkan_data_t *vk,
             memset(&features, 0, sizeof(features));
             features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             features.pNext = &unified;
-            if (get) get(gpu, &features);
+            if (get)
+               get(gpu, &features);
             if (unified.unifiedImageLayoutsVideo)
             {
                unified.pNext = (void*)local.pNext;
-               local.pNext = &unified;
-               enabled = true;
+               local.pNext   = &unified;
+               enabled       = true;
             }
             break;
          }
+   local.pNext = vulkan_upscaler_features(vk, gpu, local.pNext);
    info = &local;
    vk->context.flags &= ~VK_CTX_FLAG_VIDEO_GENERAL;
-   if (enabled) vk->context.flags |= VK_CTX_FLAG_VIDEO_GENERAL;
+   if (enabled)
+      vk->context.flags |= VK_CTX_FLAG_VIDEO_GENERAL;
 #ifdef HAVE_OPENXR
    if (vk->context.xr && vulkan_openxr_uses_enable2(vk->context.xr))
    {
@@ -1145,7 +1564,114 @@ static VkResult vulkan_context_create_device(gfx_ctx_vulkan_data_t *vk,
       vk->context.xr = NULL;
    }
 #endif
-   return vkCreateDevice(gpu, info, NULL, device);
+#ifdef VULKAN_SESSION_CACHE
+   if (config_get_ptr()->uints.video_temporal_upscaler != VIDEO_TEMPORAL_UPSCALER_DLSS
+         || !video_upscaler_wanted())
+      return vkCreateDevice(gpu, info, allocator, device);
+   {
+      vulkan_session_key_t key = vulkan_session_device_key(gpu, info);
+      VkResult res;
+      if (key.unsupported_type)
+         RARCH_DBG("[Vulkan] DLSS session cache: unrecognized device feature %u.\n",
+               (unsigned)key.unsupported_type);
+      if (!allocator && vk->context.instance == kept_dlss_borrowed_instance)
+      {
+         if (vulkan_session_key_equal(kept_dlss_session.session_device_key, &key))
+         {
+            *device = kept_dlss_session.device;
+            kept_dlss_session.device = VK_NULL_HANDLE;
+            vk->context.session_device_key = kept_dlss_session.session_device_key;
+            vk->context.upscaler_device_owner = kept_dlss_session.upscaler_device_owner;
+            kept_dlss_session.upscaler_device_owner = NULL;
+            vk->context.session_upscaler = kept_dlss_session.session_upscaler;
+            vk->context.session_upscaler_dir = kept_dlss_session.session_upscaler_dir;
+            kept_dlss_session.session_device_key = NULL;
+            kept_dlss_session.session_upscaler = NULL;
+            kept_dlss_session.session_upscaler_dir = NULL;
+            kept_dlss_borrowed_instance = VK_NULL_HANDLE;
+            vulkan_session_key_free(&key);
+            RARCH_LOG("[Vulkan] Reusing DLSS device and NGX session.\n");
+            return VK_SUCCESS;
+         }
+      }
+      res = vkCreateDevice(gpu, info, allocator, device);
+      if (kept_dlss_session.device
+            && (res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+               || res == VK_ERROR_OUT_OF_HOST_MEMORY))
+      {
+         vulkan_session_discard();
+         res = vkCreateDevice(gpu, info, allocator, device);
+      }
+      if (res == VK_SUCCESS && !allocator)
+         vulkan_session_key_store(&vk->context.session_device_key, &key);
+      vulkan_session_key_free(&key);
+      return res;
+   }
+#else
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(ANDROID)
+   {
+      VkResult res = vkCreateDevice(gpu, info, allocator, device);
+      vulkan_custom_driver_result(res);
+      return res;
+   }
+#else
+   return vkCreateDevice(gpu, info, allocator, device);
+#endif
+#endif
+}
+
+static VkResult vulkan_context_create_device(gfx_ctx_vulkan_data_t *vk,
+      VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
+      const VkAllocationCallbacks *allocator, VkDevice *device)
+{
+   vk->context.recording_device = false;
+   vk->context.recording_storage_images = false;
+   vk->context.recording_hevc = false;
+#if defined(HAVE_THREADS) && defined(HAVE_RMP4) && defined(HAVE_RAC3) \
+      && !defined(ANDROID) && !defined(__ANDROID__) \
+      && (defined(__linux__) || (defined(_WIN32) && !defined(__WINRT__) && !defined(_XBOX)))
+   if (vk->context.properties2_instance == vk->context.instance
+#ifdef HAVE_OPENXR
+         && !vk->context.xr
+#endif
+      )
+   {
+      PFN_vkGetInstanceProcAddr proc = vulkan_symbol_wrapper_instance_proc_addr();
+      vulkan_encode_device_ops_t ops;
+      vulkan_encode_device_plan_t *plan;
+      uint32_t version = vk->context.instance_api_version;
+      VkResult result;
+      if (!proc)
+         return vulkan_context_create_device_plain(vk, gpu, info, allocator, device);
+      if (version > vk->context.gpu_properties.apiVersion)
+         version = vk->context.gpu_properties.apiVersion;
+      ops.features = (PFN_vkGetPhysicalDeviceFeatures2)proc(vk->context.instance,
+            "vkGetPhysicalDeviceFeatures2");
+      ops.families = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)proc(vk->context.instance,
+            "vkGetPhysicalDeviceQueueFamilyProperties2");
+      ops.extensions = vkEnumerateDeviceExtensionProperties;
+      plan = vulkan_encode_device_plan_new(gpu, version,
+            vk->context.graphics_queue_index, info, &ops);
+      if (plan)
+      {
+         result = vulkan_context_create_device_plain(vk, gpu,
+               vulkan_encode_device_plan_info(plan), allocator, device);
+         if (result == VK_SUCCESS)
+         {
+            vulkan_encode_device_plan_queue(plan, &vk->context.recording_family,
+                  &vk->context.recording_queue_index, &vk->context.recording_storage_images);
+            vk->context.recording_device = true;
+            vk->context.recording_hevc = vulkan_encode_device_plan_hevc(plan);
+            vk->context.flags |= VK_CTX_FLAG_TIMELINE_SEMAPHORE;
+         }
+         vulkan_encode_device_plan_free(plan);
+         if (result == VK_SUCCESS)
+            return result;
+         *device = VK_NULL_HANDLE;
+      }
+   }
+#endif
+   return vulkan_context_create_device_plain(vk, gpu, info, allocator, device);
 }
 
 #ifdef HAVE_OPENXR
@@ -1199,11 +1725,13 @@ static VkDevice vulkan_context_create_device_wrapper(
    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR ll_timeline;
    VkPhysicalDeviceAntiLagFeaturesAMD anti_lag_features;
    bool timeline_named            = false;
-   const char **device_extensions = (const char **)malloc(
-         (info.enabledExtensionCount +
+   unsigned device_extensions_cap = info.enabledExtensionCount +
                ARRAY_SIZE(vulkan_device_extensions) +
                ARRAY_SIZE(vulkan_optional_device_extensions) +
-               ARRAY_SIZE(vulkan_video_device_extensions)) * sizeof(const char *));
+               ARRAY_SIZE(vulkan_video_device_extensions) +
+               VULKAN_UPSCALER_EXTS;
+   const char **device_extensions = (const char **)malloc(
+         device_extensions_cap * sizeof(const char *));
 
    memcpy((void*)device_extensions, info.ppEnabledExtensionNames, info.enabledExtensionCount * sizeof(const char *));
    info.ppEnabledExtensionNames = device_extensions;
@@ -1212,7 +1740,7 @@ static VkDevice vulkan_context_create_device_wrapper(
          device_extensions, &info.enabledExtensionCount,
          vulkan_device_extensions, ARRAY_SIZE(vulkan_device_extensions),
          vulkan_optional_device_extensions,
-         vulkan_optional_device_count(vk))))
+         vulkan_optional_device_count(vk, false))))
    {
       RARCH_ERR("[Vulkan] Could not find required device extensions.\n");
       free((void*)device_extensions);
@@ -1221,6 +1749,8 @@ static VkDevice vulkan_context_create_device_wrapper(
 
    vk->context.gpu = gpu;
    vkGetPhysicalDeviceProperties(gpu, &vk->context.gpu_properties);
+   info.enabledExtensionCount = vulkan_upscaler_device_exts(vk, gpu,
+         device_extensions, info.enabledExtensionCount, device_extensions_cap);
    vulkan_low_latency_note_exts(vk, device_extensions,
          info.enabledExtensionCount);
    /* Reserve video queues without sharing the core's graphics queue. */
@@ -1327,7 +1857,7 @@ static VkDevice vulkan_context_create_device_wrapper(
          vinfo.pQueueCreateInfos = qi;
          vinfo.queueCreateInfoCount = nq;
          vinfo.enabledExtensionCount = next;
-         if (video.lanes && vulkan_context_create_device(vk, gpu, &vinfo, &device) == VK_SUCCESS)
+         if (video.lanes && vulkan_context_create_device(vk, gpu, &vinfo, NULL, &device) == VK_SUCCESS)
          {
             vk->context.video_decode_family = video.decode_family;
             vk->context.video_xfer_family = video.xfer_family;
@@ -1374,7 +1904,7 @@ static VkDevice vulkan_context_create_device_wrapper(
       }
    }
    info.pNext = vulkan_anti_lag_chain(vk, gpu, &anti_lag_features, info.pNext);
-   if ((res = vulkan_context_create_device(vk, gpu, &info, &device)) != VK_SUCCESS)
+   if ((res = vulkan_context_create_device(vk, gpu, &info, NULL, &device)) != VK_SUCCESS)
    {
       RARCH_ERR("[Vulkan] Failed to create device (%d).\n", res);
       device = VK_NULL_HANDLE;
@@ -1384,13 +1914,115 @@ static VkDevice vulkan_context_create_device_wrapper(
    return device;
 }
 
+/* A v1 core makes the device from RetroArch's required list but may
+ * leave it out, so its vkCreateDevice is ours and adds what is missing */
+static struct
+{
+   gfx_ctx_vulkan_data_t *vk;
+   const char **required;
+   uint32_t num_required;
+   char added[512];
+   bool ran;
+} vulkan_v1_device;
+
+static VKAPI_ATTR VkResult VKAPI_CALL vulkan_v1_create_device(
+      VkPhysicalDevice gpu, const VkDeviceCreateInfo *create_info,
+      const VkAllocationCallbacks *allocator, VkDevice *device)
+{
+   VkResult res;
+   uint32_t i, j;
+   uint32_t num_props             = 0;
+   VkExtensionProperties *props   = NULL;
+   VkDeviceCreateInfo info        = *create_info;
+   const char **exts              = NULL;
+
+   /* Called again after create_device returned */
+   if (!vulkan_v1_device.vk)
+      return vkCreateDevice(gpu, create_info, allocator, device);
+   if (!(exts = (const char**)malloc(
+         (info.enabledExtensionCount + vulkan_v1_device.num_required)
+         * sizeof(const char*))))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (info.enabledExtensionCount)
+      memcpy((void*)exts, info.ppEnabledExtensionNames,
+            info.enabledExtensionCount * sizeof(const char*));
+   /* The core may have picked another GPU than the list was made for */
+   if (     vkEnumerateDeviceExtensionProperties(gpu, NULL, &num_props,
+               NULL) == VK_SUCCESS
+         && num_props
+         && (props = (VkExtensionProperties*)malloc(
+               num_props * sizeof(*props)))
+         && vkEnumerateDeviceExtensionProperties(gpu, NULL, &num_props,
+               props) != VK_SUCCESS)
+      num_props = 0;
+
+   vulkan_v1_device.ran      = true;
+   vulkan_v1_device.added[0] = '\0';
+   for (i = 0; i < vulkan_v1_device.num_required; i++)
+   {
+      const char *name = vulkan_v1_device.required[i];
+      for (j = 0; j < info.enabledExtensionCount; j++)
+         if (!strcmp(exts[j], name))
+            break;
+      if (j < info.enabledExtensionCount)
+         continue;
+      if (!props || !vulkan_find_extensions(&name, 1, props, num_props))
+         continue;
+      exts[info.enabledExtensionCount++] = name;
+      if (vulkan_v1_device.added[0])
+         strlcat(vulkan_v1_device.added, ", ",
+               sizeof(vulkan_v1_device.added));
+      strlcat(vulkan_v1_device.added, name, sizeof(vulkan_v1_device.added));
+   }
+   free(props);
+
+   info.ppEnabledExtensionNames = exts;
+   /* The upscaler's features and the runtime's vkCreateDevice too */
+   res = vulkan_context_create_device(vulkan_v1_device.vk, gpu, &info,
+         allocator, device);
+   free((void*)exts);
+   return res;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vulkan_v1_get_instance_proc_addr(
+      VkInstance instance, const char *name)
+{
+   if (!strcmp(name, "vkCreateDevice"))
+      return (PFN_vkVoidFunction)vulkan_v1_create_device;
+   /* A loader that resolves the rest through this must not miss it */
+   if (!strcmp(name, "vkGetInstanceProcAddr"))
+      return (PFN_vkVoidFunction)vulkan_v1_get_instance_proc_addr;
+   return vulkan_symbol_wrapper_instance_proc_addr()(instance, name);
+}
+
+#ifdef HAVE_VAAPI
+static VkResult vulkan_prime_create_device(void *user, VkPhysicalDevice gpu,
+      const VkDeviceCreateInfo *info, VkDevice *device)
+{
+   return vulkan_context_create_device(
+         (gfx_ctx_vulkan_data_t*)user, gpu, info, NULL, device);
+}
+#endif
+
+static VkResult vulkan_context_create_own_device(gfx_ctx_vulkan_data_t *vk,
+      VkPhysicalDevice gpu, const VkDeviceCreateInfo *info, VkDevice *device)
+{
+#ifdef HAVE_VAAPI
+   return vulkan_prime_device_create(vk, gpu, info, device,
+         &vk->context.prime_import_device, vulkan_prime_create_device);
+#else
+   return vulkan_context_create_device(vk, gpu, info, NULL, device);
+#endif
+}
+
 static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 {
    uint32_t queue_count;
    unsigned i;
    const char *enabled_device_extensions[ARRAY_SIZE(vulkan_device_extensions)
       + ARRAY_SIZE(vulkan_optional_device_extensions)
-      + ARRAY_SIZE(vulkan_video_device_extensions)];
+      + ARRAY_SIZE(vulkan_video_device_extensions)
+      + VULKAN_UPSCALER_EXTS];
    VkDeviceCreateInfo device_info;
    VkDeviceQueueCreateInfo queue_info;
    static const float one                  = 1.0f;
@@ -1402,6 +2034,11 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 #endif
    video_driver_state_t *video_st          = video_state_get_ptr();
 
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   vulkan_android_device_plan_t android_plan;
+#endif
    VkPhysicalDeviceFeatures features       = { false };
    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timeline;
    VkPhysicalDeviceAntiLagFeaturesAMD anti_lag_features;
@@ -1412,6 +2049,14 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
                                     *iface = (struct retro_hw_render_context_negotiation_interface_vulkan*)
                                     video_st->hw_render_context_negotiation;
 
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   memset(&android_plan, 0, sizeof(android_plan));
+   vk->context.flags &= ~VK_CTX_FLAG_ANDROID_IMAGES;
+   vk->context.android_sampler_descriptors = 0;
+   vk->context.android_legacy_descriptor_budget = false;
+#endif
    queue_info.sType                        = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
    queue_info.pNext                        = NULL;
    queue_info.flags                        = 0;
@@ -1448,11 +2093,38 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 
    /* Set below for a device made here; a core's has none of ours */
    vk->context.flags &= ~VK_CTX_FLAG_TIMELINE_SEMAPHORE;
+#ifdef HAVE_VAAPI
+   vk->context.prime_import_device = false;
+#endif
    vk->context.video_lanes         = 0;
    vk->context.video_codec_operations = 0;
    vk->context.video_decode_family = 0;
    vk->context.video_xfer_family   = 0;
    vk->context.video_xfer_first    = 0;
+   vk->context.recording_device = false;
+   vk->context.recording_storage_images = false;
+   vk->context.recording_hevc = false;
+   vk->context.recording_family = 0;
+   vk->context.recording_queue_index = 0;
+
+#ifdef __SWITCH2__
+   /* Keep the NWindow surface, but negotiate a new core's device. */
+   if (cached_device_vk && iface && iface->create_device
+         && !video_st->hw_render.cache_context)
+   {
+      vk->context.device = cached_device_vk;
+      sw2_kept_release(vk, false);
+
+      if (cached_destroy_device_vk)
+         cached_destroy_device_vk();
+
+      cached_destroy_device_vk = NULL;
+      vkDestroyDevice(cached_device_vk, NULL);
+      cached_device_vk = VK_NULL_HANDLE;
+      cached_gpu_vk = VK_NULL_HANDLE;
+      vk->context.device = VK_NULL_HANDLE;
+   }
+#endif
 
    if (!vulkan_context_init_gpu(vk))
       return false;
@@ -1500,27 +2172,51 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
       }
       else
       {
-#ifdef HAVE_OPENXR
          const char *dev_exts[ARRAY_SIZE(vulkan_device_extensions)
-            + VULKAN_OPENXR_MAX_EXTS];
+            + VULKAN_UPSCALER_EXTS
+#ifdef HAVE_OPENXR
+            + VULKAN_OPENXR_MAX_EXTS
+#endif
+            ];
          uint32_t num_dev_exts = 0;
+#ifdef HAVE_OPENXR
          vulkan_context_openxr_device_exts(vk, dev_exts, &num_dev_exts,
                ARRAY_SIZE(dev_exts));
+#else
+         for (i = 0; i < ARRAY_SIZE(vulkan_device_extensions); i++)
+            dev_exts[num_dev_exts++] = vulkan_device_extensions[i];
 #endif
+         /* A core making the device itself (v1) gets them as required:
+          * only those the GPU has are listed */
+         if (vk->context.gpu != VK_NULL_HANDLE)
+            num_dev_exts = vulkan_upscaler_device_exts(vk, vk->context.gpu,
+                  dev_exts, num_dev_exts, ARRAY_SIZE(dev_exts));
+         vulkan_v1_device.vk           = vk;
+         vulkan_v1_device.required     = dev_exts;
+         vulkan_v1_device.num_required = num_dev_exts;
          ret = iface->create_device(&context, vk->context.instance,
                vk->context.gpu,
                vk->vk_surface,
-               vulkan_symbol_wrapper_instance_proc_addr(),
-#ifdef HAVE_OPENXR
+               vulkan_v1_get_instance_proc_addr,
                dev_exts,
                num_dev_exts,
-#else
-               vulkan_device_extensions,
-               ARRAY_SIZE(vulkan_device_extensions),
-#endif
                NULL,
                0,
                &features);
+         if (ret && vulkan_v1_device.added[0])
+            RARCH_WARN("[Vulkan] The core's create_device left out required device extensions: %s; added them.\n",
+                  vulkan_v1_device.added);
+#ifdef HAVE_OPENXR
+         /* The device may lack the runtime's extensions, or under
+          * enable2 not be the runtime's */
+         else if (ret && !vulkan_v1_device.ran && vk->context.xr)
+         {
+            RARCH_WARN("[OpenXR] The core made its Vulkan device without the vkCreateDevice it was given; headset output is off for this core.\n");
+            vulkan_openxr_drop(vk->context.xr);
+            vk->context.xr = NULL;
+         }
+#endif
+         memset(&vulkan_v1_device, 0, sizeof(vulkan_v1_device));
       }
 
       if (ret)
@@ -1561,6 +2257,19 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
 
    vkGetPhysicalDeviceProperties(vk->context.gpu,
          &vk->context.gpu_properties);
+#ifdef HAVE_VAAPI
+   memset(&vk->context.drm_identity, 0, sizeof(vk->context.drm_identity));
+   if (vk->context.properties2_instance == vk->context.instance)
+   {
+      PFN_vkGetInstanceProcAddr proc = vulkan_symbol_wrapper_instance_proc_addr();
+      const char *name = vulkan_drm_properties_command(
+            vk->context.instance_api_version, vk->context.instance_properties2);
+      if (proc && name)
+         vulkan_drm_identity_query(&vk->context.drm_identity, vk->context.gpu,
+               vkEnumerateDeviceExtensionProperties,
+               (PFN_vkGetPhysicalDeviceProperties2)proc(vk->context.instance, name));
+   }
+#endif
    vkGetPhysicalDeviceMemoryProperties(vk->context.gpu,
          &vk->context.memory_properties);
 
@@ -1672,11 +2381,15 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
               enabled_device_extensions, &enabled_device_extension_count,
               vulkan_device_extensions, ARRAY_SIZE(vulkan_device_extensions),
               vulkan_optional_device_extensions,
-         vulkan_optional_device_count(vk))))
+         vulkan_optional_device_count(vk, true))))
       {
           RARCH_ERR("[Vulkan] Could not find required device extensions.\n");
           return false;
       }
+      enabled_device_extension_count = vulkan_upscaler_device_exts(vk,
+            vk->context.gpu, enabled_device_extensions,
+            enabled_device_extension_count,
+            ARRAY_SIZE(enabled_device_extensions));
 
       vk->fse_supported = false;
       for (i = 0; i < enabled_device_extension_count; i++)
@@ -1751,6 +2464,36 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
          device_info.pNext  = &timeline;
          vk->context.flags |= VK_CTX_FLAG_TIMELINE_SEMAPHORE;
       }
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+      {
+         PFN_vkGetInstanceProcAddr proc = vulkan_symbol_wrapper_instance_proc_addr();
+         uint32_t version = VK_API_VERSION_1_0;
+         if (vkEnumerateInstanceVersion)
+            vkEnumerateInstanceVersion(&version);
+         if (version > vk->context.gpu_properties.apiVersion)
+            version = vk->context.gpu_properties.apiVersion;
+         if (version > VK_API_VERSION_1_1)
+            version = VK_API_VERSION_1_1;
+         if (proc && vulkan_android_device_plan_query(vk->context.gpu, version,
+                  enabled_device_extensions, enabled_device_extension_count,
+                  (PFN_vkGetPhysicalDeviceFeatures2)proc(vk->context.instance,
+                        "vkGetPhysicalDeviceFeatures2"),
+                  (PFN_vkGetPhysicalDeviceExternalSemaphoreProperties)proc(
+                        vk->context.instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"),
+                  (PFN_vkGetPhysicalDeviceProperties2)proc(vk->context.instance,
+                        "vkGetPhysicalDeviceProperties2"), &android_plan))
+            device_info.pNext = vulkan_android_device_plan_chain(
+                  &android_plan, device_info.pNext);
+      }
+#endif
+#ifdef HAVE_VAAPI
+      vk->context.prime_import_device = vulkan_prime_device_filter(
+            vk->context.gpu_properties.apiVersion, vk->context.instance_api_version,
+            true, vk->context.drm_identity.valid && !vk->context.xr,
+            enabled_device_extensions, &enabled_device_extension_count);
+#endif
       device_info.pNext = vulkan_anti_lag_chain(vk, vk->context.gpu,
             &anti_lag_features, device_info.pNext);
 
@@ -1764,6 +2507,12 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
       {
          vk->context.device = cached_device_vk;
          cached_device_vk   = NULL;
+#ifdef HAVE_TEMPORAL_UPSCALER
+         vulkan_session_move(&vk->context, &cached_upscaler_session);
+#endif
+#ifdef HAVE_VAAPI
+         vk->context.prime_import_device = cached_prime_import_vk;
+#endif
          if (cached_timeline_vk)
             vk->context.flags |=  VK_CTX_FLAG_TIMELINE_SEMAPHORE;
          else
@@ -1773,8 +2522,21 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
          vk->context.video_xfer_first    = cached_video_vk[2];
          vk->context.video_lanes         = cached_video_vk[3];
          vk->context.video_codec_operations = cached_video_vk[4];
+         vk->context.recording_device = cached_recording_vk[0] != 0;
+         vk->context.recording_family = cached_recording_vk[1];
+         vk->context.recording_queue_index = cached_recording_vk[2];
+         vk->context.recording_storage_images = cached_recording_vk[3] != 0;
+         vk->context.recording_hevc = cached_recording_vk[4] != 0;
          if (cached_video_vk[5]) vk->context.flags |= VK_CTX_FLAG_VIDEO_GENERAL;
          else vk->context.flags &= ~VK_CTX_FLAG_VIDEO_GENERAL;
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+         if (cached_android_images_vk)
+            vk->context.flags |= VK_CTX_FLAG_ANDROID_IMAGES;
+         vk->context.android_sampler_descriptors = cached_android_descriptors_vk;
+         vk->context.android_legacy_descriptor_budget = cached_android_legacy_vk;
+#endif
          cached_gpu_vk      = VK_NULL_HANDLE;
 
          if (cached_destroy_device_vk)
@@ -1783,7 +2545,11 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
             cached_destroy_device_vk   = NULL;
          }
 
-         video_driver_cache_context_ack_set();
+#ifdef __SWITCH2__
+         /* Keeping the device does not preserve a new core's render state. */
+         if (video_st->hw_render.cache_context)
+#endif
+            video_driver_cache_context_ack_set();
          RARCH_LOG("[Vulkan] Using cached Vulkan context.\n");
       }
       else
@@ -1834,7 +2600,7 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
             vinfo.queueCreateInfoCount    = nq;
             vinfo.pQueueCreateInfos       = qi;
             vinfo.enabledExtensionCount   = next;
-            if (vulkan_context_create_device(vk, vk->context.gpu,
+            if (vulkan_context_create_own_device(vk, vk->context.gpu,
                      &vinfo, &dev) == VK_SUCCESS)
             {
                vk->context.video_decode_family = video.decode_family;
@@ -1853,21 +2619,63 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
             }
          }
          if (     dev == VK_NULL_HANDLE
-               && vulkan_context_create_device(vk, vk->context.gpu,
+               && vulkan_context_create_own_device(vk, vk->context.gpu,
                   &device_info, &dev) != VK_SUCCESS)
          {
-            RARCH_ERR("[Vulkan] Failed to create device.\n");
-            return false;
+            dev = VK_NULL_HANDLE;
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+            if (vulkan_android_device_plan_disable(&android_plan, &device_info.pNext,
+                     enabled_device_extensions, &enabled_device_extension_count))
+            {
+               device_info.enabledExtensionCount = enabled_device_extension_count;
+               if (vulkan_context_create_own_device(vk, vk->context.gpu,
+                        &device_info, &dev) != VK_SUCCESS)
+                  dev = VK_NULL_HANDLE;
+            }
+#endif
+            if (dev == VK_NULL_HANDLE)
+            {
+               RARCH_ERR("[Vulkan] Failed to create device.\n");
+               return false;
+            }
          }
          vk->context.device = dev;
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+         if (android_plan.supported)
+         {
+            vk->context.flags |= VK_CTX_FLAG_ANDROID_IMAGES;
+            vk->context.android_sampler_descriptors = android_plan.sampler_descriptors;
+            vk->context.android_legacy_descriptor_budget = android_plan.legacy_descriptor_budget;
+         }
+#endif
       }
    }
 
+#ifdef VULKAN_SESSION_CACHE
+   /* Keep NGX warm until a replacement DLSS session is initialized. */
+   if (kept_dlss_session.device
+         && (config_get_ptr()->uints.video_temporal_upscaler != VIDEO_TEMPORAL_UPSCALER_DLSS
+#ifdef HAVE_OPENXR
+             || vk->context.xr
+#endif
+            ))
+      vulkan_session_discard();
+#endif
    if (!vulkan_load_device_symbols(vk))
    {
       RARCH_ERR("[Vulkan] Failed to load device symbols.\n");
       return false;
    }
+
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   if (!vulkan_custom_driver_device((function_t)vkGetDeviceProcAddr(
+            vk->context.device, "vkQueueSubmit")))
+      return false;
+#endif
 
 #ifdef VK_USE_PLATFORM_WIN32_KHR
    /* Resolve the explicit acquire/release now the device exists. Only
@@ -1905,7 +2713,9 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
    }
 
 #ifdef HAVE_THREADS
-   vk->context.queue_lock = slock_new();
+   if (!queue_lock_vk)
+      queue_lock_vk = slock_new();
+   vk->context.queue_lock = queue_lock_vk;
    if (!vk->context.queue_lock)
    {
       RARCH_ERR("[Vulkan] Failed to create queue lock.\n");
@@ -1982,6 +2792,7 @@ bool vulkan_context_create_android_surface(gfx_ctx_vulkan_data_t *vk,
 #endif
 
 static const char *vulkan_optional_instance_extensions[] = {
+   "VK_KHR_get_physical_device_properties2",
 #ifdef __APPLE__
    VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
 #endif
@@ -1989,12 +2800,11 @@ static const char *vulkan_optional_instance_extensions[] = {
    "VK_KHR_get_surface_capabilities2",
 #endif
 #ifdef VULKAN_HDR_SWAPCHAIN
-   VULKAN_COLORSPACE_EXTENSION_NAME
+   VULKAN_COLORSPACE_EXTENSION_NAME,
 #endif
 #if defined(_WIN32) && !defined(__WINRT__)
-   , "VK_KHR_get_physical_device_properties2"
-   , "VK_KHR_external_memory_capabilities"
-   , "VK_KHR_external_semaphore_capabilities"
+   "VK_KHR_external_memory_capabilities",
+   "VK_KHR_external_semaphore_capabilities",
 #endif
 };
 
@@ -2004,7 +2814,7 @@ static unsigned vulkan_optional_instance_count(const gfx_ctx_vulkan_data_t *vk)
    unsigned count = ARRAY_SIZE(vulkan_optional_instance_extensions);
 #if defined(_WIN32) && !defined(__WINRT__)
    if (!vk->context.swapchain_settings.dxgi_present)
-      count -= 3;
+      count -= 2;
 #else
    (void)vk;
 #endif
@@ -2012,7 +2822,8 @@ static unsigned vulkan_optional_instance_count(const gfx_ctx_vulkan_data_t *vk)
 }
 
 /* vkCreateInstance, or the runtime's, which adds what it needs. An
- * instance the runtime refuses drops the headset. */
+ * instance the runtime refuses drops the headset; on a custom driver
+ * the init retries on the system one with it. */
 static VkResult vulkan_context_create_instance(gfx_ctx_vulkan_data_t *vk,
       const VkInstanceCreateInfo *info, VkInstance *instance)
 {
@@ -2023,11 +2834,59 @@ static VkResult vulkan_context_create_instance(gfx_ctx_vulkan_data_t *vk,
             vulkan_symbol_wrapper_instance_proc_addr(), info, instance);
       if (res == VK_SUCCESS)
          return res;
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+      /* Likely the custom driver's doing: the system one gets the headset. */
+      if (vulkan_custom_icd)
+      {
+         vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_XR_UNSUPPORTED);
+         return res;
+      }
+#endif
       vulkan_openxr_drop(vk->context.xr);
       vk->context.xr = NULL;
    }
 #endif
+#ifdef VULKAN_SESSION_CACHE
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   /* Only the system driver's sessions are kept. */
+   if (vulkan_custom_icd)
+   {
+      vulkan_session_discard();
+      return vkCreateInstance(info, NULL, instance);
+   }
+#endif
+   if (config_get_ptr()->uints.video_temporal_upscaler != VIDEO_TEMPORAL_UPSCALER_DLSS
+         || !video_upscaler_wanted())
+      return vkCreateInstance(info, NULL, instance);
+   {
+      vulkan_session_key_t key = vulkan_session_instance_key(info);
+      VkResult res;
+      if (video_upscaler_wanted()
+            && config_get_ptr()->uints.video_temporal_upscaler == VIDEO_TEMPORAL_UPSCALER_DLSS
+#ifdef HAVE_OPENXR
+            && !vk->context.xr
+#endif
+            && vulkan_session_key_equal(kept_dlss_session.session_instance_key, &key))
+      {
+         *instance = kept_dlss_session.instance;
+         kept_dlss_borrowed_instance = *instance;
+         kept_dlss_session.instance = VK_NULL_HANDLE;
+         vk->context.session_instance_key = kept_dlss_session.session_instance_key;
+         vk->context.upscaler_instance_owner = kept_dlss_session.upscaler_instance_owner;
+         kept_dlss_session.upscaler_instance_owner = NULL;
+         kept_dlss_session.session_instance_key = NULL;
+         vulkan_session_key_free(&key);
+         return VK_SUCCESS;
+      }
+      res = vkCreateInstance(info, NULL, instance);
+      if (res == VK_SUCCESS)
+         vulkan_session_key_store(&vk->context.session_instance_key, &key);
+      vulkan_session_key_free(&key);
+      return res;
+   }
+#else
    return vkCreateInstance(info, NULL, instance);
+#endif
 }
 
 static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkInstanceCreateInfo *create_info)
@@ -2040,10 +2899,16 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
    /* Room for VK_KHR_surface, WSI, SDL3, the debug extension and a headset runtime's. */
    const char *required_extensions[32];
    uint32_t required_extension_count = 0;
-   const char **instance_extensions = (const char**)malloc((info.enabledExtensionCount
+   unsigned instance_extensions_cap = info.enabledExtensionCount
                                                           + ARRAY_SIZE(required_extensions)
-                                                          + ARRAY_SIZE(vulkan_optional_instance_extensions)) * sizeof(const char *));
+                                                          + ARRAY_SIZE(vulkan_optional_instance_extensions)
+                                                          + VULKAN_UPSCALER_EXTS;
+   const char **instance_extensions = (const char**)malloc(instance_extensions_cap * sizeof(const char *));
    const char **instance_layers     = (const char**)malloc((info.enabledLayerCount     + 1)                * sizeof(const char *));
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   VkDirectDriverLoadingInfoLUNARG custom_icd;
+   VkDirectDriverLoadingListLUNARG custom_icds;
+#endif
 
    /* Both mallocs must have succeeded before the memcpy / field
     * assignments below dereference the buffers.  The 'end' label
@@ -2092,6 +2957,9 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
       case VULKAN_WSI_DISPLAY:
          required_extensions[required_extension_count++] = "VK_KHR_display";
          break;
+      case VULKAN_WSI_SWITCH:
+         required_extensions[required_extension_count++] = "VK_NN_vi_surface";
+         break;
       case VULKAN_WSI_MVK_MACOS:
       case VULKAN_WSI_MVK_IOS:
          required_extensions[required_extension_count++] = "VK_EXT_metal_surface";
@@ -2139,6 +3007,12 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
                ARRAY_SIZE(required_extensions), xr_exts[i]);
    }
 #endif
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   if (vulkan_custom_icd)
+      vulkan_append_ext(required_extensions, &required_extension_count,
+            ARRAY_SIZE(required_extensions),
+            VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
+#endif
 
    if (!(vulkan_find_instance_extensions(
             instance_extensions, &info.enabledExtensionCount,
@@ -2149,6 +3023,16 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
       RARCH_ERR("[Vulkan] Instance does not support required extensions.\n");
       goto end;
    }
+#ifdef HAVE_TEMPORAL_UPSCALER
+   {
+      char dir[DIR_MAX_LENGTH];
+      enum video_temporal_upscaler kind = vulkan_upscaler_kind(dir, sizeof(dir));
+      if (kind)
+         info.enabledExtensionCount = vulkan_upscaler_instance_extensions(
+               kind, dir, instance_extensions, info.enabledExtensionCount,
+               instance_extensions_cap);
+   }
+#endif
 
 #ifdef VULKAN_HDR_SWAPCHAIN
    /* Check if HDR colorspace extension was enabled */
@@ -2190,7 +3074,28 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
       }
    }
 
-   if ((res = vulkan_context_create_instance(vk, &info, &instance)) != VK_SUCCESS)
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+   /* Own, a core's and the runtime's instances all come through here. */
+   if (vulkan_custom_icd)
+   {
+      custom_icd.sType                  = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG;
+      custom_icd.pNext                  = NULL;
+      custom_icd.flags                  = 0;
+      custom_icd.pfnGetInstanceProcAddr = vulkan_custom_icd;
+      custom_icds.sType                 = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG;
+      custom_icds.pNext                 = info.pNext;
+      custom_icds.mode                  = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG;
+      custom_icds.driverCount           = 1;
+      custom_icds.pDrivers              = &custom_icd;
+      info.pNext                        = &custom_icds;
+   }
+#endif
+
+   res = vulkan_context_create_instance(vk, &info, &instance);
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(ANDROID)
+   vulkan_custom_driver_result(res);
+#endif
+   if (res != VK_SUCCESS)
    {
       RARCH_ERR("[Vulkan] Failed to create Vulkan instance (%d).\n", res);
       RARCH_ERR("[Vulkan] If VULKAN_DEBUG=1 is enabled, make sure Vulkan validation layers are installed.\n");
@@ -2199,6 +3104,18 @@ static VkInstance vulkan_context_create_instance_wrapper(void *opaque, const VkI
       instance = VK_NULL_HANDLE;
       goto end;
    }
+
+   vk->context.properties2_instance = instance;
+   vk->context.instance_api_version = info.pApplicationInfo
+         && info.pApplicationInfo->apiVersion
+         ? info.pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+#ifdef HAVE_VAAPI
+   vk->context.instance_properties2 = false;
+   for (i = 0; i < info.enabledExtensionCount; i++)
+      if (string_is_equal(info.ppEnabledExtensionNames[i],
+               VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+         vk->context.instance_properties2 = true;
+#endif
 
 end:
    free((void*)instance_extensions);
@@ -2431,16 +3348,18 @@ end:
  * work that references the swapchain images from this side. This is
  * what a swapchain teardown or rebuild has to outlive; the rest of the
  * device's work is a hardware core's, has nothing to do with the
- * swapchain, and is not drained for it. Needs no queue lock. */
-static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
+ * swapchain, and is not drained for it. Takes the queue lock itself,
+ * for the empty submission below. */
+static VkResult vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
 {
    VkFence fences[VULKAN_MAX_SWAPCHAIN_IMAGES + 1];
    unsigned count     = 0;
    bool reset_present = false;
+   VkResult res       = VK_SUCCESS;
    unsigned i;
 
    if (vk->context.device == VK_NULL_HANDLE)
-      return;
+      return VK_SUCCESS;
    for (i = 0; i < VULKAN_MAX_SWAPCHAIN_IMAGES; i++)
    {
       if (     vk->context.swapchain_fences_signalled[i]
@@ -2476,11 +3395,10 @@ static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
 
       if (present_fence != VK_NULL_HANDLE)
       {
-         VkResult res;
 #ifdef HAVE_THREADS
          slock_lock(vk->context.queue_lock);
 #endif
-         res = vkQueueSubmit(vk->context.queue, 0, NULL, present_fence);
+         res = vulkan_queue_signal_fence(vk->context.queue, present_fence);
 #ifdef HAVE_THREADS
          slock_unlock(vk->context.queue_lock);
 #endif
@@ -2494,16 +3412,43 @@ static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
    }
 
    if (count)
-      vkWaitForFences(vk->context.device, count, fences, VK_TRUE,
+      res = vkWaitForFences(vk->context.device, count, fences, VK_TRUE,
             UINT64_MAX);
    if (reset_present)
       vkResetFences(vk->context.device, 1, &vk->context.present_fence);
+   return res;
 }
+
+#ifdef __SWITCH2__
+/* Destroys what a teardown kept for the next context on this device
+ * (the swapchain) and on this instance (the surface, when asked). */
+static void sw2_kept_release(gfx_ctx_vulkan_data_t *vk, bool surface)
+{
+   if (     sw2_kept_swapchain != VK_NULL_HANDLE
+         && sw2_kept_device    == vk->context.device)
+   {
+      vkDestroySwapchainKHR(sw2_kept_device, sw2_kept_swapchain, NULL);
+      sw2_kept_swapchain = VK_NULL_HANDLE;
+      sw2_kept_device    = VK_NULL_HANDLE;
+   }
+   if (     surface
+         && sw2_kept_surface  != VK_NULL_HANDLE
+         && sw2_kept_instance == vk->context.instance)
+   {
+      vkDestroySurfaceKHR(sw2_kept_instance, sw2_kept_surface, NULL);
+      sw2_kept_surface  = VK_NULL_HANDLE;
+      sw2_kept_instance = VK_NULL_HANDLE;
+   }
+}
+#endif
 
 static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
 {
    unsigned i;
    unsigned j;
+
+   vk->context.flags &= ~(VK_CTX_FLAG_DEFERRED_PRESENT
+         | VK_CTX_FLAG_FRAME_SLOT_PENDING);
 
 #ifdef VK_USE_PLATFORM_WIN32_KHR
    /* Exclusive mode is bound to the swapchain; release it first. */
@@ -2528,10 +3473,18 @@ static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
    if (vk->swapchain != VK_NULL_HANDLE)
    {
       /* Our frames are the only submissions that touch its images.
-       * The context teardown drains the device before it gets here;
-       * a rebuild after an out-of-date acquire, or a resize, does
+       * The context teardown has waited them before it gets here;
+       * a rebuild after an out-of-date acquire, or a resize, has
        * not, and a threaded hardware core's work goes on. */
       vulkan_context_wait_frames(vk);
+#ifdef __SWITCH2__
+      if (sw2_keep_swapchain_now)
+      {
+         sw2_kept_swapchain = vk->swapchain;
+         sw2_kept_device    = vk->context.device;
+      }
+      else
+#endif
       vulkan_low_latency_retire(vk, vk->swapchain);
       memset(vk->context.swapchain_images, 0, sizeof(vk->context.swapchain_images));
       vk->swapchain                      = VK_NULL_HANDLE;
@@ -2666,6 +3619,63 @@ static VkSemaphore vulkan_get_wsi_acquire_semaphore(struct vulkan_context *ctx)
    return sem;
 }
 
+static void vulkan_recycle_acquire_waits(struct vulkan_context *ctx,
+      unsigned index)
+{
+   unsigned j;
+   for (j = 0; j < ctx->swapchain_num_wait_semaphores[index]; j++)
+   {
+      VkSemaphore sem = ctx->swapchain_wait_semaphores[index][j];
+      if (sem == VK_NULL_HANDLE)
+         continue;
+      assert(ctx->num_recycled_acquire_semaphores < 2 * VULKAN_MAX_SWAPCHAIN_IMAGES + 1);
+      ctx->swapchain_recycled_semaphores[ctx->num_recycled_acquire_semaphores++] = sem;
+      ctx->swapchain_wait_semaphores[index][j] = VK_NULL_HANDLE;
+   }
+   ctx->swapchain_num_wait_semaphores[index] = 0;
+}
+
+bool vulkan_context_continue_frame(gfx_ctx_vulkan_data_t *vk)
+{
+   struct vulkan_context *ctx = &vk->context;
+   unsigned index;
+   VkFence *fence;
+   VkResult status;
+   if (!(ctx->flags & VK_CTX_FLAG_FRAME_SLOT_PENDING))
+      return true;
+   if (!ctx->num_swapchain_images)
+      return false;
+   index = (ctx->current_frame_index + 1) % ctx->num_swapchain_images;
+   fence = &ctx->swapchain_fences[index];
+   if (*fence != VK_NULL_HANDLE)
+   {
+      if (ctx->swapchain_fences_signalled[index])
+      {
+         status = vkGetFenceStatus(ctx->device, *fence);
+         if (status == VK_ERROR_DEVICE_LOST)
+            video_driver_modify_disp_flags(VIDEO_FLAG_GPU_DEVICE_LOST, 0);
+         if (status != VK_SUCCESS)
+            return false;
+      }
+      if (vkResetFences(ctx->device, 1, fence) != VK_SUCCESS)
+         return false;
+   }
+   else
+   {
+      VkFenceCreateInfo info;
+      info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+      info.pNext = NULL;
+      info.flags = 0;
+      if (vkCreateFence(ctx->device, &info, NULL, fence) != VK_SUCCESS)
+         return false;
+   }
+   ctx->swapchain_fences_signalled[index] = false;
+   vulkan_recycle_acquire_waits(ctx, index);
+   ctx->current_frame_index = index;
+   ctx->flags &= ~VK_CTX_FLAG_FRAME_SLOT_PENDING;
+   return true;
+}
+
 static void vulkan_acquire_wait_fences(gfx_ctx_vulkan_data_t *vk)
 {
    unsigned index;
@@ -2695,20 +3705,7 @@ static void vulkan_acquire_wait_fences(gfx_ctx_vulkan_data_t *vk)
 
    /* The fence covered the submission that waited on these, so
     * their signals are consumed and they can be acquired with. */
-   {
-      struct vulkan_context *ctx = &vk->context;
-      unsigned j;
-      for (j = 0; j < ctx->swapchain_num_wait_semaphores[index]; j++)
-      {
-         VkSemaphore sem = ctx->swapchain_wait_semaphores[index][j];
-         if (sem == VK_NULL_HANDLE)
-            continue;
-         assert(ctx->num_recycled_acquire_semaphores < 2 * VULKAN_MAX_SWAPCHAIN_IMAGES + 1);
-         ctx->swapchain_recycled_semaphores[ctx->num_recycled_acquire_semaphores++] = sem;
-         ctx->swapchain_wait_semaphores[index][j] = VK_NULL_HANDLE;
-      }
-      ctx->swapchain_num_wait_semaphores[index] = 0;
-   }
+   vulkan_recycle_acquire_waits(&vk->context, index);
 }
 
 #ifdef HAVE_OPENXR
@@ -2779,26 +3776,36 @@ static void vulkan_create_wait_fences(gfx_ctx_vulkan_data_t *vk)
 
 void vulkan_debug_mark_buffer(VkDevice device, VkBuffer buffer)
 {
-   static unsigned object_count;
-   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_BUFFER, (uint64_t)buffer, "RetroArch buffer", ++object_count);
+   /* a chain's objects may be made on the task thread while a frame
+    * makes its own */
+   static retro_atomic_int_t object_count;
+   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_BUFFER, (uint64_t)buffer, "RetroArch buffer",
+         (unsigned)retro_atomic_fetch_add_int(&object_count, 1) + 1);
 }
 
 void vulkan_debug_mark_image(VkDevice device, VkImage image)
 {
-   static unsigned object_count;
-   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_IMAGE, (uint64_t)image, "RetroArch image", ++object_count);
+   /* a chain's objects may be made on the task thread while a frame
+    * makes its own */
+   static retro_atomic_int_t object_count;
+   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_IMAGE, (uint64_t)image, "RetroArch image",
+         (unsigned)retro_atomic_fetch_add_int(&object_count, 1) + 1);
 }
 
 void vulkan_debug_mark_memory(VkDevice device, VkDeviceMemory memory)
 {
-   static unsigned object_count;
-   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)memory, "RetroArch memory", ++object_count);
+   /* a chain's objects may be made on the task thread while a frame
+    * makes its own */
+   static retro_atomic_int_t object_count;
+   vulkan_debug_mark_object(device, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)memory, "RetroArch memory",
+         (unsigned)retro_atomic_fetch_add_int(&object_count, 1) + 1);
 }
 
-bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
-      enum vulkan_wsi_type type,
-      void *display, void *surface,
-      unsigned dims, int8_t swap_interval)
+/* A surface for @surface of a window system's @type, which
+ * VULKAN_WSI_DISPLAY is not: that one needs the context's GPU. */
+static bool vulkan_wsi_surface_create(VkInstance instance,
+      enum vulkan_wsi_type type, void *display, void *surface,
+      VkSurfaceKHR *out)
 {
    switch (type)
    {
@@ -2807,7 +3814,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkWaylandSurfaceCreateInfoKHR surf_info;
             PFN_vkCreateWaylandSurfaceKHR create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateWaylandSurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateWaylandSurfaceKHR", create))
                return false;
 
             surf_info.sType   = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
@@ -2816,8 +3823,8 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.display = (struct wl_display*)display;
             surf_info.surface = (struct wl_surface*)surface;
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface) != VK_SUCCESS)
+            if (create(instance,
+                     &surf_info, NULL, out) != VK_SUCCESS)
                return false;
          }
 #endif
@@ -2827,7 +3834,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkAndroidSurfaceCreateInfoKHR surf_info;
             PFN_vkCreateAndroidSurfaceKHR create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateAndroidSurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateAndroidSurfaceKHR", create))
                return false;
 
             surf_info.sType  = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
@@ -2835,14 +3842,14 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.flags  = 0;
             surf_info.window = (ANativeWindow*)surface;
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface) != VK_SUCCESS)
+            if (create(instance,
+                     &surf_info, NULL, out) != VK_SUCCESS)
             {
                RARCH_ERR("[Vulkan] Failed to create Android surface.\n");
                return false;
             }
             RARCH_LOG("[Vulkan] Created Android surface: %llu.\n",
-                  (unsigned long long)vk->vk_surface);
+                  (unsigned long long)*out);
          }
 #endif
          break;
@@ -2852,7 +3859,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             VkWin32SurfaceCreateInfoKHR surf_info;
             PFN_vkCreateWin32SurfaceKHR create;
 
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateWin32SurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateWin32SurfaceKHR", create))
                return false;
 
             surf_info.sType     = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
@@ -2860,12 +3867,9 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.flags     = 0;
             surf_info.hinstance = *(const HINSTANCE*)display;
             surf_info.hwnd      = *(const HWND*)surface;
-#ifndef __WINRT__
-            vk->dxgi_window     = surf_info.hwnd;
-#endif
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface) != VK_SUCCESS)
+            if (create(instance,
+                     &surf_info, NULL, out) != VK_SUCCESS)
                return false;
          }
 #endif
@@ -2875,7 +3879,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkXlibSurfaceCreateInfoKHR surf_info;
             PFN_vkCreateXlibSurfaceKHR create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateXlibSurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateXlibSurfaceKHR", create))
                return false;
 
             surf_info.sType  = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
@@ -2884,8 +3888,8 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.dpy    = (Display*)display;
             surf_info.window = *(const Window*)surface;
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface)
+            if (create(instance,
+                     &surf_info, NULL, out)
                   != VK_SUCCESS)
                return false;
          }
@@ -2897,7 +3901,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkXcbSurfaceCreateInfoKHR surf_info;
             PFN_vkCreateXcbSurfaceKHR create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateXcbSurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateXcbSurfaceKHR", create))
                return false;
 
             surf_info.sType      = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
@@ -2908,8 +3912,8 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.connection = (xcb_connection_t*)display;
             surf_info.window     = *(const xcb_window_t*)surface;
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface)
+            if (create(instance,
+                     &surf_info, NULL, out)
                   != VK_SUCCESS)
                return false;
          }
@@ -2921,7 +3925,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkMirSurfaceCreateInfoKHR surf_info;
             PFN_vkCreateMirSurfaceKHR create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateMirSurfaceKHR", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateMirSurfaceKHR", create))
                return false;
 
             surf_info.sType      = VK_STRUCTURE_TYPE_MIR_SURFACE_CREATE_INFO_KHR;
@@ -2929,21 +3933,12 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.connection = display;
             surf_info.mirSurface = surface;
 
-            if (create(vk->context.instance,
-                     &surf_info, NULL, &vk->vk_surface)
+            if (create(instance,
+                     &surf_info, NULL, out)
                   != VK_SUCCESS)
                return false;
          }
 #endif
-         break;
-      case VULKAN_WSI_DISPLAY:
-         /* We need to decide on GPU here to be able to query support. */
-         if (!vulkan_context_init_gpu(vk))
-            return false;
-         if (!vulkan_create_display_surface(vk,
-                  &dims,
-                  (const struct vulkan_display_surface_info*)display))
-            return false;
          break;
       case VULKAN_WSI_MVK_MACOS:
       case VULKAN_WSI_MVK_IOS:
@@ -2951,7 +3946,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          {
             VkMetalSurfaceCreateInfoEXT surf_info;
             PFN_vkCreateMetalSurfaceEXT create;
-            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(vk->context.instance, "vkCreateMetalSurfaceEXT", create))
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateMetalSurfaceEXT", create))
                return false;
 
             surf_info.sType  = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
@@ -2959,7 +3954,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
             surf_info.flags  = 0;
             surf_info.pLayer = surface;
 
-            if (create(vk->context.instance, &surf_info, NULL, &vk->vk_surface)
+            if (create(instance, &surf_info, NULL, out)
                 != VK_SUCCESS)
                return false;
          }
@@ -2969,7 +3964,7 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
 #ifdef HAVE_SDL3
          /* The SDL3 context driver passes its SDL_Window through the
           * 'surface' parameter; SDL picks the platform surface path. */
-         if (!SDL_Vulkan_CreateSurface((SDL_Window*)surface, vk->context.instance, NULL, &vk->vk_surface))
+         if (!SDL_Vulkan_CreateSurface((SDL_Window*)surface, instance, NULL, out))
          {
             RARCH_ERR("[Vulkan] Failed to create SDL3 surface: %s.\n",
                   SDL_GetError());
@@ -2977,8 +3972,65 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
          }
 #endif
          break;
+      case VULKAN_WSI_SWITCH:
+#ifdef __SWITCH2__
+         {
+            VkViSurfaceCreateInfoNN surf_info;
+            PFN_vkCreateViSurfaceNN create;
+            if (sw2_kept_surface && sw2_kept_instance == instance)
+            {
+               *out = sw2_kept_surface;
+               sw2_kept_surface = VK_NULL_HANDLE;
+               sw2_kept_instance = VK_NULL_HANDLE;
+               break;
+            }
+            if (!VULKAN_SYMBOL_WRAPPER_LOAD_INSTANCE_SYMBOL(instance, "vkCreateViSurfaceNN", create))
+               return false;
+
+            surf_info.sType  = VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN;
+            surf_info.pNext  = NULL;
+            surf_info.flags  = 0;
+            surf_info.window = surface;
+
+            if (create(instance, &surf_info, NULL, out) == VK_SUCCESS)
+               break;
+            RARCH_ERR("[Vulkan] Failed to create the Switch surface.\n");
+            return false;
+         }
+#endif
+         break;
+      case VULKAN_WSI_DISPLAY:
       case VULKAN_WSI_NONE:
       default:
+         return false;
+   }
+
+   return true;
+}
+
+static bool vulkan_surface_create_once(gfx_ctx_vulkan_data_t *vk,
+      enum vulkan_wsi_type type,
+      void *display, void *surface,
+      unsigned dims, int8_t swap_interval)
+{
+   if (type == VULKAN_WSI_DISPLAY)
+   {
+      /* We need to decide on GPU here to be able to query support. */
+      if (!vulkan_context_init_gpu(vk))
+         return false;
+      if (!vulkan_create_display_surface(vk,
+               &dims,
+               (const struct vulkan_display_surface_info*)display))
+         return false;
+   }
+   else
+   {
+#if defined(_WIN32) && !defined(__WINRT__)
+      if (type == VULKAN_WSI_WIN32)
+         vk->dxgi_window = *(const HWND*)surface;
+#endif
+      if (!vulkan_wsi_surface_create(vk->context.instance, type,
+               display, surface, &vk->vk_surface))
          return false;
    }
 
@@ -3016,6 +4068,10 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
 error_swapchain:
    vulkan_destroy_swapchain(vk);
 error_surface:
+#ifdef __SWITCH2__
+   /* a kept swapchain on the surface goes before it */
+   sw2_kept_release(vk, false);
+#endif
    if (vk->vk_surface != VK_NULL_HANDLE)
    {
       vkDestroySurfaceKHR(vk->context.instance,
@@ -3024,6 +4080,699 @@ error_surface:
    }
    return false;
 }
+
+/* Makes the surface, and the device on the context's first call. A custom
+ * driver that fails there gets the context made again on the system
+ * driver. */
+bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
+      enum vulkan_wsi_type type,
+      void *display, void *surface,
+      unsigned dims, int8_t swap_interval)
+{
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   uint8_t flags;
+#ifdef HAVE_OPENXR
+   bool openxr_headset;
+#endif
+   /* A later surface has the renderer's objects on the device. */
+   bool first = (vk->context.device == VK_NULL_HANDLE);
+   if (vulkan_surface_create_once(vk, type, display, surface,
+            dims, swap_interval))
+   {
+      vulkan_custom_driver_started();
+      return true;
+   }
+   if (!first || !vulkan_custom_driver_current())
+      return false;
+   /* The context's own state survives the remake. */
+   flags          = vk->flags;
+#ifdef HAVE_OPENXR
+   openxr_headset = vk->openxr_headset;
+#endif
+   /* This init made it, before the core's context_reset: drop it. */
+   vk->flags     |= VK_DATA_FLAG_DROP_CONTEXT;
+   vulkan_context_destroy(vk, true);
+   vulkan_custom_driver_failed();
+   memset(vk, 0, sizeof(*vk));
+   vk->flags      = flags;
+#ifdef HAVE_OPENXR
+   vk->openxr_headset = openxr_headset;
+#endif
+   return     vulkan_context_init(vk, type)
+          &&  vulkan_surface_create_once(vk, type, display, surface,
+                dims, swap_interval);
+#else
+   return vulkan_surface_create_once(vk, type, display, surface,
+         dims, swap_interval);
+#endif
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* How long a teardown waits for the presentation engine to give back an
+ * image it was asked for: it may never, for a surface going away. */
+#define VULKAN_OUTPUT_FINISH_NS 100000000
+
+static void vulkan_output_destroy_set(VkDevice device,
+      VkSwapchainKHR swapchain, VkImageView *views,
+      VkFramebuffer *framebuffers, VkSemaphore *semaphores,
+      unsigned num_images)
+{
+   unsigned i;
+   for (i = 0; i < num_images; i++)
+   {
+      if (framebuffers[i] != VK_NULL_HANDLE)
+         vkDestroyFramebuffer(device, framebuffers[i], NULL);
+      if (views[i] != VK_NULL_HANDLE)
+         vkDestroyImageView(device, views[i], NULL);
+      if (semaphores[i] != VK_NULL_HANDLE)
+         vkDestroySemaphore(device, semaphores[i], NULL);
+      framebuffers[i] = VK_NULL_HANDLE;
+      views[i]        = VK_NULL_HANDLE;
+      semaphores[i]   = VK_NULL_HANDLE;
+   }
+   if (swapchain != VK_NULL_HANDLE)
+      vkDestroySwapchainKHR(device, swapchain, NULL);
+}
+
+/* Destroys each retired swapchain whose fence has signalled. True when
+ * none is left. */
+static bool vulkan_output_sweep(vulkan_output_t *output)
+{
+   unsigned i;
+   bool clear      = true;
+   VkDevice device = output->owner->device;
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+   {
+      struct vulkan_output_retired *r = &output->retired[i];
+      if (!r->pending)
+         continue;
+      if (vkGetFenceStatus(device, r->fence) == VK_NOT_READY)
+      {
+         clear = false;
+         continue;
+      }
+      vulkan_output_destroy_set(device, r->swapchain, r->views,
+            r->framebuffers, r->semaphores, r->num_images);
+      vkResetFences(device, 1, &r->fence);
+      r->swapchain  = VK_NULL_HANDLE;
+      r->num_images = 0;
+      r->pending    = false;
+   }
+   return clear;
+}
+
+/* The current swapchain into a free retired slot, behind an empty
+ * submission: its fence signals once everything queued so far has run,
+ * the frames that drew into the swapchain and the waits of its
+ * presents among it (see vulkan_context_wait_frames()). False when
+ * both slots are busy. */
+static bool vulkan_output_release(vulkan_output_t *output)
+{
+   unsigned i;
+   VkResult res;
+   struct vulkan_output_retired *r = NULL;
+   vulkan_context_t *ctx           = output->owner;
+
+   if (output->swapchain == VK_NULL_HANDLE)
+      return true;
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+   {
+      if (!output->retired[i].pending)
+      {
+         r = &output->retired[i];
+         break;
+      }
+   }
+   if (!r)
+      return false;
+
+   r->swapchain  = output->swapchain;
+   r->num_images = output->num_images;
+   for (i = 0; i < output->num_images; i++)
+   {
+      r->views[i]        = output->views[i];
+      r->framebuffers[i] = output->framebuffers[i];
+      r->semaphores[i]   = output->semaphores[i];
+   }
+   output->swapchain  = VK_NULL_HANDLE;
+   output->num_images = 0;
+   output->flags     &= ~(VK_OUTPUT_FLAG_ACQUIRED | VK_OUTPUT_FLAG_READY);
+   memset(output->images,       0, sizeof(output->images));
+   memset(output->views,        0, sizeof(output->views));
+   memset(output->framebuffers, 0, sizeof(output->framebuffers));
+   memset(output->semaphores,   0, sizeof(output->semaphores));
+
+#ifdef HAVE_THREADS
+   slock_lock(ctx->queue_lock);
+#endif
+   res = vulkan_queue_signal_fence(ctx->queue, r->fence);
+#ifdef HAVE_THREADS
+   slock_unlock(ctx->queue_lock);
+#endif
+   /* Nothing to wait for on a queue that takes nothing: a lost device */
+   if (res != VK_SUCCESS)
+   {
+      vulkan_output_destroy_set(ctx->device, r->swapchain, r->views,
+            r->framebuffers, r->semaphores, r->num_images);
+      r->swapchain  = VK_NULL_HANDLE;
+      r->num_images = 0;
+      return true;
+   }
+   r->pending = true;
+   return true;
+}
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* VULKAN_OUTPUT_LISTS_HDR10 for an HDR10 pair in either 10-bit format,
+ * VULKAN_OUTPUT_LISTS_SCRGB for scRGB's, 0 for any other */
+static uint8_t vulkan_output_hdr_pair(const VkSurfaceFormatKHR *format)
+{
+   if (     format->colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
+         && vulkan_is_hdr10_format(format->format))
+      return VULKAN_OUTPUT_LISTS_HDR10;
+   if (     format->colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+         && format->format     == VK_FORMAT_R16G16B16A16_SFLOAT)
+      return VULKAN_OUTPUT_LISTS_SCRGB;
+   return 0;
+}
+#endif
+
+/* The pair a second output is made in: the HDR mode wanted, else the
+ * other one, where the surface lists it (HDR10 in the owner's format
+ * where both 10-bit ones are); else with SDR output the owner's format
+ * in sRGB, so its render pass and the chains' pipelines draw there too,
+ * and with HDR output SDR by the main window's own rule. */
+static bool vulkan_output_pick(const vulkan_output_t *output,
+      const VkSurfaceFormatKHR *formats, uint32_t count,
+      VkSurfaceFormatKHR *picked)
+{
+   uint32_t i;
+   int sdr8;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   unsigned mode;
+   int hdr                     = -1;
+#endif
+   const vulkan_context_t *ctx = output->owner;
+   /* The surface takes any format */
+   bool any                    =    count == 1
+                                 && formats[0].format == VK_FORMAT_UNDEFINED;
+
+   picked->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   mode = vulkan_hdr_surface_mode(output->hdr_mode_wanted,
+         (output->hdr_listed & VULKAN_OUTPUT_LISTS_HDR10) != 0,
+         (output->hdr_listed & VULKAN_OUTPUT_LISTS_SCRGB) != 0);
+   for (i = 0; i < count && mode; i++)
+      if (     vulkan_output_hdr_pair(&formats[i]) == (mode == 1
+               ? VULKAN_OUTPUT_LISTS_HDR10 : VULKAN_OUTPUT_LISTS_SCRGB)
+            && (hdr < 0 || formats[i].format == ctx->swapchain_format))
+         hdr = (int)i;
+   if (hdr >= 0)
+   {
+      *picked = formats[hdr];
+      return true;
+   }
+#endif
+
+   if (!(ctx->flags & VK_CTX_FLAG_HDR_ENABLE))
+   {
+      picked->format = ctx->swapchain_format;
+      if (any)
+         return true;
+      for (i = 0; i < count; i++)
+         if (     formats[i].format     == ctx->swapchain_format
+               && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+            return true;
+      return false;
+   }
+
+   if (output->sdr_10bit)
+      for (i = 0; i < count; i++)
+         if (     (   formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                   || formats[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+               && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+         {
+            *picked = formats[i];
+            return true;
+         }
+   if (any)
+   {
+      picked->format = VK_FORMAT_B8G8R8A8_UNORM;
+      return true;
+   }
+   sdr8 = vulkan_sdr8_surface_format(formats, count);
+   if (sdr8 >= 0 && formats[sdr8].colorSpace
+         == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+   {
+      *picked = formats[sdr8];
+      return true;
+   }
+   /* As the main window, the first format listed, but only in sRGB and
+    * never an *_SRGB format: its views are made in the format picked,
+    * and the values drawn are encoded already */
+   for (i = 0; i < count; i++)
+      if (     formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+            && formats[i].format != VK_FORMAT_B8G8R8A8_SRGB
+            && formats[i].format != VK_FORMAT_R8G8B8A8_SRGB
+            && formats[i].format != VK_FORMAT_A8B8G8R8_SRGB_PACK32
+            && formats[i].format != VK_FORMAT_B8G8R8_SRGB
+            && formats[i].format != VK_FORMAT_R8G8B8_SRGB)
+      {
+         *picked = formats[i];
+         return true;
+      }
+   return false;
+}
+
+bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
+{
+   unsigned i;
+   VkResult res;
+   uint32_t count;
+   uint32_t num_images;
+   VkExtent2D extent;
+   VkImageViewCreateInfo view;
+   VkFramebufferCreateInfo fb;
+   VkSemaphoreCreateInfo sem;
+   VkSwapchainCreateInfoKHR info;
+   VkSurfaceCapabilitiesKHR caps;
+   VkSurfaceFormatKHR formats[64];
+   VkSurfaceFormatKHR picked;
+   VkPresentModeKHR modes[16];
+   VkRenderPass render_pass;
+   VkSwapchainKHR swapchain       = VK_NULL_HANDLE;
+   VkPresentModeKHR present_mode  = VK_PRESENT_MODE_FIFO_KHR;
+   bool use_requested_extent      = false;
+   vulkan_context_t *ctx          = output->owner;
+
+   if (output->flags & VK_OUTPUT_FLAG_LOST)
+      return false;
+   vulkan_output_sweep(output);
+   /* An image the presentation engine may still read can't go yet */
+   if (     (output->flags & VK_OUTPUT_FLAG_ACQUIRED)
+         && !(output->flags & VK_OUTPUT_FLAG_READY))
+      return false;
+   if (output->swapchain != VK_NULL_HANDLE)
+   {
+      for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+         if (!output->retired[i].pending)
+            break;
+      if (i == VULKAN_OUTPUT_RETIRED_MAX)
+         return false;
+   }
+
+   if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx->gpu,
+            output->surface, &caps) != VK_SUCCESS)
+   {
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+#ifdef ANDROID
+   use_requested_extent = dims != 0;
+#endif
+   extent = vulkan_swapchain_extent(&caps,
+         VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims),
+         use_requested_extent);
+   if (!extent.width || !extent.height)
+   {
+      output->flags |= VK_OUTPUT_FLAG_RECREATE;
+      return false;
+   }
+
+   count = sizeof(formats) / sizeof(formats[0]);
+   vkGetPhysicalDeviceSurfaceFormatsKHR(ctx->gpu, output->surface,
+         &count, formats);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   output->hdr_listed = 0;
+   for (i = 0; i < count; i++)
+      output->hdr_listed |= vulkan_output_hdr_pair(&formats[i]);
+#endif
+   if (!vulkan_output_pick(output, formats, count, &picked))
+   {
+      RARCH_ERR("[Vulkan] A second output's surface has no SDR format "
+            "(main window: format %d).\n", (int)ctx->swapchain_format);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   render_pass = output->pass_for(output->pass_data, picked.format);
+   if (render_pass == VK_NULL_HANDLE)
+   {
+      RARCH_ERR("[Vulkan] No render pass for a second output in "
+            "format %d.\n", (int)picked.format);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+
+   count = sizeof(modes) / sizeof(modes[0]);
+   vkGetPhysicalDeviceSurfacePresentModesKHR(ctx->gpu, output->surface,
+         &count, modes);
+   for (i = 0; i < count; i++)
+      if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+         present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+
+   /* One beyond the least, so a zero-timeout acquire finds one free */
+   num_images = caps.minImageCount + 1;
+   if (caps.maxImageCount && num_images > caps.maxImageCount)
+      num_images = caps.maxImageCount;
+   if (num_images > VULKAN_MAX_SWAPCHAIN_IMAGES)
+      num_images = VULKAN_MAX_SWAPCHAIN_IMAGES;
+
+   info.sType                 = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+   info.pNext                 = NULL;
+   info.flags                 = 0;
+   info.surface               = output->surface;
+   info.minImageCount         = num_images;
+   info.imageFormat           = picked.format;
+   info.imageColorSpace       = picked.colorSpace;
+   info.imageExtent           = extent;
+   info.imageArrayLayers      = 1;
+   info.imageUsage            = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   info.imageSharingMode      = VK_SHARING_MODE_EXCLUSIVE;
+   info.queueFamilyIndexCount = 0;
+   info.pQueueFamilyIndices   = NULL;
+   info.preTransform          = (caps.supportedTransforms
+         & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+      ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+   if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+      info.compositeAlpha     = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+   else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+      info.compositeAlpha     = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+   else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+      info.compositeAlpha     = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+   else
+      info.compositeAlpha     = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+   info.presentMode           = present_mode;
+   info.clipped               = VK_TRUE;
+   info.oldSwapchain          = output->swapchain;
+
+   res = vkCreateSwapchainKHR(ctx->device, &info, NULL, &swapchain);
+   /* The old one is retired by the call whether or not it worked */
+   vulkan_output_release(output);
+   if (res != VK_SUCCESS)
+   {
+      RARCH_ERR("[Vulkan] Could not make a second output's swapchain "
+            "(err = %d).\n", (int)res);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   output->swapchain = swapchain;
+
+   count = 0;
+   vkGetSwapchainImagesKHR(ctx->device, swapchain, &count, NULL);
+   if (!count || count > VULKAN_MAX_SWAPCHAIN_IMAGES)
+   {
+      RARCH_ERR("[Vulkan] A second output's swapchain has %u images.\n",
+            (unsigned)count);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   vkGetSwapchainImagesKHR(ctx->device, swapchain, &count, output->images);
+   output->num_images = count;
+
+   view.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   view.pNext                           = NULL;
+   view.flags                           = 0;
+   view.image                           = VK_NULL_HANDLE;
+   view.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+   view.format                          = picked.format;
+   view.components.r                    = VK_COMPONENT_SWIZZLE_R;
+   view.components.g                    = VK_COMPONENT_SWIZZLE_G;
+   view.components.b                    = VK_COMPONENT_SWIZZLE_B;
+   view.components.a                    = VK_COMPONENT_SWIZZLE_A;
+   view.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+   view.subresourceRange.baseMipLevel   = 0;
+   view.subresourceRange.levelCount     = 1;
+   view.subresourceRange.baseArrayLayer = 0;
+   view.subresourceRange.layerCount     = 1;
+   fb.sType                             = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+   fb.pNext                             = NULL;
+   fb.flags                             = 0;
+   fb.renderPass                        = render_pass;
+   fb.attachmentCount                   = 1;
+   fb.pAttachments                      = NULL;
+   fb.width                             = extent.width;
+   fb.height                            = extent.height;
+   fb.layers                            = 1;
+   sem.sType                            = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+   sem.pNext                            = NULL;
+   sem.flags                            = 0;
+   for (i = 0; i < count; i++)
+   {
+      view.image      = output->images[i];
+      if (vkCreateImageView(ctx->device, &view, NULL,
+               &output->views[i]) != VK_SUCCESS)
+         break;
+      fb.pAttachments = &output->views[i];
+      if (vkCreateFramebuffer(ctx->device, &fb, NULL,
+               &output->framebuffers[i]) != VK_SUCCESS)
+         break;
+      if (vkCreateSemaphore(ctx->device, &sem, NULL,
+               &output->semaphores[i]) != VK_SUCCESS)
+         break;
+   }
+   if (i < count)
+   {
+      RARCH_ERR("[Vulkan] Could not make a second output's image %u.\n", i);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+
+   if (     picked.format     != output->format
+         || picked.colorSpace != output->color_space)
+      RARCH_LOG("[Vulkan] Second output: %s, format %d.\n",
+              picked.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10"
+            : picked.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+            ? "scRGB" : "SDR",
+            (int)picked.format);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (     picked.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
+         && output->set_hdr_metadata)
+      vulkan_hdr_metadata_send(output->set_hdr_metadata, ctx->device,
+            swapchain, output->peak_nits);
+#endif
+   output->render_pass  = render_pass;
+   output->format       = picked.format;
+   output->color_space  = picked.colorSpace;
+   output->present_mode = present_mode;
+   output->dims         = VIDEO_SCALE_PACK(extent.width, extent.height);
+   output->flags       &= ~VK_OUTPUT_FLAG_RECREATE;
+   return true;
+}
+
+bool vulkan_output_create(vulkan_output_t *output,
+      vulkan_context_t *owner, enum vulkan_wsi_type type,
+      void *display, void *surface, unsigned dims)
+{
+   unsigned i;
+   VkFenceCreateInfo fence_info;
+   VkBool32 supported = VK_FALSE;
+
+   output->owner      = owner;
+   if (     !vulkan_wsi_surface_create(owner->instance, type, display,
+            surface, &output->surface)
+         || output->surface == VK_NULL_HANDLE)
+   {
+      RARCH_ERR("[Vulkan] Could not make a second output's surface.\n");
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   if (     vkGetPhysicalDeviceSurfaceSupportKHR(owner->gpu,
+            owner->graphics_queue_index, output->surface, &supported)
+            != VK_SUCCESS
+         || !supported)
+   {
+      RARCH_ERR("[Vulkan] The device's queue cannot present to a second "
+            "output.\n");
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+
+   fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+   fence_info.pNext = NULL;
+   fence_info.flags = 0;
+   if (vkCreateFence(owner->device, &fence_info, NULL,
+            &output->acquire_fence) != VK_SUCCESS)
+   {
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+   {
+      if (vkCreateFence(owner->device, &fence_info, NULL,
+               &output->retired[i].fence) != VK_SUCCESS)
+      {
+         output->flags |= VK_OUTPUT_FLAG_LOST;
+         return false;
+      }
+   }
+
+   /* A zero extent is made later, by the acquire */
+   return vulkan_output_resize(output, dims)
+      || !(output->flags & VK_OUTPUT_FLAG_LOST);
+}
+
+bool vulkan_output_acquire(vulkan_output_t *output)
+{
+   VkResult res;
+   VkDevice device = output->owner->device;
+
+   if (output->flags & VK_OUTPUT_FLAG_LOST)
+      return false;
+   vulkan_output_sweep(output);
+   if (!(output->flags & VK_OUTPUT_FLAG_ACQUIRED))
+   {
+      if (     (   (output->flags & VK_OUTPUT_FLAG_RECREATE)
+                || output->swapchain == VK_NULL_HANDLE)
+            && !vulkan_output_resize(output, output->dims))
+         return false;
+      if (output->flags & VK_OUTPUT_FLAG_FENCE_USED)
+      {
+         vkResetFences(device, 1, &output->acquire_fence);
+         output->flags &= ~VK_OUTPUT_FLAG_FENCE_USED;
+      }
+      /* A fence, not a semaphore: nothing the presentation engine
+       * signals ever goes into the queue, which the main output's
+       * frames share. */
+      res = vkAcquireNextImageKHR(device, output->swapchain, 0,
+            VK_NULL_HANDLE, output->acquire_fence, &output->index);
+      if (     res == VK_ERROR_OUT_OF_DATE_KHR
+            && vulkan_output_resize(output, output->dims))
+         res = vkAcquireNextImageKHR(device, output->swapchain, 0,
+               VK_NULL_HANDLE, output->acquire_fence, &output->index);
+      if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+      {
+         if (res == VK_ERROR_OUT_OF_DATE_KHR)
+            output->flags |= VK_OUTPUT_FLAG_RECREATE;
+         else if (res != VK_NOT_READY && res != VK_TIMEOUT)
+            output->flags |= VK_OUTPUT_FLAG_LOST;
+         return false;
+      }
+      output->flags |= VK_OUTPUT_FLAG_ACQUIRED | VK_OUTPUT_FLAG_FENCE_USED;
+   }
+   if (     !(output->flags & VK_OUTPUT_FLAG_READY)
+         && vkGetFenceStatus(device, output->acquire_fence) == VK_SUCCESS)
+      output->flags |= VK_OUTPUT_FLAG_READY;
+   return (output->flags & VK_OUTPUT_FLAG_READY) != 0;
+}
+
+bool vulkan_output_present(vulkan_output_t *output)
+{
+   VkPresentInfoKHR present;
+   VkResult err;
+   VkResult result         = VK_SUCCESS;
+   uint32_t index          = output->index;
+   vulkan_context_t *ctx   = output->owner;
+
+   if (!(output->flags & VK_OUTPUT_FLAG_READY))
+      return false;
+
+   present.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+   present.pNext              = NULL;
+   present.waitSemaphoreCount = 1;
+   present.pWaitSemaphores    = &output->semaphores[index];
+   present.swapchainCount     = 1;
+   present.pSwapchains        = &output->swapchain;
+   present.pImageIndices      = &index;
+   present.pResults           = &result;
+#ifdef HAVE_THREADS
+   slock_lock(ctx->queue_lock);
+#endif
+   err = vkQueuePresentKHR(ctx->queue, &present);
+#ifdef HAVE_THREADS
+   slock_unlock(ctx->queue_lock);
+#endif
+   output->flags &= ~(VK_OUTPUT_FLAG_ACQUIRED | VK_OUTPUT_FLAG_READY);
+
+   /* As the main output: one rebuild for suboptimal, then the surface's
+    * standing answer (Android without prerotate) is kept */
+   if (err == VK_SUBOPTIMAL_KHR || result == VK_SUBOPTIMAL_KHR)
+   {
+      if (!(output->flags & VK_OUTPUT_FLAG_SUBOPTIMAL_REBUILT))
+      {
+         output->flags |= VK_OUTPUT_FLAG_SUBOPTIMAL_REBUILT
+                        | VK_OUTPUT_FLAG_RECREATE;
+         vulkan_output_resize(output, output->dims);
+      }
+      return true;
+   }
+   if (err == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
+   {
+      output->flags |= VK_OUTPUT_FLAG_RECREATE;
+      vulkan_output_resize(output, output->dims);
+      return true;
+   }
+   if (err != VK_SUCCESS || result != VK_SUCCESS)
+   {
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   output->flags &= ~VK_OUTPUT_FLAG_SUBOPTIMAL_REBUILT;
+   return true;
+}
+
+bool vulkan_output_retire(vulkan_output_t *output)
+{
+   unsigned i;
+   VkDevice device;
+
+   if (!output->owner)
+      return true;
+   device = output->owner->device;
+   if (     (output->flags & VK_OUTPUT_FLAG_ACQUIRED)
+         && !(output->flags & VK_OUTPUT_FLAG_READY))
+   {
+      if (vkGetFenceStatus(device, output->acquire_fence) == VK_NOT_READY)
+         return false;
+      output->flags |= VK_OUTPUT_FLAG_READY;
+   }
+   if (!vulkan_output_release(output))
+   {
+      vulkan_output_sweep(output);
+      return false;
+   }
+   if (!vulkan_output_sweep(output))
+      return false;
+
+   if (     output->acquire_fence != VK_NULL_HANDLE
+         && !(output->flags & VK_OUTPUT_FLAG_FENCE_PENDING))
+      vkDestroyFence(device, output->acquire_fence, NULL);
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+      if (output->retired[i].fence != VK_NULL_HANDLE)
+         vkDestroyFence(device, output->retired[i].fence, NULL);
+   if (output->surface != VK_NULL_HANDLE)
+      vkDestroySurfaceKHR(output->owner->instance, output->surface, NULL);
+   memset(output, 0, sizeof(*output));
+   return true;
+}
+
+void vulkan_output_finish(vulkan_output_t *output)
+{
+   unsigned i;
+   VkDevice device;
+
+   if (!output->owner)
+      return;
+   device = output->owner->device;
+   if (     (output->flags & VK_OUTPUT_FLAG_ACQUIRED)
+         && !(output->flags & VK_OUTPUT_FLAG_READY))
+   {
+      if (vkWaitForFences(device, 1, &output->acquire_fence, VK_TRUE,
+               VULKAN_OUTPUT_FINISH_NS) != VK_SUCCESS)
+         output->flags |= VK_OUTPUT_FLAG_FENCE_PENDING;
+      output->flags |= VK_OUTPUT_FLAG_READY;
+   }
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+      if (output->retired[i].pending)
+         vkWaitForFences(device, 1, &output->retired[i].fence, VK_TRUE,
+               UINT64_MAX);
+   vulkan_output_sweep(output);
+   vulkan_output_release(output);
+   for (i = 0; i < VULKAN_OUTPUT_RETIRED_MAX; i++)
+      if (output->retired[i].pending)
+         vkWaitForFences(device, 1, &output->retired[i].fence, VK_TRUE,
+               UINT64_MAX);
+}
+#endif
 
 uint32_t vulkan_find_memory_type(
       const VkPhysicalDeviceMemoryProperties *mem_props,
@@ -3039,6 +4788,21 @@ uint32_t vulkan_find_memory_type(
 
    RARCH_ERR("[Vulkan] Failed to find valid memory type. This should never happen.");
    abort();
+}
+
+VkResult vulkan_queue_signal_fence(VkQueue queue, VkFence fence)
+{
+   VkSubmitInfo submit;
+   submit.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+   submit.pNext                = NULL;
+   submit.waitSemaphoreCount   = 0;
+   submit.pWaitSemaphores      = NULL;
+   submit.pWaitDstStageMask    = NULL;
+   submit.commandBufferCount   = 0;
+   submit.pCommandBuffers      = NULL;
+   submit.signalSemaphoreCount = 0;
+   submit.pSignalSemaphores    = NULL;
+   return vkQueueSubmit(queue, 1, &submit, fence);
 }
 
 VkResult vulkan_allocate_cpu_write_memory(VkDevice device,
@@ -3188,12 +4952,21 @@ retry:
 #ifdef VULKAN_DEBUG
          RARCH_ERR("[Vulkan] Failed to create new swapchain.\n");
 #endif
-         /* No wait here. A window with no swapchain is paced by the
+         /* No sleep here. A window with no swapchain is paced by the
           * runloop, which asks the context driver whether it has
           * anything to present (gfx_ctx_driver_t::presentable) and
           * waits a frame when it has not - one throttle, at the layer
           * that knows what else is already holding the loop. A sleep
-          * in here would stack on top of it. */
+          * in here would stack on top of it.
+          *
+          * The frame is still drawn, minimised or not, so it moves on
+          * to the next frame slot and waits for that slot's last
+          * submission, as an acquire does: the frame re-records the
+          * slot's command buffer and rewrites its buffers and
+          * descriptors, and the slot's fence is what says the GPU is
+          * done with them. */
+         if (vk->context.num_swapchain_images)
+            vulkan_acquire_wait_fences(vk);
          return;
       }
 
@@ -3244,10 +5017,24 @@ retry:
                semaphore, fence, &vk->context.current_swapchain_index);
    }
 
+#ifdef __APPLE__
+   /* MoltenVK signals this fence from the drawable's presented handler,
+    * which macOS drops for a window hidden with presents in flight:
+    * rebuild the swapchain rather than wait forever. MoltenVK holds its
+    * own reference, so the fence is destroyed below as usual. */
+   if (     (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR)
+         && fence != VK_NULL_HANDLE
+         && vkWaitForFences(vk->context.device, 1, &fence, true,
+               (uint64_t)vk->acquire_timeout_us * 1000) == VK_TIMEOUT)
+      err = VK_ERROR_OUT_OF_DATE_KHR;
+#endif
+
    if (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR)
    {
+#ifndef __APPLE__
       if (fence != VK_NULL_HANDLE)
          vkWaitForFences(vk->context.device, 1, &fence, true, UINT64_MAX);
+#endif
       vk->context.flags |= VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN;
 
       if (vk->context.swapchain_acquire_semaphore)
@@ -3361,6 +5148,73 @@ bool vulkan_is_hdr10_format(VkFormat format)
          format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
       || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
    );
+}
+
+PFN_vkSetHdrMetadataEXT vulkan_hdr_metadata_device_entry(
+      const gfx_ctx_vulkan_data_t *vk)
+{
+   /* MoltenVK before 1.3.0 over-releases the autoreleased CAEDRMetadata
+    * and NSData objects it creates inside MVKSwapchain::setHDRMetadataEXT()
+    * (upstream commits 3b77dea and 8caa1d5, first shipped in 1.3.0); the
+    * pending autoreleases then crash the main-thread pool drain shortly
+    * after the call.  MoltenVK encodes driverVersion as
+    * major * 10000 + minor * 100 + patch, so 1.3.0 is 10300.  Skipping
+    * the call on affected versions only omits the SMPTE-2086 mastering
+    * hint; the layer colour space and EDR flag are still derived from
+    * the swapchain colour space by MoltenVK itself. */
+   if (     vk->set_hdr_metadata
+         && !(   vk->wsi_type == VULKAN_WSI_MVK_MACOS
+              && vk->context.gpu_properties.driverVersion < 10300))
+      return vk->set_hdr_metadata;
+   return NULL;
+}
+
+PFN_vkSetHdrMetadataEXT vulkan_hdr_metadata_entry(
+      const gfx_ctx_vulkan_data_t *vk)
+{
+   if (     (vk->context.flags & VK_CTX_FLAG_HDR_ENABLE)
+         && vulkan_is_hdr10_format(vk->context.swapchain_format))
+      return vulkan_hdr_metadata_device_entry(vk);
+   return NULL;
+}
+
+/* The metadata the D3D path sends. Touches no formats or pipelines, so
+ * a wrong or ignored value at worst affects display tone mapping. */
+void vulkan_hdr_metadata_send(PFN_vkSetHdrMetadataEXT set_hdr_metadata,
+      VkDevice device, VkSwapchainKHR swapchain, float peak_nits)
+{
+   VkHdrMetadataEXT meta;
+   meta.sType                     = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+   meta.pNext                     = NULL;
+   /* Rec.2020 display primaries and D65 white point. */
+   meta.displayPrimaryRed.x       = 0.708f;
+   meta.displayPrimaryRed.y       = 0.292f;
+   meta.displayPrimaryGreen.x     = 0.170f;
+   meta.displayPrimaryGreen.y     = 0.797f;
+   meta.displayPrimaryBlue.x      = 0.131f;
+   meta.displayPrimaryBlue.y      = 0.046f;
+   meta.whitePoint.x              = 0.3127f;
+   meta.whitePoint.y              = 0.3290f;
+   /* 1000 nits unless Use Display Peak supplies the display's */
+   meta.maxLuminance              = peak_nits > 0.0f ? peak_nits : 1000.0f;
+   meta.minLuminance              = 0.001f;
+   meta.maxContentLightLevel      = meta.maxLuminance;
+   meta.maxFrameAverageLightLevel = meta.maxLuminance;
+   set_hdr_metadata(device, 1, &swapchain, &meta);
+}
+
+void vulkan_hdr_fallback_warn(gfx_ctx_vulkan_data_t *vk,
+      unsigned asked, unsigned made)
+{
+   static const char *const mode_names[] = { "SDR", "HDR10", "scRGB" };
+   if (     (asked == 1 || asked == 2)
+         && made != asked
+         && vk->hdr_fallback_warned != ((asked << 2) | made))
+   {
+      vk->hdr_fallback_warned = (asked << 2) | made;
+      RARCH_WARN("[Vulkan] %s not available on this surface, using %s.\n",
+            mode_names[asked], mode_names[made]);
+   }
 }
 #endif /* VULKAN_HDR_SWAPCHAIN */
 
@@ -3606,6 +5460,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
                vk->context.swapchain_colour_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
                ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
                ? 2 : 0));
+         video_driver_set_hdr_main_serves(vk->hdr_serves);
 #else
          video_driver_set_hdr_output_mode(0);
 #endif
@@ -3674,7 +5529,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
     * The display is often physically connected to the integrated GPU,
     * so the discrete GPU may not report HDR surface formats even though
     * the display supports HDR.  Query all other physical devices for
-    * HDR formats and merge them in — on Windows the DWM compositor
+    * HDR formats and merge them in â€” on Windows the DWM compositor
     * handles presentation, so HDR formats reported by ANY device for
     * this surface will work. */
    if (vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT)
@@ -3747,6 +5602,9 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
 #endif
 
    format.format = VK_FORMAT_UNDEFINED;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   vk->hdr_serves = 0;
+#endif
    if (     format_count == 1
          && (formats[0].format == VK_FORMAT_UNDEFINED))
    {
@@ -3765,14 +5623,14 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
       if (vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT)
       {
          unsigned video_hdr_mode = ss->hdr_mode;
+         uint32_t hdr_flags      = 0;
 
          /* Advertise HDR capabilities to the menu based on which
           * surface formats the driver actually enumerates.
-          * The colorspace extension alone is not enough — some
+          * The colorspace extension alone is not enough â€” some
           * drivers expose the extension without any HDR surface
           * formats. */
          {
-            uint32_t hdr_flags = 0;
             for (i = 0; i < format_count; i++)
             {
                if (  vulkan_is_hdr10_format(formats[i].format)
@@ -3788,25 +5646,19 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
                   VIDEO_FLAG_HDR_SUPPORT | VIDEO_FLAG_HDR10_SUPPORT | VIDEO_FLAG_SCRGB_SUPPORT);
          }
 
-         /* Clamp the selected mode if the surface doesn't support it */
          {
             uint32_t disp_flags = video_driver_get_disp_flags();
-            if (video_hdr_mode == 2 && !(disp_flags & VIDEO_FLAG_SCRGB_SUPPORT))
-            {
-               RARCH_WARN("[Vulkan] scRGB not available on this surface, falling back.\n");
-               video_hdr_mode = (disp_flags & VIDEO_FLAG_HDR10_SUPPORT) ? 1 : 0;
-            }
-            if (video_hdr_mode == 1 && !(disp_flags & VIDEO_FLAG_HDR10_SUPPORT))
-            {
-               RARCH_WARN("[Vulkan] HDR10 not available on this surface, falling back.\n");
-               video_hdr_mode = 0;
-            }
+            unsigned asked      = video_hdr_mode;
+            video_hdr_mode      = vulkan_hdr_surface_mode(asked,
+                  (disp_flags & VIDEO_FLAG_HDR10_SUPPORT) != 0,
+                  (disp_flags & VIDEO_FLAG_SCRGB_SUPPORT) != 0);
+            vulkan_hdr_fallback_warn(vk, asked, video_hdr_mode);
          }
 
          if (video_hdr_mode > 0)
             vk->context.flags |=  VK_CTX_FLAG_HDR_ENABLE;
          else
-            vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+            vk->context.flags &= ~(VK_CTX_FLAG_HDR_ENABLE | VK_CTX_FLAG_HDR_SCRGB);
 
          if (video_hdr_mode == 2)
          {
@@ -3836,7 +5688,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
          {
             /* HDR10 mode: always A2B10G10R10 + ST.2084 PQ.
              * Shaders that output RGBA16F with PQ data get quantised
-             * to 10-bit by the swapchain — R16G16B16A16_SFLOAT is not
+             * to 10-bit by the swapchain â€” R16G16B16A16_SFLOAT is not
              * paired with HDR10_ST2084 on any known implementation. */
             vk->context.flags &= ~VK_CTX_FLAG_HDR_SCRGB;
 
@@ -3854,10 +5706,17 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
          if (  !vulkan_is_hdr10_format(format.format)
             && format.format != VK_FORMAT_R16G16B16A16_SFLOAT)
             vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+
+         vk->hdr_serves = vulkan_hdr_surface_serves(
+               !(vk->context.flags & VK_CTX_FLAG_HDR_ENABLE) ? 0
+               : (vk->context.flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1,
+               (hdr_flags & VIDEO_FLAG_HDR10_SUPPORT) != 0,
+               (hdr_flags & VIDEO_FLAG_SCRGB_SUPPORT) != 0);
       }
       else
       {
-         vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+         vk->context.flags &= ~(VK_CTX_FLAG_HDR_ENABLE | VK_CTX_FLAG_HDR_SCRGB);
+         vk->hdr_serves     = vulkan_hdr_surface_serves(0, 0, 0);
       }
 
       if (!(vk->context.flags & VK_CTX_FLAG_HDR_ENABLE))
@@ -3979,6 +5838,15 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
       composite                = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
 
    old_swapchain               = vk->swapchain;
+#ifdef __SWITCH2__
+   if (     old_swapchain == VK_NULL_HANDLE
+         && sw2_kept_swapchain != VK_NULL_HANDLE
+         && sw2_kept_device == vk->context.device)
+   {
+      old_swapchain      = sw2_kept_swapchain;
+      sw2_kept_swapchain = VK_NULL_HANDLE;
+   }
+#endif
 
 #if defined(_WIN32) && !defined(__WINRT__)
    if (ss->dxgi_present && !vk->dxgi_failed && vk->wsi_type == VULKAN_WSI_WIN32)
@@ -4000,6 +5868,9 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
          {
             vk->context.swap_interval = swap_interval;
             vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
+#ifdef VULKAN_HDR_SWAPCHAIN
+            video_driver_set_hdr_main_serves(vk->hdr_serves);
+#endif
             return true;
          }
          /* The resize drained submissions; keep their synchronization objects. */
@@ -4078,6 +5949,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
                vk->context.swapchain_colour_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
                ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
                ? 2 : 0));
+         video_driver_set_hdr_main_serves(vk->hdr_serves);
 #else
          video_driver_set_hdr_output_mode(0);
 #endif
@@ -4127,7 +5999,10 @@ dxgi_unavailable:
 #ifdef VK_USE_PLATFORM_WIN32_KHR
    if (vk->fse_supported)
    {
-      hmonitor                = MonitorFromWindow(GetActiveWindow(), MONITOR_DEFAULTTONEAREST);
+      /* The surface's own window: the active one may be another of
+       * this thread's, or none */
+      hmonitor                = MonitorFromWindow((HWND)vk->dxgi_window,
+            MONITOR_DEFAULTTONEAREST);
       fse_win32_info.hmonitor = hmonitor;
       fse_info.pNext          = &fse_win32_info;
       info.pNext              = &fse_info;
@@ -4170,6 +6045,9 @@ dxgi_unavailable:
       {
          RARCH_ERR("[Vulkan] Failed to create swapchain (err = %d).\n",
                (int)res);
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(ANDROID)
+         vulkan_custom_driver_result(res);
+#endif
          /* Leave the context in the same "no swapchain yet" state the
           * zero-extent path uses, so the acquire path retries the
           * create on a later frame instead of presenting to a retired
@@ -4305,6 +6183,9 @@ dxgi_unavailable:
     * the first acquire from the new one. */
    vk->context.current_swapchain_index = 0;
    vulkan_create_wait_fences(vk);
+#ifdef __APPLE__
+   vk->acquire_timeout_us              = vulkan_mailbox_timeout_us();
+#endif
 
    if (vk->flags & VK_DATA_FLAG_EMULATING_MAILBOX)
    {
@@ -4320,46 +6201,12 @@ dxgi_unavailable:
    vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
 
 #ifdef VULKAN_HDR_SWAPCHAIN
-   /* Signal SMPTE-2086 mastering-display metadata to the compositor for an
-    * HDR10 swapchain. Best-effort: only when VK_EXT_hdr_metadata was enabled
-    * (set_hdr_metadata non-NULL) and the swapchain is an HDR10 surface.
-    * Uses Rec.2020 primaries (matching the D3D path) and RetroArch's
-    * configured output-luminance range. Touches no formats or pipelines, so
-    * a wrong or ignored value at worst affects display tone mapping. */
-   /* MoltenVK before 1.3.0 over-releases the autoreleased CAEDRMetadata
-    * and NSData objects it creates inside MVKSwapchain::setHDRMetadataEXT()
-    * (upstream commits 3b77dea and 8caa1d5, first shipped in 1.3.0); the
-    * pending autoreleases then crash the main-thread pool drain shortly
-    * after the call.  MoltenVK encodes driverVersion as
-    * major * 10000 + minor * 100 + patch, so 1.3.0 is 10300.  Skipping
-    * the call on affected versions only omits the SMPTE-2086 mastering
-    * hint; the layer colour space and EDR flag are still derived from
-    * the swapchain colour space by MoltenVK itself. */
-   if (     vk->set_hdr_metadata
-         && (vk->context.flags & VK_CTX_FLAG_HDR_ENABLE)
-         && vulkan_is_hdr10_format(vk->context.swapchain_format)
-         && !(   vk->wsi_type == VULKAN_WSI_MVK_MACOS
-              && vk->context.gpu_properties.driverVersion < 10300))
    {
-      VkHdrMetadataEXT meta;
-      meta.sType                     = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-      meta.pNext                     = NULL;
-      /* Rec.2020 display primaries and D65 white point. */
-      meta.displayPrimaryRed.x       = 0.708f;
-      meta.displayPrimaryRed.y       = 0.292f;
-      meta.displayPrimaryGreen.x     = 0.170f;
-      meta.displayPrimaryGreen.y     = 0.797f;
-      meta.displayPrimaryBlue.x      = 0.131f;
-      meta.displayPrimaryBlue.y      = 0.046f;
-      meta.whitePoint.x              = 0.3127f;
-      meta.whitePoint.y              = 0.3290f;
-      /* 1000 nits unless Use Display Peak supplies the display's */
-      meta.maxLuminance              = ss->display_peak > 0.0f
-            ? ss->display_peak : 1000.0f;
-      meta.minLuminance              = 0.001f;
-      meta.maxContentLightLevel      = meta.maxLuminance;
-      meta.maxFrameAverageLightLevel = meta.maxLuminance;
-      vk->set_hdr_metadata(vk->context.device, 1, &vk->swapchain, &meta);
+      PFN_vkSetHdrMetadataEXT set_hdr_metadata =
+         vulkan_hdr_metadata_entry(vk);
+      if (set_hdr_metadata)
+         vulkan_hdr_metadata_send(set_hdr_metadata, vk->context.device,
+               vk->swapchain, ss->display_peak);
    }
 #endif
 
@@ -4368,6 +6215,7 @@ dxgi_unavailable:
          vk->context.swapchain_colour_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
          ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
          ? 2 : 0));
+   video_driver_set_hdr_main_serves(vk->hdr_serves);
 #else
    video_driver_set_hdr_output_mode(0);
 #endif
@@ -4381,7 +6229,7 @@ static void vulkan_swapchain_settings_init(vulkan_swapchain_settings_t *ss)
 {
    settings_t *settings    = config_get_ptr();
    ss->display_peak        = video_driver_hdr_metadata_peak(0.0f);
-   ss->hdr_mode            = settings->uints.video_hdr_mode;
+   ss->hdr_mode            = video_driver_hdr_main()->mode;
    ss->bit_depth           = settings->uints.video_swapchain_bit_depth;
    ss->max_images          = settings->uints.video_max_swapchain_images;
    ss->fse_negotiation     = settings->uints.video_fse_negotiation;
@@ -4405,11 +6253,11 @@ static bool vulkan_context_openxr_instance_exts_ok(vulkan_openxr_t *xr)
    n = vulkan_openxr_instance_extensions(xr, xr_exts, VULKAN_OPENXR_MAX_EXTS);
    if (!n)
       return true;
-   if (     vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS
+   if (     vulkan_instance_extension_properties(&count, NULL) != VK_SUCCESS
          || !count
          || !(props = (VkExtensionProperties*)malloc(count * sizeof(*props))))
       return false;
-   if (vkEnumerateInstanceExtensionProperties(NULL, &count, props) != VK_SUCCESS)
+   if (vulkan_instance_extension_properties(&count, props) != VK_SUCCESS)
       ok = false;
    for (i = 0; ok && i < n; i++)
       ok = vulkan_find_extensions(&xr_exts[i], 1, props, count);
@@ -4462,9 +6310,148 @@ static void vulkan_context_openxr_init(gfx_ctx_vulkan_data_t *vk,
    if (     vk->context.xr && enable1
          && !vulkan_context_openxr_instance_exts_ok(vk->context.xr))
    {
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+      /* Likely the custom driver's doing: the system one gets the headset. */
+      if (vulkan_custom_icd)
+      {
+         vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_XR_UNSUPPORTED);
+         return;
+      }
+#endif
       vulkan_openxr_drop(vk->context.xr);
       vk->context.xr = NULL;
    }
+}
+#endif
+
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(ANDROID)
+/* The hook knows whether the custom library or the system driver
+ * answered; the custom one also has to see a GPU. */
+static bool vulkan_context_custom_driver_ok(gfx_ctx_vulkan_data_t *vk)
+{
+   VkPhysicalDevice gpu = VK_NULL_HANDLE;
+   uint32_t count       = 1;
+   VkResult res         = vkEnumeratePhysicalDevices(
+         vk->context.instance, &count, &gpu);
+
+   if ((res != VK_SUCCESS && res != VK_INCOMPLETE) || !count || !gpu)
+   {
+      RARCH_WARN("[Vulkan] Custom driver found no GPU (result %d, count %u).\n",
+            (int)res, (unsigned)count);
+      count = 0;
+   }
+   return vulkan_custom_driver_answered(count);
+}
+#endif
+
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(__APPLE__)
+/* The vk_icdGetInstanceProcAddr of the driver opened in MoltenVK's place. */
+static PFN_vkGetInstanceProcAddr vulkan_custom_icd_gipa;
+
+/* The loader lists layers itself and never asks a driver: without one
+ * there are none. */
+static VKAPI_ATTR VkResult VKAPI_CALL vulkan_custom_icd_instance_layers(
+      uint32_t *count, VkLayerProperties *props)
+{
+   (void)props;
+   *count = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vulkan_custom_icd_device_layers(
+      VkPhysicalDevice gpu, uint32_t *count, VkLayerProperties *props)
+{
+   (void)gpu;
+   (void)props;
+   *count = 0;
+   return VK_SUCCESS;
+}
+
+/* The driver's entry points, and the loader's layer answers where the
+ * driver has none (KosmicKrisp): the symbol wrapper requires both. */
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vulkan_custom_icd_proc_addr(
+      VkInstance instance, const char *name)
+{
+   PFN_vkVoidFunction fn;
+   /* As a loader does: a core that fetches it again keeps the layer
+    * answers. */
+   if (string_is_equal(name, "vkGetInstanceProcAddr"))
+      return (PFN_vkVoidFunction)vulkan_custom_icd_proc_addr;
+   fn = vulkan_custom_icd_gipa(instance, name);
+   if (fn)
+      return fn;
+   if (string_is_equal(name, "vkEnumerateInstanceLayerProperties"))
+      return (PFN_vkVoidFunction)vulkan_custom_icd_instance_layers;
+   if (string_is_equal(name, "vkEnumerateDeviceLayerProperties"))
+      return (PFN_vkVoidFunction)vulkan_custom_icd_device_layers;
+   return NULL;
+}
+
+/* A driver opened without a loader is spoken to as a loader would: the
+ * interface first, then everything through its vk_icdGetInstanceProcAddr. */
+static PFN_vkGetInstanceProcAddr vulkan_custom_icd_no_loader(dylib_t lib)
+{
+   uint32_t version                 = VULKAN_CUSTOM_ICD_INTERFACE;
+   PFN_vkGetInstanceProcAddr gipa   = (PFN_vkGetInstanceProcAddr)
+      dylib_proc(lib, "vk_icdGetInstanceProcAddr");
+   vulkan_icd_negotiate_t negotiate = (vulkan_icd_negotiate_t)
+      dylib_proc(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+   if (!negotiate && gipa)
+      negotiate = (vulkan_icd_negotiate_t)gipa(VK_NULL_HANDLE,
+            "vk_icdNegotiateLoaderICDInterfaceVersion");
+   if (!gipa || !negotiate || negotiate(&version) != VK_SUCCESS)
+   {
+      RARCH_WARN("[Vulkan] Custom driver does not negotiate a loader interface.\n");
+      vulkan_custom_driver_reason(VULKAN_CUSTOM_DRIVER_MSG_MISSING_FEATURES);
+      return NULL;
+   }
+   RARCH_LOG("[Vulkan] Custom driver runs without the Vulkan loader, interface %u.\n",
+         (unsigned)version);
+   vulkan_custom_icd_gipa = gipa;
+   return vulkan_custom_icd_proc_addr;
+}
+#endif
+
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+/* The custom driver failed before its surface: init once more. Its path
+ * is now off for the session, so this one gets the system driver. */
+static bool vulkan_context_init_system(gfx_ctx_vulkan_data_t *vk,
+      enum vulkan_wsi_type type)
+{
+#if defined(HAVE_OPENXR) && !defined(ANDROID)
+   /* The runtime's objects first; the system init makes them again. */
+   vulkan_openxr_free(vk->context.xr);
+   vk->context.xr = NULL;
+#endif
+   if (vk->context.instance)
+   {
+      PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)
+         vulkan_symbol_wrapper_instance_proc_addr()(vk->context.instance,
+               "vkDestroyInstance");
+#ifdef VULKAN_DEBUG
+      if (vk->context.debug_callback)
+         vkDestroyDebugUtilsMessengerEXT(vk->context.instance,
+               vk->context.debug_callback, NULL);
+      vk->context.debug_callback = VK_NULL_HANDLE;
+#endif
+      if (destroy)
+         destroy(vk->context.instance, NULL);
+      vk->context.instance = VK_NULL_HANDLE;
+   }
+#ifndef ANDROID
+   /* With no instance to destroy, the loader still holds the drivers it
+    * preloaded next to the custom one: unload it before the retry. A
+    * driver opened in MoltenVK's place is failed()'s to close. */
+   if (vulkan_library)
+   {
+      if (!vulkan_library_custom)
+         dylib_close(vulkan_library);
+      vulkan_library        = NULL;
+      vulkan_library_custom = false;
+   }
+#endif
+   vulkan_custom_driver_failed();
+   return vulkan_context_init(vk, type);
 }
 #endif
 
@@ -4477,6 +6464,9 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
    video_driver_state_t *video_st = video_state_get_ptr();
    struct retro_hw_render_context_negotiation_interface_vulkan
                            *iface = (struct retro_hw_render_context_negotiation_interface_vulkan*)video_st->hw_render_context_negotiation;
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   bool custom_driver             = false;
+#endif
 
    if (iface && iface->interface_type != RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN)
    {
@@ -4493,6 +6483,45 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
    vk->wsi_type = type;
    vulkan_swapchain_settings_init(&vk->context.swapchain_settings);
 
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#ifdef ANDROID
+   /* A kept instance keeps the loader it was made with. */
+   if (!cached_instance_vk)
+   {
+      dylib_t custom = vulkan_custom_driver_open();
+      if (     vulkan_library != custom
+            && (custom || vulkan_library_custom))
+      {
+         if (vulkan_library && !vulkan_library_custom)
+            dylib_close(vulkan_library);
+         vulkan_library = custom;
+      }
+      vulkan_library_custom = (custom != NULL);
+      custom_driver         = vulkan_library_custom;
+   }
+   else
+      vulkan_custom_driver_kept();
+#else
+   vulkan_custom_icd = NULL;
+   if (cached_instance_vk)
+      vulkan_custom_driver_kept();
+#ifdef __APPLE__
+   /* A failed init can leave its driver open: open() decides again. */
+   else if (vulkan_library)
+   {
+      if (!vulkan_library_custom)
+         dylib_close(vulkan_library);
+      vulkan_library        = NULL;
+      vulkan_library_custom = false;
+   }
+#endif
+#endif
+#endif
+
+#ifdef __SWITCH2__
+   /* OunceVK is linked in: there is no loader to open */
+   GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)vkGetInstanceProcAddr;
+#else
    if (!vulkan_library)
    {
 #ifdef _WIN32
@@ -4505,13 +6534,26 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
          int use_mab                      = settings->bools.video_use_metal_arg_buffers;
          setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", use_mab ? "1" : "0", 1);
       }
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      /* A custom driver runs in MoltenVK's place, loader or not:
+       * MoltenVK speaks loader interface 5, and the loader's direct
+       * driver loading needs 7. SDL3 makes its surface through its own
+       * Vulkan library, so vk_sdl3 gets the system driver. */
+      if ((vulkan_library = vulkan_custom_driver_open_no_loader(
+                  type != VULKAN_WSI_SDL3)))
+      {
+         vulkan_library_custom = true;
+         custom_driver         = true;
+      }
+#endif
       /* Try Vulkan loader first (enables validation layers if installed).
        * Falls back to MoltenVK directly if loader not available. The
        * loads are attempted in order without an availability check: a
        * dylib_load that cannot succeed on an older OS fails and falls
        * through exactly as the check would have, and a plain C file
        * has no business carrying clang's availability runtime. */
-      vulkan_library = dylib_load("libvulkan.dylib");
+      if (!vulkan_library)
+         vulkan_library = dylib_load("libvulkan.dylib");
       if (!vulkan_library)
          vulkan_library = dylib_load("MoltenVK");
       if (!vulkan_library)
@@ -4533,20 +6575,52 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
 
    GetInstanceProcAddr =
       (PFN_vkGetInstanceProcAddr)dylib_proc(vulkan_library, "vkGetInstanceProcAddr");
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(__APPLE__)
+   if (vulkan_library_custom)
+   {
+      GetInstanceProcAddr = vulkan_custom_icd_no_loader(vulkan_library);
+      /* It said why; no loader is involved. */
+      if (!GetInstanceProcAddr && custom_driver)
+         return vulkan_context_init_system(vk, type);
+   }
+#endif
 
    if (!GetInstanceProcAddr)
    {
       RARCH_ERR("[Vulkan] Failed to load vkGetInstanceProcAddr symbol, broken loader?\n");
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      if (custom_driver)
+         return vulkan_context_init_system(vk, type);
+#endif
       return false;
    }
+
+#endif
 
    vulkan_symbol_wrapper_init(GetInstanceProcAddr);
 
    if (!vulkan_symbol_wrapper_load_global_symbols())
    {
       RARCH_ERR("[Vulkan] Failed to load global Vulkan symbols, broken loader?\n");
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      if (custom_driver)
+         return vulkan_context_init_system(vk, type);
+#endif
       return false;
    }
+
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID) && !defined(__APPLE__)
+   /* After the loader: open() asks it for direct driver loading. macOS
+    * opened it above, in MoltenVK's place. */
+   if (!cached_instance_vk)
+   {
+      dylib_t custom = vulkan_custom_driver_open();
+      if (custom)
+         vulkan_custom_icd = (PFN_vkGetInstanceProcAddrLUNARG)
+            dylib_proc(custom, "vk_icdGetInstanceProcAddr");
+      custom_driver = (vulkan_custom_icd != NULL);
+   }
+#endif
 
    prog_name              = msg_hash_to_str(MSG_PROGRAM);
    app.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -4619,6 +6693,11 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
    {
       vk->context.instance = cached_instance_vk;
       cached_instance_vk   = NULL;
+      vk->context.properties2_instance = vk->context.instance;
+      vk->context.instance_api_version = cached_instance_api_vk;
+#ifdef HAVE_VAAPI
+      vk->context.instance_properties2 = cached_instance_properties2_vk;
+#endif
       /* Only the create wrapper sees the enabled extensions. */
       if (cached_instance_hdr_vk)
          vk->context.flags |=  VK_CTX_FLAG_HDR_SUPPORT;
@@ -4650,6 +6729,10 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
       if (vk->context.instance == VK_NULL_HANDLE)
       {
          RARCH_ERR("[Vulkan] Failed to create Vulkan instance.\n");
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+         if (custom_driver)
+            return vulkan_context_init_system(vk, type);
+#endif
          return false;
       }
    }
@@ -4684,8 +6767,17 @@ bool vulkan_context_init(gfx_ctx_vulkan_data_t *vk,
    if (!vulkan_load_instance_symbols(vk))
    {
       RARCH_ERR("[Vulkan] Failed to load instance symbols.\n");
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      if (custom_driver)
+         return vulkan_context_init_system(vk, type);
+#endif
       return false;
    }
+
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && defined(ANDROID)
+   if (custom_driver && !vulkan_context_custom_driver_ok(vk))
+      return vulkan_context_init_system(vk, type);
+#endif
 
    return true;
 }
@@ -4696,12 +6788,30 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
 {
    video_driver_state_t *video_st = video_state_get_ptr();
    uint32_t video_st_flags        = 0;
+   bool kept_untold               = false;
+#ifdef __SWITCH2__
+   bool sw2_keep                  = false;
+#endif
+#ifdef VULKAN_SESSION_CACHE
+   VkResult session_idle = VK_NOT_READY;
+#endif
+#if defined(ANDROID) && defined(HAVE_THREADS)
+   VkResult recording_idle = VK_NOT_READY;
+#endif
 #ifdef HAVE_OPENXR
    /* Its thread uses the queue, which is drained below. */
    vulkan_openxr_stop(vk->context.xr);
 #endif
    if (!vk->context.instance)
    {
+#ifdef VULKAN_SESSION_CACHE
+      if (!((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags)
+               & VIDEO_FLAG_KEEP_VULKAN_SESSION))
+         vulkan_session_discard();
+#endif
+#ifdef HAVE_TEMPORAL_UPSCALER
+      vulkan_session_release(&vk->context);
+#endif
 #ifdef HAVE_OPENXR
       vulkan_openxr_free(vk->context.xr);
       vk->context.xr = NULL;
@@ -4709,12 +6819,86 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       return;
    }
 
+   video_st_flags              = (uint32_t)retro_atomic_load_relaxed_int(&video_st->flags);
+
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   if (vulkan_android_cache_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+#endif
+#ifdef HAVE_VAAPI
+   if (vaapi_hevc_vulkan_cache_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+#endif
+#if defined(ANDROID) && defined(HAVE_THREADS)
+   if (record_android_capture_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+#endif
+   if (vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+   kept_untold = (video_st_flags & VIDEO_FLAG_CACHE_CONTEXT) != 0;
+
    if (vk->context.device)
-      vkDeviceWaitIdle(vk->context.device);
+   {
+      /* Not drained under a core that keeps its context: it is not
+       * told of this, and its threads go on submitting under
+       * queue_lock, which a device-wide idle does not take. Everything
+       * queued so far is waited by fence instead. */
+      if (kept_untold)
+      {
+         vk->context.present_pending = vk->context.queue != VK_NULL_HANDLE;
+#ifdef VULKAN_SESSION_CACHE
+         session_idle =
+#endif
+            vulkan_context_wait_frames(vk);
+      }
+      else
+      {
+#ifdef __APPLE__
+         /* MoltenVK before 1.2.11 idles without what is still on its
+          * asynchronous submission queue; a fence behind that is not. */
+         vk->context.present_pending = true;
+         vulkan_context_wait_frames(vk);
+#endif
+#if defined(ANDROID) && defined(HAVE_THREADS)
+         recording_idle =
+#endif
+#ifdef VULKAN_SESSION_CACHE
+         session_idle =
+#endif
+            vkDeviceWaitIdle(vk->context.device);
+      }
+   }
+#if defined(ANDROID) && defined(HAVE_THREADS)
+   /* Retire capture children before their device, including failed drains. */
+   if (vk->context.device
+         && !record_android_capture_device_prepare(vk->context.device,
+               recording_idle == VK_SUCCESS
+                  || recording_idle == VK_ERROR_DEVICE_LOST))
+   {
+      RARCH_ERR("[Vulkan] Recording children still owned; retaining device.\n");
+      return;
+   }
+#endif
    /* Drained above; the fence would only be waited on again. */
    vk->context.present_pending = false;
 
+#ifdef __SWITCH2__
+   /* The default NWindow takes one producer: the surface and its
+    * swapchain stay for the next Vulkan context, and only for one */
+   sw2_keep = destroy_surface
+      && vk->vk_surface != VK_NULL_HANDLE
+      && !(vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
+      && string_is_equal(config_get_ptr()->arrays.video_driver, "vulkan");
+   sw2_keep_swapchain_now = sw2_keep;
+   if (sw2_keep)
+      video_st_flags |= VIDEO_FLAG_CACHE_CONTEXT;
+#endif
    vulkan_destroy_swapchain(vk);
+#ifdef __SWITCH2__
+   sw2_keep_swapchain_now = false;
+#endif
    vulkan_low_latency_device_deinit(vk);
 
    if (vk->context.present_fence != VK_NULL_HANDLE)
@@ -4726,8 +6910,22 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
    if (     destroy_surface
          && (vk->vk_surface != VK_NULL_HANDLE))
    {
+#ifdef __SWITCH2__
+      if (sw2_keep)
+      {
+         sw2_kept_surface  = vk->vk_surface;
+         sw2_kept_instance = vk->context.instance;
+      }
+      else
+      {
+         sw2_kept_release(vk, false);
+         vkDestroySurfaceKHR(vk->context.instance,
+               vk->vk_surface, NULL);
+      }
+#else
       vkDestroySurfaceKHR(vk->context.instance,
             vk->vk_surface, NULL);
+#endif
       vk->vk_surface = VK_NULL_HANDLE;
    }
 
@@ -4736,14 +6934,59 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       vkDestroyDebugUtilsMessengerEXT(vk->context.instance, vk->context.debug_callback, NULL);
 #endif
 
-   video_st_flags              = (uint32_t)retro_atomic_load_relaxed_int(&video_st->flags);
-
+#ifdef VULKAN_SESSION_CACHE
+   if (kept_dlss_borrowed_instance == vk->context.instance
+         || !(video_st_flags & VIDEO_FLAG_KEEP_VULKAN_SESSION)
+         || (vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
+         || session_idle == VK_ERROR_DEVICE_LOST
+         || config_get_ptr()->uints.video_temporal_upscaler != VIDEO_TEMPORAL_UPSCALER_DLSS)
+      vulkan_session_discard();
+   if (     (video_st_flags & VIDEO_FLAG_KEEP_VULKAN_SESSION)
+         && !(video_st_flags & VIDEO_FLAG_CACHE_CONTEXT)
+         && !(vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
+         && session_idle == VK_SUCCESS
+         && config_get_ptr()->uints.video_temporal_upscaler == VIDEO_TEMPORAL_UPSCALER_DLSS
+#ifdef HAVE_OPENXR
+         && !vk->context.xr
+#endif
+         && destroy_surface
+         && vk->context.session_upscaler
+         && vk->context.session_instance_key
+         && vk->context.session_device_key)
+   {
+      if (vk->context.destroy_device)
+         vk->context.destroy_device();
+      vk->context.destroy_device = NULL;
+      vulkan_session_discard();
+      vulkan_session_move(&kept_dlss_session, &vk->context);
+      kept_dlss_session.instance = vk->context.instance;
+      kept_dlss_session.device   = vk->context.device;
+      kept_dlss_session.gpu      = vk->context.gpu;
+      kept_dlss_destroy_device   = vkDestroyDevice;
+      kept_dlss_destroy_instance = vkDestroyInstance;
+      video_upscaler_set_cached_retire(vulkan_session_discard);
+      vk->context.instance = VK_NULL_HANDLE;
+      vk->context.device   = VK_NULL_HANDLE;
+      RARCH_LOG("[Vulkan] Keeping DLSS device and NGX session.\n");
+   }
+   else
+#endif
    if (video_st_flags & VIDEO_FLAG_CACHE_CONTEXT)
    {
+#ifdef HAVE_TEMPORAL_UPSCALER
+      vulkan_session_move(&cached_upscaler_session, &vk->context);
+#endif
       cached_device_vk         = vk->context.device;
       cached_gpu_vk            = vk->context.gpu;
       cached_gpu_index_vk      = vk->context.gpu_index;
       cached_instance_vk       = vk->context.instance;
+      cached_instance_api_vk   = vk->context.properties2_instance == vk->context.instance
+            ? vk->context.instance_api_version : 0;
+#ifdef HAVE_VAAPI
+      cached_prime_import_vk   = vk->context.prime_import_device;
+      cached_instance_properties2_vk = vk->context.properties2_instance == vk->context.instance
+            && vk->context.instance_properties2;
+#endif
       cached_destroy_device_vk = vk->context.destroy_device;
       cached_instance_hdr_vk   =
          (vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT) ? true : false;
@@ -4755,6 +6998,18 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       cached_video_vk[3]       = vk->context.video_lanes;
       cached_video_vk[4]       = vk->context.video_codec_operations;
       cached_video_vk[5]       = vk->context.flags & VK_CTX_FLAG_VIDEO_GENERAL;
+      cached_recording_vk[0] = vk->context.recording_device ? 1 : 0;
+      cached_recording_vk[1] = vk->context.recording_family;
+      cached_recording_vk[2] = vk->context.recording_queue_index;
+      cached_recording_vk[3] = vk->context.recording_storage_images ? 1 : 0;
+      cached_recording_vk[4] = vk->context.recording_hevc ? 1 : 0;
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+      cached_android_images_vk = !!(vk->context.flags & VK_CTX_FLAG_ANDROID_IMAGES);
+      cached_android_descriptors_vk = vk->context.android_sampler_descriptors;
+      cached_android_legacy_vk = vk->context.android_legacy_descriptor_budget;
+#endif
 #ifdef HAVE_OPENXR
       cached_xr                = vk->context.xr;
       vk->context.xr           = NULL;
@@ -4762,6 +7017,9 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
    }
    else
    {
+#ifdef HAVE_TEMPORAL_UPSCALER
+      vulkan_session_release(&vk->context);
+#endif
 #ifdef HAVE_OPENXR
       /* The runtime's objects on the device go first. */
       vulkan_openxr_free(vk->context.xr);
@@ -4769,7 +7027,7 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
 #endif
       if (vk->context.device)
       {
-#ifdef HAVE_RMP4
+#if defined(HAVE_RMP4) || defined(HAVE_RWEBM)
          vulkan_video_decode_deinit();
 #endif
          /* Call the frontend's destroy_device callback BEFORE
@@ -4779,20 +7037,74 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
          if (vk->context.destroy_device)
             vk->context.destroy_device();
          vk->context.destroy_device = NULL;
-         vkDestroyDevice(vk->context.device, NULL);
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+         vulkan_android_cache_device_destroying(vk->context.device);
+#endif
+#ifdef HAVE_VAAPI
+         vaapi_hevc_vulkan_cache_device_destroying(vk->context.device);
+#endif
+#ifdef __SWITCH2__
+         sw2_kept_release(vk, false);
+#endif
+#ifdef HAVE_TEMPORAL_UPSCALER
+         if (vk->context.upscaler_device_owner)
+         {
+            vulkan_upscaler_device_release(vk->context.upscaler_device_owner);
+            vk->context.upscaler_device_owner = NULL;
+         }
+         else
+#endif
+            vkDestroyDevice(vk->context.device, NULL);
+#if defined(ANDROID) && defined(HAVE_THREADS)
+         record_android_capture_device_destroyed(vk->context.device);
+#endif
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+         vulkan_android_cache_device_destroyed(vk->context.device);
+#endif
+#ifdef HAVE_VAAPI
+         vaapi_hevc_vulkan_cache_device_destroyed(vk->context.device);
+#endif
          vk->context.device = NULL;
       }
 
       if (vk->context.instance)
       {
-         vkDestroyInstance(vk->context.instance, NULL);
+#ifdef __SWITCH2__
+         sw2_kept_release(vk, true);
+#endif
+#ifdef HAVE_TEMPORAL_UPSCALER
+         if (vk->context.upscaler_instance_owner)
+         {
+            vulkan_upscaler_instance_release(vk->context.upscaler_instance_owner);
+            vk->context.upscaler_instance_owner = NULL;
+         }
+         else
+#endif
+            vkDestroyInstance(vk->context.instance, NULL);
          vk->context.instance = NULL;
 
-         if (vulkan_library)
+#ifndef __SWITCH2__
+         if (vulkan_library
+#ifdef VULKAN_SESSION_CACHE
+               && !kept_dlss_session.instance
+#endif
+               )
          {
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+            /* A linker namespace cannot be unloaded. */
+            if (!vulkan_library_custom)
+               dylib_close(vulkan_library);
+            vulkan_library_custom = false;
+#else
             dylib_close(vulkan_library);
+#endif
             vulkan_library = NULL;
          }
+#endif
       }
    }
 
@@ -4804,20 +7116,7 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
    }
 
 #ifdef HAVE_THREADS
-   /* vulkan_context_init_device() creates a fresh queue_lock on
-    * every bring-up -- including the cached-context path, which
-    * restores the device and then falls through to slock_new() like
-    * any other init -- so the lock's lifetime ends here regardless
-    * of whether the device itself is being cached.  Everything that
-    * takes it (vulkan_present, the frame submission paths) is done
-    * by this point: vkDeviceWaitIdle() ran at the top of this
-    * function.  Freeing it here stops one slock leaking per driver
-    * reinit -- every resolution change and fullscreen toggle. */
-   if (vk->context.queue_lock)
-   {
-      slock_free(vk->context.queue_lock);
-      vk->context.queue_lock = NULL;
-   }
+   vk->context.queue_lock = NULL;
 #endif
 }
 
@@ -5029,8 +7328,8 @@ static void vulkan_low_latency_device_deinit(gfx_ctx_vulkan_data_t *vk)
 #ifdef VULKAN_DXGI_PACING
    vulkan_dxgi_pacing_deinit(vk);
 #endif
-   /* The device is idle and the frame loop is this thread: whatever
-    * was kept for a marker in flight can go. */
+   /* Our frames and presents are done and the frame loop is this
+    * thread: whatever was kept for a marker in flight can go. */
    for (i = 0; i < ll->num_retired; i++)
       vkDestroySwapchainKHR(vk->context.device, ll->retired[i], NULL);
    ll->num_retired = 0;

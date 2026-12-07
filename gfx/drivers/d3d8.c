@@ -106,6 +106,10 @@
 #define D3D8_ARGB4444_FORMAT D3DFMT_A4R4G4B4
 #endif
 
+#ifdef HAVE_THREADS
+#include "../common/cpu_menu_memory.h"
+#endif
+
 typedef struct d3d8_video
 {
    overlay_t *menu;
@@ -174,6 +178,9 @@ typedef struct d3d8_video
     * with a different `rgb32` value.  Defaults to false; the first
     * call will see a NULL tex and create one regardless. */
    bool menu_tex_rgb32;
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_t menu_mem;
+#endif
 
 #ifdef D3D8_VIEWS
    struct
@@ -222,9 +229,19 @@ typedef struct d3d8_renderchain
    const video_info_t *video_info;
    LPDIRECT3DTEXTURE8 tex;
    LPDIRECT3DVERTEXBUFFER8 vertex_buf;
+   /* The frame texture lent to the core (get_current_software_framebuffer):
+    * locked from the loan to the frame that reads it out */
+   uint8_t *lent;
+   /* The frame the texture holds as the core wrote it there, so a redraw
+    * of it uploads nothing; NULL once anything else is written */
+   const uint8_t *held;
    unsigned last_dims;
    void *vertex_decl;
    unsigned tex_dims;
+   unsigned lent_pitch;
+   unsigned lent_dims;
+   /* The size of the frame the texture was last cleared around */
+   unsigned content_dims;
    uint64_t frame_count;
 } d3d8_renderchain_t;
 
@@ -515,13 +532,44 @@ static void d3d8_set_vertices(
    }
 }
 
+/* The loan back: unlocked, what the core wrote going up with the texture */
+static void d3d8_sw_fb_unlock(d3d8_renderchain_t *chain)
+{
+   if (!chain->lent)
+      return;
+   IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)chain->tex, 0);
+   chain->lent = NULL;
+}
+
+/* Past @dims cleared, after a frame of another size: the whole texture
+ * locked once, its frame left as it is */
+static void d3d8_clear_past(d3d8_renderchain_t *chain, unsigned dims)
+{
+   D3DLOCKED_RECT lr;
+   unsigned y;
+   size_t row     = (size_t)VIDEO_SCALE_W(dims) * chain->pixel_size;
+   size_t tex_row = (size_t)VIDEO_SCALE_W(chain->tex_dims)
+      * chain->pixel_size;
+   if (IDirect3DTexture8_LockRect((LPDIRECT3DTEXTURE8)chain->tex, 0, &lr,
+            NULL, D3DLOCK_NOSYSLOCK) != D3D_OK || !lr.pBits)
+      return;
+   if (row < tex_row)
+      for (y = 0; y < VIDEO_SCALE_H(dims); y++)
+         memset((uint8_t*)lr.pBits + (size_t)y * lr.Pitch + row, 0,
+               tex_row - row);
+   for (y = VIDEO_SCALE_H(dims); y < VIDEO_SCALE_H(chain->tex_dims); y++)
+      memset((uint8_t*)lr.pBits + (size_t)y * lr.Pitch, 0, tex_row);
+   IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)chain->tex, 0);
+}
+
 static void d3d8_blit_to_texture(
       d3d8_renderchain_t *chain,
       const void *frame,
       unsigned width, unsigned height, unsigned pitch)
 {
-   D3DLOCKED_RECT d3dlr;
-   D3DLOCKED_RECT *lr         = &d3dlr;
+   D3DLOCKED_RECT lr;
+   RECT r;
+   unsigned dims              = VIDEO_SCALE_PACK(width, height);
    LPDIRECT3DDEVICE8 d3dr     = (LPDIRECT3DDEVICE8)chain->dev;
    LPDIRECT3DTEXTURE8 tex     = (LPDIRECT3DTEXTURE8)chain->tex;
 #ifdef _XBOX
@@ -530,31 +578,61 @@ static void d3d8_blit_to_texture(
    D3DDevice_SetSoftDisplayFilter(settings->bools.video_soft_filter);
 #endif
 
-   if (chain->last_dims != VIDEO_SCALE_PACK(width, height))
-   {
-      if (IDirect3DTexture8_LockRect(tex, 0, lr,
-               NULL, D3DLOCK_NOSYSLOCK) == D3D_OK)
-      {
-         memset(lr->pBits, 0,
-               VIDEO_SCALE_H(chain->tex_dims) * lr->Pitch);
-         IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)tex, 0);
-      }
-   }
-
    /* Set the texture to NULL so D3D doesn't complain about it being in use... */
    IDirect3DDevice8_SetTexture(d3dr, 0, NULL);
 
-   if (IDirect3DTexture8_LockRect(tex, 0, &d3dlr, NULL, 0) == D3D_OK)
+   /* Written where the upload would have copied to: nothing to copy */
+   if (     chain->lent
+         && (const uint8_t*)frame == chain->lent
+         && pitch  == chain->lent_pitch
+         && width  <= VIDEO_SCALE_W(chain->lent_dims)
+         && height <= VIDEO_SCALE_H(chain->lent_dims))
+   {
+      d3d8_sw_fb_unlock(chain);
+      if (chain->content_dims != dims)
+         d3d8_clear_past(chain, dims);
+      chain->content_dims = dims;
+      chain->held      = (const uint8_t*)frame;
+      return;
+   }
+   /* The frame the texture already holds, drawn again */
+   if (     !chain->lent && chain->held
+         && (const uint8_t*)frame == chain->held
+         && chain->content_dims == dims)
+      return;
+   /* A loan the core did not push: what it left is overwritten below */
+   if (chain->lent)
+   {
+      d3d8_sw_fb_unlock(chain);
+      chain->content_dims = 0;
+   }
+   chain->held = NULL;
+
+   if (chain->content_dims != dims)
+   {
+      if (IDirect3DTexture8_LockRect(tex, 0, &lr,
+               NULL, D3DLOCK_NOSYSLOCK) == D3D_OK)
+      {
+         memset(lr.pBits, 0,
+               VIDEO_SCALE_H(chain->tex_dims) * lr.Pitch);
+         IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)tex, 0);
+      }
+      chain->content_dims = dims;
+   }
+
+   /* Only the frame's rectangle: a managed texture sends what was locked */
+   r.left   = 0;
+   r.top    = 0;
+   r.right  = (LONG)width;
+   r.bottom = (LONG)height;
+   if (IDirect3DTexture8_LockRect(tex, 0, &lr, &r, 0) == D3D_OK)
    {
       unsigned y;
-      unsigned pixel_size = chain->pixel_size;
+      size_t row = (size_t)width * chain->pixel_size;
 
       for (y = 0; y < height; y++)
-      {
-         const uint8_t *in = (const uint8_t*)frame + y * pitch;
-         uint8_t      *out = (uint8_t*)lr->pBits + y * lr->Pitch;
-         memcpy(out, in, width * pixel_size);
-      }
+         memcpy((uint8_t*)lr.pBits + (size_t)y * lr.Pitch,
+               (const uint8_t*)frame + (size_t)y * pitch, row);
       IDirect3DTexture8_UnlockRect(tex, 0);
    }
 }
@@ -586,10 +664,13 @@ static void d3d8_render(
          D3DSURFACE_DESC desc;
          IDirect3DTexture8_GetLevelDesc(tex, 0, &desc);
          IDirect3DDevice8_SetTexture(d3dr, 0, NULL);
+         d3d8_sw_fb_unlock(chain);
          IDirect3DTexture8_Release(chain->tex);
-         chain->tex       = tex;
-         chain->tex_dims  = VIDEO_SCALE_PACK(desc.Width, desc.Height);
-         chain->last_dims = 0;
+         chain->tex          = tex;
+         chain->tex_dims     = VIDEO_SCALE_PACK(desc.Width, desc.Height);
+         chain->last_dims    = 0;
+         chain->content_dims = 0;
+         chain->held         = NULL;
       }
       else
       {
@@ -1138,10 +1219,13 @@ static void gfx_display_d3d8_draw_pipeline(
    if (ca)
       draw->coords   = ca;
 
-   switch (draw->pipeline_id)
+   if (!draw->effect)
+      return;
+
+   switch ((((const gfx_display_effect_desc_t*)draw->effect)->flags
+            & GFX_EFFECT_MESH) ? 1 : 0)
    {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
+      case 1:
          /* XMB ribbon: multiplicative blend so the ribbon mesh
           * darkens / tints whatever is behind it. Matches the
           * blend setup d3d10/d3d11 use for the ribbon pass. */
@@ -1153,10 +1237,7 @@ static void gfx_display_d3d8_draw_pipeline(
                D3DRS_ALPHABLENDENABLE, TRUE);
          break;
 
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
+      default:
          /* Snow / bokeh / snowflake: standard alpha blend. The
           * the effect geometry alone won't produce a particle effect
           * without the pixel shader, but at least the blend mode
@@ -1169,12 +1250,16 @@ static void gfx_display_d3d8_draw_pipeline(
          IDirect3DDevice8_SetRenderState(d3d->dev,
                D3DRS_ALPHABLENDENABLE, TRUE);
          break;
-
-      default:
-         /* Unknown pipeline ID — leave blend state alone and let
-          * the regular draw path render whatever was set up. */
-         break;
    }
+}
+
+/* Without shaders an effect is its geometry and its blend, which its
+ * description carries: the description is the program */
+static void *gfx_display_d3d8_effect_install(void *data,
+      const gfx_display_effect_desc_t *desc)
+{
+   (void)data;
+   return (void*)desc;
 }
 
 /* Soft scissor for D3D8.
@@ -1497,7 +1582,7 @@ static void d3d8_font_render_msg(
    float line_height;
    d3d8_font_t  *font  = (d3d8_font_t*)data;
    d3d8_video_t *d3d   = (d3d8_video_t*)userdata;
-   unsigned      width  = 0;
+   float         width  = 0.0f;
    unsigned      height = 0;
    /* Top-down ortho mapping x[0..1]→[-1..1], y[0..1]→[1..-1] so
     * (0,0) is the top-left corner.  D3D uses row-vector convention
@@ -1532,6 +1617,7 @@ static void d3d8_font_render_msg(
       return;
 
    font_driver_resolve_params(params, &rp);
+   width      = width / rp.x_scale;
    x          = rp.x;
    y          = rp.y;
    scale      = rp.scale;
@@ -1946,6 +2032,12 @@ static void d3d8_deinitialize(d3d8_video_t *d3d)
    {
       LPDIRECT3DTEXTURE8      tex = (LPDIRECT3DTEXTURE8)chain->tex;
       LPDIRECT3DVERTEXBUFFER8 vbo = (LPDIRECT3DVERTEXBUFFER8)chain->vertex_buf;
+      /* The cached frame may lie in the texture the core was lent */
+      if (tex && (chain->lent || chain->held))
+      {
+         d3d8_sw_fb_unlock(chain);
+         video_driver_cached_frame_retire();
+      }
       if (tex)
          IDirect3DTexture8_Release(tex);
       if (vbo)
@@ -2296,7 +2388,14 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
       }
 
 #ifdef HAVE_MENU
-      menu_driver_init(info->is_threaded);
+      /* With threaded video a restore runs on the video thread (the
+       * main thread forwards a nonblock change here), at the same time
+       * as the main thread's own menu_driver_init(): two menu inits
+       * building the settings list at once overran it. The menu is the
+       * main thread's, and the menu textures are managed, so they come
+       * through the reset without one. */
+      if (!info->is_threaded)
+         menu_driver_init(info->is_threaded);
 #endif
    }
 
@@ -2539,10 +2638,12 @@ static bool d3d8_init_internal(d3d8_video_t *d3d,
 
    windowed_full         = settings->bools.video_windowed_fullscreen;
 
-   full_x                = (windowed_full || VIDEO_SCALE_W(info->dims)  == 0) ?
-      (mon_rect.right  - mon_rect.left) : VIDEO_SCALE_W(info->dims);
-   full_y                = (windowed_full || VIDEO_SCALE_H(info->dims) == 0) ?
-      (mon_rect.bottom - mon_rect.top)  : VIDEO_SCALE_H(info->dims);
+   full_x                = (windowed_full || VIDEO_SCALE_W(info->dims)  == 0)
+      ? (unsigned)(mon_rect.right  - mon_rect.left)
+      : VIDEO_SCALE_W(info->dims);
+   full_y                = (windowed_full || VIDEO_SCALE_H(info->dims) == 0)
+      ? (unsigned)(mon_rect.bottom - mon_rect.top)
+      : VIDEO_SCALE_H(info->dims);
 #else
    {
       unsigned full_dims;
@@ -2679,6 +2780,21 @@ static void d3d8_free_overlays(d3d8_video_t *d3d)
 }
 #endif
 
+#ifdef HAVE_THREADS
+static void *d3d8_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   d3d8_video_t *vid = (d3d8_video_t*)data;
+   return gfx_cpu_menu_memory_alloc(vid ? &vid->menu_mem : NULL, size, id);
+}
+
+static void d3d8_menu_mem_free(void *data, uintptr_t id)
+{
+   d3d8_video_t *vid = (d3d8_video_t*)data;
+   if (vid)
+      gfx_cpu_menu_memory_free(&vid->menu_mem, id);
+}
+#endif
+
 static void d3d8_free(void *data)
 {
    d3d8_video_t   *d3d = (d3d8_video_t*)data;
@@ -2717,6 +2833,9 @@ static void d3d8_free(void *data)
 #ifndef _XBOX
    win32_monitor_from_window();
    win32_destroy_window();
+#endif
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
 #endif
    free(d3d);
 }
@@ -3092,16 +3211,9 @@ static bool d3d8_views_ui_wanted(d3d8_video_t *d3d,
    bool ui;
    bool per_eye = video_views_ui_per_eye(&video_info->views,
          &video_info->views_layout, true);
-   /* No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
    ui = VIDEO_VIEWS_UI_WANTED(per_eye, d3d->menu && d3d->menu->enabled,
          msg, video_info->statistics_show,
-         video_info->widgets_active && gfx_widgets_visible(video_info));
-#else
-   ui = VIDEO_VIEWS_UI_WANTED(per_eye, d3d->menu && d3d->menu->enabled,
-         msg, video_info->statistics_show, false);
-#endif
+         video_info->widgets_visible);
 #ifdef HAVE_MENU
    ui = ui || (per_eye
          && (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE));
@@ -3313,7 +3425,8 @@ static void d3d8_views_menu_viewport(d3d8_video_t *d3d, unsigned dims)
 {
    struct video_viewport vp;
    D3DVIEWPORT8 out;
-   memset(&vp, 0, sizeof(vp));
+   vp.pos       = 0;
+   vp.dims      = 0;
    vp.full_dims = dims;
    video_driver_update_viewport(&vp, false, d3d->keep_aspect, true);
    out.X        = (VIDEO_POS_X(vp.pos) > 0) ? VIDEO_POS_X(vp.pos) : 0;
@@ -3441,7 +3554,9 @@ static bool d3d8_frame(void *data, const void *frame,
    unsigned frame_width = VIDEO_SCALE_W(dims);
    unsigned frame_height = VIDEO_SCALE_H(dims);
    D3DVIEWPORT8 screen_vp;
+#ifdef HAVE_OVERLAY
    unsigned i                          = 0;
+#endif
    d3d8_video_t *d3d                    = (d3d8_video_t*)data;
    unsigned width                      = VIDEO_SCALE_W(video_info->dims);
    unsigned height                     = VIDEO_SCALE_H(video_info->dims);
@@ -3541,6 +3656,16 @@ static bool d3d8_frame(void *data, const void *frame,
             d3d->video_info.rgb32);
       d3d8_views_render(d3d,
             settings->bools.video_smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+      /* Read where the core wrote it; the frame texture is the upload's
+       * again */
+      if (d3d->renderchain_data)
+      {
+         d3d8_renderchain_t *chain =
+            (d3d8_renderchain_t*)d3d->renderchain_data;
+         d3d8_sw_fb_unlock(chain);
+         chain->content_dims = 0;
+         chain->held         = NULL;
+      }
    }
    else
 #endif
@@ -4148,6 +4273,61 @@ static unsigned d3d8_get_swap_interval_cap(void *data)
    return 4;
 }
 
+/* The next frame's texture, lent to the core to write its frame into:
+ * locked over the size asked for until the frame reads it out */
+static bool d3d8_get_current_software_framebuffer(void *data,
+      struct retro_framebuffer *fb)
+{
+   D3DLOCKED_RECT lr;
+   RECT r;
+   d3d8_video_t       *d3d   = (d3d8_video_t*)data;
+   d3d8_renderchain_t *chain = d3d
+      ? (d3d8_renderchain_t*)d3d->renderchain_data : NULL;
+
+   if (     !chain || !chain->tex || !fb || d3d->needs_restore
+         || !fb->width || !fb->height
+         || fb->width  > VIDEO_SCALE_W(chain->tex_dims)
+         || fb->height > VIDEO_SCALE_H(chain->tex_dims))
+      return false;
+#ifdef D3D8_VIEWS
+   /* Views read the frame where the core left it */
+   if (d3d->views.active)
+      return false;
+#endif
+   if (     chain->lent
+         && (     fb->width  > VIDEO_SCALE_W(chain->lent_dims)
+               || fb->height > VIDEO_SCALE_H(chain->lent_dims)))
+      d3d8_sw_fb_unlock(chain);
+   if (!chain->lent)
+   {
+      IDirect3DDevice8_SetTexture(chain->dev, 0, NULL);
+      r.left   = 0;
+      r.top    = 0;
+      r.right  = (LONG)fb->width;
+      r.bottom = (LONG)fb->height;
+      lr.pBits = NULL;
+      if (     IDirect3DTexture8_LockRect(chain->tex, 0, &lr, &r,
+                  D3DLOCK_NOSYSLOCK) != D3D_OK
+            || !lr.pBits)
+         return false;
+      /* Rewritten from here: it no longer holds the frame it did */
+      chain->held       = NULL;
+      chain->lent       = (uint8_t*)lr.pBits;
+      chain->lent_pitch = (unsigned)lr.Pitch;
+      chain->lent_dims  = VIDEO_SCALE_PACK(fb->width, fb->height);
+   }
+   fb->data         = chain->lent;
+   fb->pitch        = chain->lent_pitch;
+   fb->format       = (chain->pixel_size == 4)
+      ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565;
+#ifdef _XBOX
+   fb->memory_flags = 0;
+#else
+   fb->memory_flags = RETRO_MEMORY_TYPE_CACHED;
+#endif
+   return true;
+}
+
 static const video_poke_interface_t d3d_poke_interface = {
    d3d8_get_flags,
    d3d8_load_texture,
@@ -4173,7 +4353,7 @@ static const video_poke_interface_t d3d_poke_interface = {
    win32_show_cursor,
    NULL, /* grab_mouse_toggle */
    NULL, /* get_current_shader */
-   NULL, /* get_current_software_framebuffer */
+   d3d8_get_current_software_framebuffer,
    NULL, /* get_hw_render_interface */
    NULL, /* set_hdr_menu_nits */
    NULL, /* set_hdr_paper_white_nits */
@@ -4195,14 +4375,38 @@ static const video_poke_interface_t d3d_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    d3d8_update_texture,
-   d3d8_get_swap_interval_cap
-#ifdef D3D8_VIEWS
-   ,
+   d3d8_get_swap_interval_cap,
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   d3d8_set_view_count
+#ifdef D3D8_VIEWS
+   d3d8_set_view_count,
+#else
+   NULL, /* set_view_count */
 #endif
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_ready,
+   d3d8_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   d3d8_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void d3d8_get_poke_interface(void *data,
@@ -4299,6 +4503,12 @@ gfx_display_ctx_driver_t gfx_display_ctx_d3d8 = {
    false,
    true,
    gfx_display_d3d8_scissor_begin,
-   gfx_display_d3d8_scissor_end
+   gfx_display_d3d8_scissor_end,
+   NULL,                                     /* mesh_draw */
+   NULL,                                     /* bloom_begin */
+   NULL,                                     /* bloom_end */
+   NULL,                                     /* bloom_composite */
+   gfx_display_d3d8_effect_install,
+   NULL /* music_upload_row */,
 };
 

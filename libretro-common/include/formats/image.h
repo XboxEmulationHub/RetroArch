@@ -30,8 +30,11 @@
 
 #include <boolean.h>
 #include <formats/video_hw_frame.h>
+#include <formats/video_audio_track.h>
 
 RETRO_BEGIN_DECLS
+
+struct data_transfer;
 
 enum image_process_code
 {
@@ -98,7 +101,8 @@ enum image_type_enum
    IMAGE_TYPE_WEBP,
    IMAGE_TYPE_DDS,
    IMAGE_TYPE_WEBM,
-   IMAGE_TYPE_MP4
+   IMAGE_TYPE_MP4,
+   IMAGE_TYPE_GIF
 };
 
 #define IMAGE_MAX_MIPS 16
@@ -144,7 +148,11 @@ enum texture_gpu_format
    TEXTURE_GPU_FORMAT_SCRGB,
    /* 8-bit YCbCr 4:2:0 on ->planar (I420 or NV12), converted to RGB
     * on the GPU: whether load_texture and update_texture take one. */
-   TEXTURE_GPU_FORMAT_YUV420
+   TEXTURE_GPU_FORMAT_YUV420,
+   /* Capability, not a storage format: YUV420 uploads consume padded
+    * rows without a separate API upload per row. A decoder may lend
+    * its padded planes instead of packing another frame with this. */
+   TEXTURE_GPU_FORMAT_YUV420_STRIDED
 };
 
 /* Numeric mip layout reported by a loader without decoding.  Offsets are
@@ -168,12 +176,14 @@ struct texture_mip
 };
 
 /* Owned, self-contained compressed payload carried on a texture_image.
- * storage holds a private copy of the source file (so the mip pointers
- * outlive the loader's buffer) and doubles as the input for the CPU
+ * storage holds the source file (so the mip pointers outlive the
+ * loader's buffer), a private copy or, with source set, the
+ * data_transfer it was read into, and doubles as the input for the CPU
  * decode fallback in image_texture_realize_rgba(). */
 struct texture_compressed
 {
    void                    *storage;
+   void                    *source;
    size_t                   storage_len;
    struct texture_mip      *mips;
    unsigned                 num_mips;
@@ -215,7 +225,10 @@ enum image_pixfmt
     * is NV12 with 16-bit samples holding 10 bits in the high bits. */
    IMAGE_PIXFMT_I420     = (1 << 7),
    IMAGE_PIXFMT_NV12     = (1 << 8),
-   IMAGE_PIXFMT_P010     = (1 << 9)
+   IMAGE_PIXFMT_P010     = (1 << 9),
+   /* GPU-only Y,Cb,Cr integer samples in an RGBA16F texel. */
+   IMAGE_PIXFMT_YUV8_FP16  = (1 << 10),
+   IMAGE_PIXFMT_YUV10_FP16 = (1 << 11)
 };
 
 #define IMAGE_PIXFMT_PLANAR \
@@ -230,7 +243,8 @@ enum image_pixfmt
  * one */
 #define IMAGE_PIXFMT_BPP(f) \
    (((f) & IMAGE_PIXFMT_FP32) ? 16u \
-   : ((f) & IMAGE_PIXFMT_FP16) ? 8u \
+   : ((f) & (IMAGE_PIXFMT_FP16 | IMAGE_PIXFMT_YUV8_FP16 \
+         | IMAGE_PIXFMT_YUV10_FP16)) ? 8u \
    : ((f) & (IMAGE_PIXFMT_565 | IMAGE_PIXFMT_4444 | IMAGE_PIXFMT_P010)) ? 2u \
    : ((f) & (IMAGE_PIXFMT_I420 | IMAGE_PIXFMT_NV12)) ? 1u : 4u)
 
@@ -288,6 +302,41 @@ image_loader_t *image_loader_new(enum image_type_enum type,
 bool image_loader_start(image_loader_t *l, const void *buf, size_t len,
       size_t avail);
 
+/* Where a row decode's rows go: begin is told the size and returns
+ * the sink's state, or NULL to decline the image; put is shown each
+ * row (4-byte pixels in memory order) once; finish yields the image,
+ * a malloc'd surface, or false; release ends the state either way. */
+struct image_row_sink
+{
+   void *(*begin)(unsigned width, unsigned height, unsigned cap);
+   void  (*put)(void *state, unsigned y, const uint8_t *px);
+   bool  (*finish)(void *state, uint32_t **pixels, unsigned *width,
+         unsigned *height);
+   void  (*release)(void *state);
+};
+
+/* Before image_loader_start: where the decoder has a row decode (PNG,
+ * JPEG, TGA, BMP, lossy WebP) the rows go to @sink with @cap instead of a full-size surface,
+ * the decode running in its steps and against the frontier as ever;
+ * when @sink declines the image at its size, the ordinary decode runs.
+ * 0 or NULL: never. */
+void image_loader_set_row_sink(image_loader_t *l, unsigned cap,
+      const struct image_row_sink *sink);
+
+/* image_texture_scale's downscale as a row sink, for
+ * image_loader_set_row_sink with the cap the image is headed for: an
+ * image that scale would box-reduce goes straight to its capped size,
+ * bit for bit what the scale makes of the whole decode (which then
+ * leaves it as it is), and the full-size surface is never made.
+ * In formats/image_texture_scale.c. */
+extern const struct image_row_sink image_texture_downscale_sink;
+
+/* @dt holds the bytes given to image_loader_start, and may be kept
+ * instead of copied should the image be a compressed payload. Afterwards
+ * image_loader_source_kept() says whether the image now owns @dt. */
+void image_loader_keep_source(image_loader_t *l, void *dt);
+bool image_loader_source_kept(const image_loader_t *l);
+
 /* More of the file has arrived: the first @avail bytes are resident
  * ((size_t)-1: all of them). */
 void image_loader_set_avail(image_loader_t *l, size_t avail);
@@ -328,28 +377,67 @@ void image_loader_free(image_loader_t *l);
 bool image_texture_scale(struct texture_image *img,
       unsigned upscale_threshold, unsigned downscale_cap);
 
+/* image_texture_scale's downscale to @cap of a @w x @h image, fed a
+ * source row at a time instead of a whole decoded surface, so the
+ * full-size image never exists: the box stage sums rows as they come,
+ * and for an image given top-down the sinc stage runs as they come
+ * too, straight into the result.  NULL when the downscale would leave
+ * the image as it is, or there is nothing to gain over the whole
+ * decode.  Rows are 4-byte
+ * pixels in memory order, each given once, top-down or bottom-up;
+ * finish yields what image_texture_scale would have, bit for bit, as
+ * a malloc'd surface the caller owns.  8-bit images only.  In
+ * formats/image_texture_scale.c. */
+typedef struct image_box_rows image_box_rows_t;
+image_box_rows_t *image_box_rows_new(unsigned w, unsigned h, unsigned cap);
+void image_box_rows_put(image_box_rows_t *b, unsigned y,
+      const uint8_t *px);
+bool image_box_rows_finish(image_box_rows_t *b, uint32_t **pixels,
+      unsigned *width, unsigned *height);
+void image_box_rows_free(image_box_rows_t *b);
+
 bool image_texture_load_buffer(struct texture_image *img,
    enum image_type_enum type, void *s, size_t len);
 
-/* The loader run to completion over a whole buffer or a file, with
- * @req naming what the caller takes (NULL: the ordinary image). The
- * abort hook is asked between steps; it may be NULL. False leaves
- * @img empty. */
+/* The loader run to completion over a whole buffer, with @req naming
+ * what the caller takes (NULL: the ordinary image). The abort hook is
+ * asked between steps; it may be NULL. False leaves @img empty. Loading
+ * by path - image_texture_load and the rest - is in
+ * <streams/image_texture_file.h>. */
 bool image_texture_load_buffer_request(struct texture_image *img,
       enum image_type_enum type, const void *buf, size_t len,
       const image_texture_request_t *req,
       bool (*should_abort)(void *ud), void *ud);
-bool image_texture_load_request(struct texture_image *img,
-      const char *path, const image_texture_request_t *req,
-      bool (*should_abort)(void *ud), void *ud);
 
-/* image_texture_load_request answering, from the bytes it read, whether
- * the file is an animated PNG: 1 yes, 0 a still, -1 not a PNG or no
- * decode. Spares a caller that keeps an animation's bytes a second
- * read of every still to ask. @png_probe may be NULL. */
-bool image_texture_load_request_ex(struct texture_image *img,
-      const char *path, const image_texture_request_t *req,
+/* image_texture_load_buffer_request over bytes @keep, a data_transfer,
+ * holds: an image that can go on reading them (a compressed texture)
+ * takes @keep, frees it with itself and sets *@kept; *@png_probe, where
+ * not NULL, says whether the bytes are an animated PNG - 1 yes, 0 a
+ * still, -1 not a PNG or no decode. @keep and @kept may be NULL. */
+bool image_texture_load_buffer_probe(struct data_transfer *keep,
+      bool *kept, struct texture_image *img,
+      enum image_type_enum type, const void *buf, size_t len,
+      const image_texture_request_t *req,
       bool (*should_abort)(void *ud), void *ud, int *png_probe);
+
+/* image_texture_load_buffer_probe with the rows going to @sink with
+ * @cap (image_loader_set_row_sink) where the decoder can: with
+ * image_texture_downscale_sink, the image headed for
+ * image_texture_scale(..., @cap) made at that size, never whole. */
+bool image_texture_load_buffer_sink(struct data_transfer *keep,
+      bool *kept, struct texture_image *img,
+      enum image_type_enum type, const void *buf, size_t len,
+      const image_texture_request_t *req, unsigned cap,
+      const struct image_row_sink *sink);
+
+/* image_texture_load_buffer_sink with an abort hook, asked between
+ * steps as image_texture_load_buffer_request's is (may be NULL) */
+bool image_texture_load_buffer_sink_ex(struct data_transfer *keep,
+      bool *kept, struct texture_image *img,
+      enum image_type_enum type, const void *buf, size_t len,
+      const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud,
+      unsigned cap, const struct image_row_sink *sink);
 
 /* Run @fn for every index below @n, across the cores at once where
  * there are threads: on Apple over the dispatch pool, elsewhere on
@@ -369,27 +457,14 @@ void image_texture_set_run_ex(unsigned n,
       void (*thread_done)(void));
 
 /* Decode the @n files @paths name into @imgs together, each as
- * image_texture_load_request does with @req; a path that is NULL,
- * empty or unreadable leaves its image empty. Returns how many
- * decoded. In formats/image_texture_set.c. */
+ * image_texture_load_request (<streams/image_texture_file.h>) does with
+ * @req; a path that is NULL, empty or unreadable leaves its image
+ * empty. Returns how many decoded. In formats/image_texture_set.c. */
 unsigned image_texture_load_set(const char *const *paths,
       struct texture_image *imgs, unsigned n,
       const image_texture_request_t *req);
 
-/* ->pix10 is an ask on the way in and an answer on the way out: set
- * it before the call to have a decoder that can emit XRGB2101010 do
- * so, and read it after to find out whether it did. Clear on entry
- * means the ordinary 8-bit image, as before. */
-bool image_texture_load(struct texture_image *img, const char *path);
 
-/* image_texture_load with an abort hook: both decode stages are
- * incremental (one chunk / one pass per step) and @should_abort is
- * asked between steps; returning true abandons the decode, which then
- * fails cleanly. For decodes on worker threads that must stop promptly
- * at shutdown or when their result is no longer wanted. @should_abort
- * may be NULL. */
-bool image_texture_load_ex(struct texture_image *img, const char *path,
-      bool (*should_abort)(void *ud), void *ud);
 void image_texture_free(struct texture_image *img);
 
 /* Force a CPU decode of a compressed texture_image into ->pixels (RGBA8).
@@ -432,6 +507,20 @@ void image_transfer_free(void *data, enum image_type_enum type);
 void *image_transfer_new(enum image_type_enum type);
 
 bool image_transfer_start(void *data, enum image_type_enum type);
+
+/* Before image_transfer_start: the decode, sliced and against the
+ * frontier as ever, hands its rows to @done (BGRA, or RGBA as
+ * image_transfer_set_rgba said, in byte order) instead of making an
+ * image, and its IMAGE_PROCESS_END gives no pixels.  @size is told the
+ * size once the header is read; should it decline, the image is made
+ * as without this call.  For the decoders that have a row decode (PNG,
+ * JPEG, TGA, BMP, lossy WebP); NULL for the others or out of memory.  Otherwise the handle the
+ * decoder reads its hooks through, to free() once the transfer is
+ * freed. */
+void *image_transfer_set_rows(void *data, enum image_type_enum type,
+      bool (*size)(void *user, unsigned width, unsigned height),
+      void (*done)(void *user, unsigned y, const uint8_t *px),
+      void *user);
 
 void image_transfer_set_buffer_ptr(
       void *data,
@@ -560,12 +649,24 @@ void *image_transfer_anim_stream_new_hw_avail(void *buf, size_t len,
       size_t avail, enum image_type_enum type, int *need_more,
       size_t *need_lo, size_t *need_hi);
 
+/* Metadata-first GPU-player open. Software preference is unchanged; native-only
+ * candidates are returned without opening a backend. The decoder owner must
+ * call set_hw(true) before advancing such a candidate. Admission can still
+ * fail, including when no native backend is available. */
+void *image_transfer_anim_stream_new_hw_deferred_avail(void *buf, size_t len,
+      size_t avail, enum image_type_enum type, int *need_more,
+      size_t *need_lo, size_t *need_hi);
+
 void image_transfer_anim_stream_free(void *stream,
       enum image_type_enum type);
 
 void image_transfer_anim_stream_get_info(void *stream,
       enum image_type_enum type,
       unsigned *width, unsigned *height, int *num_frames, int *loop_count);
+
+/* Decoder owner: the last movie advance reached clean EOF. */
+bool image_transfer_anim_stream_completed(const void *stream,
+      enum image_type_enum type);
 
 const uint32_t *image_transfer_anim_stream_next(void *stream,
       enum image_type_enum type, int *duration_ms);
@@ -616,6 +717,46 @@ void image_transfer_anim_stream_set_want_fp16(void *stream,
 bool image_transfer_anim_stream_is_fp16(const void *stream,
       enum image_type_enum type);
 
+/* 8-bit 4:2:0 SDR video sources: whether the stream can hand its
+ * frames out as their decoded planes rather than converted pixels, so
+ * the caller's GPU does the colour conversion - known from the
+ * container before any decode. With set_planar on, each frame goes
+ * into the caller's frame (image_transfer_anim_stream_set_output) as
+ * packed I420 of the stream's size (IMAGE_PIXFMT_FRAME_SIZE of
+ * IMAGE_PIXFMT_I420) instead; set_planar is false where the stream
+ * cannot. planar_yuv is the IMAGE_YUV_FLAG_* (BT709, FULL_RANGE) of
+ * the last frame so decoded. A frame that cannot be handed out so
+ * ends the stream there. */
+bool image_transfer_anim_stream_can_planar(const void *stream,
+      enum image_type_enum type);
+bool image_transfer_anim_stream_set_planar(void *stream,
+      enum image_type_enum type, bool planar);
+/* Opt in after set_planar. Consume synchronously unless retain_planar
+ * extends the borrow through an immutable decoder-frame lease. Where the
+ * decoder can lend its current planes, next() leaves the output slot
+ * untouched and borrowed_planar() describes the frame instead. Otherwise
+ * the packed-slot fallback remains. The borrow lasts until the next
+ * decode, seek, rewind or stream free; consume it before any of those. */
+/* Without @strided, borrow only tightly packed planes: a backend that
+ * otherwise uploads each row separately keeps the packed fallback. */
+bool image_transfer_anim_stream_borrow_planar(void *stream,
+      enum image_type_enum type, bool strided);
+/* Retain the last packed frame when it can outlive decoder progress.
+ * Acquire on the decode owner. On success release(*owner) exactly once on
+ * any thread, including after stream free. False keeps the copy fallback. */
+bool image_transfer_anim_stream_retain_pixels(void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*));
+
+/* Extend the current planar borrow beyond the next decode. The decoder
+ * owner acquires it; release(*owner) may run on any thread after the reader
+ * finishes, including after stream free. False keeps the copy fallback. */
+bool image_transfer_anim_stream_retain_planar(const void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*));
+const struct texture_planar *image_transfer_anim_stream_borrowed_planar(
+      const void *stream, enum image_type_enum type);
+unsigned image_transfer_anim_stream_planar_yuv(const void *stream,
+      enum image_type_enum type);
+
 bool image_transfer_anim_stream_set_output(void *stream,
       enum image_type_enum type, uint32_t *out);
 
@@ -631,8 +772,12 @@ bool image_transfer_anim_stream_set_output_stride(void *stream,
  * be. A stream under way starts over. The frame of each shown frame is
  * then taken with _hw_frame after _next - whose pointer only says a
  * frame came - and read or abandoned by the caller. */
+/* enable=false only queries an already admitted backend. */
 bool image_transfer_anim_stream_set_hw(void *stream,
       enum image_type_enum type, bool enable);
+/* Exclusive decoder owner, after decode jobs settle: withdraw hardware
+ * preference and restart the software stream where that type supports it. */
+bool image_transfer_anim_stream_stop_hw(void *stream, enum image_type_enum type);
 bool image_transfer_anim_stream_waiting(const void *stream,
       enum image_type_enum type);
 bool image_transfer_anim_stream_hw_frame(void *stream,
@@ -693,8 +838,9 @@ void image_transfer_anim_stream_set_avail(void *stream,
  * feeder can make a frame larger than its lookahead resident before
  * asking for it - without this a lossless 4K frame past the lookahead
  * would never become readable and the stream would sit at the wall
- * forever.  0/0 for the video types (packet-sized reads well inside
- * any lookahead) and for a frame not indexed yet. */
+ * forever. WebM reports a blocked complete element (a BlockGroup can
+ * exceed ordinary lookahead); admit it with bounded I/O over subsequent
+ * polls. Other video types and unindexed frames report 0/0. */
 size_t image_transfer_anim_stream_media_floor(void *stream,
       enum image_type_enum type);
 /* Container duration in nanoseconds for the video types, 0 for the
@@ -705,6 +851,13 @@ int64_t image_transfer_anim_stream_duration_ns(void *stream,
       enum image_type_enum type);
 size_t image_transfer_anim_stream_consumed(void *stream,
       enum image_type_enum type);
+/* Feed-owner read demand and retained coded span. Demand can lead
+ * consumed() during metadata lookahead; window owners retain the span. */
+size_t image_transfer_anim_stream_feed_frontier(void *stream, enum image_type_enum type);
+void image_transfer_anim_stream_pin_span(void *stream, enum image_type_enum type,
+      size_t *lo, size_t *hi);
+int image_transfer_anim_stream_seek_span(void *stream,
+      enum image_type_enum type, size_t *lo, size_t *hi);
 void image_transfer_anim_stream_next_span(void *stream,
       enum image_type_enum type, size_t *lo, size_t *hi);
 
@@ -716,6 +869,30 @@ void image_transfer_anim_stream_next_span(void *stream,
  * without a scan. */
 void image_transfer_anim_stream_complete_scan(void *stream,
       enum image_type_enum type, const void *buf, size_t len);
+
+/* Exclusive decoding-thread bounded seek. MP4, software WebM and AV1
+ * hardware WebM support it;
+ * begin selects the request, step returns -1/0/1 (failed/retry/positioned).
+ * The owner feeds the stream's selected byte frontier between steps. */
+/* Exclusive-owner query; cache before handing the decoder to a worker. */
+int64_t image_transfer_anim_stream_start_ns(void *stream, enum image_type_enum type);
+/* Most recently decoded display frame in movie time. Decoder-owner
+ * query only; -1 before a frame or when the format has no such query.
+ * MP4 and WebM. Still-image decoding and decoder-specific raw seek
+ * coordinates do not change. Generic seeks below use movie time. */
+int64_t image_transfer_anim_stream_frame_time_ns(void *stream, enum image_type_enum type);
+
+/* Decoder owner: enumerate audio without allocating, reading or seeking.
+ * Ordinals skip non-audio tracks; out->index retains the demux index.
+ * Borrowed fields expire with the stream/input. Clears out on failure. */
+bool image_transfer_anim_stream_audio_track(const void *stream,
+      enum image_type_enum type, unsigned ordinal, video_audio_track_t *out);
+
+bool image_transfer_anim_stream_seekable(void *stream, enum image_type_enum type);
+bool image_transfer_anim_stream_seek_begin(void *stream,
+      enum image_type_enum type, int64_t target_us);
+int image_transfer_anim_stream_seek_step(void *stream,
+      enum image_type_enum type, int64_t *position_us);
 
 void image_transfer_anim_stream_rewind(void *stream,
       enum image_type_enum type);

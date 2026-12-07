@@ -76,7 +76,8 @@ enum gfx_scale_type
 {
    RARCH_SCALE_INPUT = 0,
    RARCH_SCALE_ABSOLUTE,
-   RARCH_SCALE_VIEWPORT
+   RARCH_SCALE_VIEWPORT,
+   RARCH_SCALE_ORIGINAL
 };
 
 enum
@@ -201,6 +202,7 @@ struct video_shader_pass
    char alias[64];
    bool mipmap;
    bool feedback;
+   bool use_simulated_res;
 };
 
 struct video_shader_lut
@@ -251,6 +253,10 @@ struct video_shader
    unsigned param_src_count;
    /* 0: legacy; 1/2/3: explicit SDR/PQ/scRGB final-pass encoding. */
    unsigned hdr_mode;
+   /* The size slang's first pass is told its source has, packed as
+    * VIDEO_SCALE_PACK, or 0 for the real one. Taken from the settings
+    * when the preset is loaded. */
+   unsigned sim_source_dims;
 };
 
 static INLINE int video_shader_get_hdr_mode(const struct video_shader *shader)
@@ -440,7 +446,9 @@ bool video_shader_source_ident_is_slang(const char *ident);
 enum video_shader_cache_kind
 {
    VIDEO_SHADER_CACHE_SPIRV = 0,
-   VIDEO_SHADER_CACHE_ORBIS_BINARY
+   VIDEO_SHADER_CACHE_ORBIS_BINARY,
+   /* The Vulkan driver's VkPipelineCache blob, one entry per GPU */
+   VIDEO_SHADER_CACHE_VULKAN_PIPELINE
 };
 
 /* A cache entry's bytes, read-only, until video_shader_cache_unmap() */

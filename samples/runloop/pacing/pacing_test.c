@@ -197,6 +197,135 @@ static void test_driver_pacing(void)
           "scanline sync, never as a clock\n");
 }
 
+/* Driver Pacing on, but nothing that could take it - gl, glcore, a GPU
+ * without the extension: the timer holds the loop where the backend
+ * would have, else vsync off and audio sync off run it unthrottled. */
+static void test_driver_fallback(void)
+{
+   runloop_pace_facts_t m = PACE_FACT_FOCUSED | PACE_FACT_CORE_RAN
+      | PACE_FACT_DRIVER_PACING_MISSING | PACE_FACT_PRESENTABLE;
+
+   DRIVER_ROW(m, RUNLOOP_PACE_TIMER,
+         "no backend, nothing else: the timer at the content's period");
+   DRIVER_ROW(m | PACE_FACT_WRAPPER, RUNLOOP_PACE_TIMER,
+         "no backend, threaded, no display pacing: the timer");
+   DRIVER_ROW(m & ~PACE_FACT_DRIVER_PACING_MISSING, RUNLOOP_PACE_NONE,
+         "Driver Pacing off: unthrottled, as before");
+   DRIVER_ROW(m | PACE_FACT_VSYNC, RUNLOOP_PACE_VSYNC,
+         "no backend, vsync: VSync alone");
+   DRIVER_ROW(m | PACE_FACT_AUDIO_HOLDING, RUNLOOP_PACE_AUDIO,
+         "no backend, audio sync: Audio alone");
+   DRIVER_ROW(m | PACE_FACT_WRAPPER | PACE_FACT_DISPLAY_PACING,
+         RUNLOOP_PACE_DISPLAY,
+         "no backend, display pacing: the hold alone");
+   DRIVER_ROW(m | PACE_FACT_RATE_CONTROL, RUNLOOP_PACE_TIMER,
+         "no backend, rate control: the gap limiter");
+   DRIVER_ROW(m | PACE_FACT_MENU_ALIVE, RUNLOOP_PACE_NONE,
+         "no backend, menu up: the menu's own pacing");
+   DRIVER_ROW(m | PACE_FACT_FASTMOTION | PACE_FACT_NONBLOCKING,
+         RUNLOOP_PACE_NONE,
+         "no backend, fast-forward: unthrottled");
+   DRIVER_ROW(m & ~PACE_FACT_FOCUSED, RUNLOOP_PACE_NONE,
+         "no backend, unfocused: as with a backend");
+
+   printf("   driver pacing without a backend: the timer holds the "
+          "content's period exactly where a backend would have\n");
+}
+
+/* Skip Duplicate Frames: a repeat left unpresented reaches no present,
+ * so VSync and the threaded hold cannot keep the loop on it - with
+ * either alone, 30 fps content on a 60 Hz display ran two core frames
+ * per refresh, double speed. The timer holds the content's period
+ * wherever nothing that blocks without a present (audio, a scanline)
+ * does, and the driver's release, which waits on a present, stands
+ * aside. */
+static void test_dupe_skip(void)
+{
+   runloop_pace_facts_t d = PACE_FACT_FOCUSED | PACE_FACT_CORE_RAN
+      | PACE_FACT_PRESENTABLE | PACE_FACT_DUPE_SKIP;
+
+   DRIVER_ROW(d | PACE_FACT_VSYNC,
+         RUNLOOP_PACE_VSYNC | RUNLOOP_PACE_TIMER,
+         "dupe skip, vsync: the timer, vsync cannot hold a skipped repeat");
+   DRIVER_ROW((d | PACE_FACT_VSYNC) & ~PACE_FACT_DUPE_SKIP,
+         RUNLOOP_PACE_VSYNC,
+         "no repeats skipped: VSync alone, as before");
+   DRIVER_ROW(d | PACE_FACT_WRAPPER | PACE_FACT_DISPLAY_PACING,
+         RUNLOOP_PACE_DISPLAY | RUNLOOP_PACE_TIMER,
+         "dupe skip, display pacing: the timer, the hold needs a push");
+   DRIVER_ROW(d, RUNLOOP_PACE_TIMER,
+         "dupe skip, nothing else: the timer, not unthrottled");
+   DRIVER_ROW(d | PACE_FACT_VSYNC | PACE_FACT_AUDIO_HOLDING,
+         RUNLOOP_PACE_VSYNC | RUNLOOP_PACE_AUDIO,
+         "dupe skip, audio sync: audio alone, never two clocks");
+   DRIVER_ROW(d | PACE_FACT_SCANLINE_SYNC | PACE_FACT_SCANLINE_LOCKED,
+         RUNLOOP_PACE_SCANLINE,
+         "dupe skip, scanline sync: the scanline alone");
+   DRIVER_ROW(d | PACE_FACT_VSYNC | PACE_FACT_VRR | PACE_FACT_FRAME_LIMIT,
+         RUNLOOP_PACE_VSYNC | RUNLOOP_PACE_TIMER,
+         "dupe skip, VRR: its own timer, once");
+   DRIVER_ROW(d | PACE_FACT_VSYNC | PACE_FACT_DRIVER_PACING,
+         RUNLOOP_PACE_VSYNC | RUNLOOP_PACE_TIMER,
+         "dupe skip, driver pacing: no release, which waits on a present");
+   DRIVER_ROW(d | PACE_FACT_DRIVER_PACING_MISSING,
+         RUNLOOP_PACE_TIMER,
+         "dupe skip, Driver Pacing without a backend: one timer");
+   DRIVER_ROW(d | PACE_FACT_VSYNC | PACE_FACT_FASTMOTION
+            | PACE_FACT_NONBLOCKING,
+         RUNLOOP_PACE_NONE,
+         "dupe skip, fast-forward: unthrottled");
+   DRIVER_ROW((d | PACE_FACT_VSYNC) & ~PACE_FACT_PRESENTABLE,
+         RUNLOOP_PACE_VSYNC | RUNLOOP_PACE_TIMER,
+         "dupe skip, no window, vsync: the timer, nothing presents");
+   DRIVER_ROW(d & ~PACE_FACT_PRESENTABLE,
+         RUNLOOP_PACE_NOWINDOW,
+         "dupe skip, no window: the no-window wait alone");
+   check(runloop_pace_dupe_skip_engages(d, RUNLOOP_PACE_NOWINDOW) == false,
+         "dupe skip: the no-window wait is not paced twice");
+
+   printf("   dupe skip: the timer holds the content's period wherever "
+          "only the display would have, never beside audio, a scanline "
+          "or another timer, and the driver's release stands aside\n");
+}
+
+/* The interval each owned release hands the driver, from the whole
+ * decision: a release with nothing else holding the loop keeps the
+ * content's rate rather than none. */
+static void test_driver_interval(void)
+{
+   const retro_time_t timer = 8333, content = 16667;
+   runloop_pace_facts_t th = PACE_FACT_FOCUSED | PACE_FACT_CORE_RAN
+      | PACE_FACT_DRIVER_PACING | PACE_FACT_PRESENTABLE | PACE_FACT_WRAPPER;
+   unsigned pace;
+
+   /* Threaded, vsync and audio sync off, no rate control, display
+    * pacing off: nothing but the release holds the loop */
+   pace = runloop_pace_decide(th);
+   check(pace == RUNLOOP_PACE_DRIVER, "driver alone: Driver");
+   check(runloop_pace_driver_interval(pace, timer, content) == content,
+         "driver alone: the content's period, not unthrottled");
+   pace = runloop_pace_decide(th | PACE_FACT_DISPLAY_PACING);
+   check(runloop_pace_driver_interval(pace, timer, content) == content,
+         "display pacing: the content's period");
+   pace = runloop_pace_decide(th | PACE_FACT_DISPLAY_PACING | PACE_FACT_VSYNC);
+   check(runloop_pace_driver_interval(pace, timer, content) == content,
+         "display pacing with vsync: the content's period");
+   pace = runloop_pace_decide(th | PACE_FACT_RATE_CONTROL);
+   check(pace == (RUNLOOP_PACE_TIMER | RUNLOOP_PACE_DRIVER)
+         && runloop_pace_driver_interval(pace, timer, content) == timer,
+         "gap limiter: the timer's period");
+   pace = runloop_pace_decide(th | PACE_FACT_VSYNC);
+   check(runloop_pace_driver_interval(pace, timer, content) == 0,
+         "vsync holds: no interval");
+   pace = runloop_pace_decide(th | PACE_FACT_AUDIO_HOLDING);
+   check(runloop_pace_driver_interval(pace, timer, content) == 0,
+         "audio holds: no interval");
+
+   printf("   driver pacing interval: the timer's where it holds, the "
+          "content's under display pacing or with nothing else holding, "
+          "none beside vsync or audio\n");
+}
+
 /* --- the frame period -------------------------------------------- */
 
 static void test_frame_period(void)
@@ -407,6 +536,93 @@ static void test_margin(void)
          "240 Hz: the margin follows the timer to the floor");
    check(runloop_pace_margin_update(0, 100000, 555) == 555,
          "a period under the floor caps the margin at the period");
+}
+
+/* --- play time ------------------------------------------------------- */
+
+/* Play time over @n ticks @since apart, each @frame of content time. */
+static retro_time_t play_time(retro_time_t frame, retro_time_t since,
+      unsigned n, retro_time_t *credit)
+{
+   retro_time_t total = 0;
+   unsigned i;
+   for (i = 0; i < n; i++)
+      total += runloop_core_runtime_step(frame, since, credit);
+   return total;
+}
+
+static void test_play_time(void)
+{
+   const retro_time_t frame = 16667;
+   retro_time_t credit, total;
+   unsigned i;
+   bool each;
+
+   credit = 0;
+   each   = true;
+   for (i = 0; i < 600; i++)
+      if (runloop_core_runtime_step(frame, frame, &credit) != frame)
+         each = false;
+   check(each, "even cadence: every tick counts a frame");
+
+   /* A core free-running at 7x, nothing holding the loop. */
+   credit = 0;
+   total  = play_time(frame, frame / 7, 7000, &credit);
+   check(total == 7000 * (frame / 7), "free-run at 7x counts wall time");
+
+   credit = 0;
+   total  = play_time(frame, frame / 4, 4000, &credit);
+   check(total == 4000 * (frame / 4), "fast-forward at 4x counts wall time");
+
+   /* Slow motion counts the slowed frame when something holds the
+    * loop to it, and only wall time when nothing does. */
+   credit = 0;
+   total  = play_time(3 * frame, 3 * frame, 600, &credit);
+   check(total == 600 * 3 * frame,
+         "slow motion held to 3x counts three frames a tick");
+   credit = 0;
+   total  = play_time(3 * frame, frame, 600, &credit);
+   check(total == 600 * frame,
+         "slow motion the loop does not slow counts wall time");
+
+   /* Audio sync running two frames per two-frame interval: a per-tick
+    * min(frame, since) would count about half of it. */
+   credit = 0;
+   total  = 0;
+   for (i = 0; i < 600; i++)
+   {
+      total += runloop_core_runtime_step(frame, 2 * frame, &credit);
+      total += runloop_core_runtime_step(frame, 0, &credit);
+   }
+   check(total == 1200 * frame, "bursts of two frames count in full");
+
+   credit = 0;
+   total  = play_time(frame, 2 * frame, 100, &credit);
+   total += play_time(frame, 0, 100, &credit);
+   check(total == 100 * frame + 3 * frame,
+         "wall time banked over many ticks stops at four frames");
+
+   /* A pause, a menu or a stall: four frames at most, then the
+    * cadence counts as before. */
+   credit = 0;
+   total  = runloop_core_runtime_step(frame, 10000000, &credit);
+   total += play_time(frame, 0, 10, &credit);
+   check(total == 4 * frame, "a 10 s gap counts four frames");
+   check(play_time(frame, frame, 10, &credit) == 10 * frame,
+         "even cadence after a gap counts a frame a tick");
+
+   credit = 0;
+   check(runloop_core_runtime_step(frame, -1000000, &credit) == 0
+         && credit == 0, "a clock that went backwards counts nothing");
+   check(runloop_core_runtime_step(frame, frame, &credit) == frame,
+         "and leaves the next tick a frame");
+
+   credit = 0;
+   check(play_time(0, frame, 10, &credit) == 0 && credit == 0,
+         "a core with no frame rate counts nothing");
+
+   printf("   play time: never ahead of wall time, uneven cadence counted "
+          "in full\n");
 }
 
 /* The limiter as runloop_iterate() runs it, over a sleep that lands
@@ -787,6 +1003,152 @@ static void test_sync_plan(void)
                 * ARRAY_SIZE(multiples)));
 }
 
+/* --- whether audio keeps the core's own sample rate -------------- */
+
+static void check_exact(float display_hz, float input_fps, float multiple,
+      bool vrr, bool hold, bool vsync, bool want, const char *what)
+{
+   char msg[192];
+   bool got = runloop_sync_audio_exact(display_hz, input_fps, multiple,
+         PACING_TEST_MAX_SKEW, vrr, hold, vsync);
+
+   snprintf(msg, sizeof(msg), "%.4f Hz / %.4f fps x%.0f%s%s%s -> %s, "
+         "wanted %s (%s)", display_hz, input_fps, multiple,
+         vrr ? " VRR" : "", hold ? " hold" : "", vsync ? " vsync" : "",
+         got ? "exact" : "skewed", want ? "exact" : "skewed", what);
+   check(got == want, msg);
+}
+
+static void test_sync_audio_exact(void)
+{
+   static const float displays[] =
+   {
+      0.0f, 50.0f, 59.94f, 60.0f, 75.0f, 100.0f, 119.88f, 120.0f,
+      144.0f, 165.0f, 240.0f, 360.0f
+   };
+   static const float contents[] =
+   {
+      0.0f, 24.0f, 30.0f, 49.7f, 50.0f, 53.7f, 57.5f, 59.8261f,
+      59.94f, 60.0f, 60.0988f, 61.0f, 75.0f, 119.88f, 120.0f
+   };
+   static const float multiples[] = { 1.0f, 2.0f, 3.0f, 4.0f };
+   unsigned i, j, k, v;
+
+   /* Content a part in a thousand under the panel, released by the
+    * display pacing hold at its own period: the core never runs at the
+    * panel's rate, and audio skewed to it ran dry every few seconds. */
+   check_exact(120.0f, 119.88f,  1.0f, false, true,  false, true,
+         "119.88 fps on 120 Hz, hold, vsync off");
+   check_exact(120.0f, 119.88f,  1.0f, false, true,  true,  true,
+         "119.88 fps on 120 Hz, hold, vsync on");
+   check_exact(60.0f,  59.94f,   1.0f, false, true,  true,  true,
+         "59.94 fps on 60 Hz, hold, vsync on");
+   check_exact(120.0f, 59.8261f, 2.0f, false, true,  false, true,
+         "59.83 fps, interval 2, 120 Hz, hold");
+   /* Without the hold vsync runs the core at the panel's rate. */
+   check_exact(120.0f, 119.88f,  1.0f, false, false, true,  false,
+         "119.88 fps on 120 Hz, vsync alone");
+   check_exact(60.0f,  59.94f,   1.0f, false, false, true,  false,
+         "59.94 fps on 60 Hz, vsync alone");
+   /* Content over what the panel presents: vsync holds it back to the
+    * panel's rate under the hold too; with vsync off nothing does. */
+   check_exact(60.0f,  60.0988f, 1.0f, false, true,  true,  false,
+         "SNES on 60 Hz, hold, vsync on: the display's rate");
+   check_exact(60.0f,  60.0988f, 1.0f, false, true,  false, true,
+         "SNES on 60 Hz, hold, vsync off: its own rate");
+   check_exact(60.0f,  60.0988f, 1.0f, false, false, false, false,
+         "SNES on 60 Hz, no hold");
+
+   /* Over every pair: with no hold the answer is the plan's, whatever
+    * vsync is; the hold only ever adds the exact rate; and under the
+    * hold with vsync on it is what Sync to Exact Content Framerate
+    * would have decided. */
+   for (i = 0; i < ARRAY_SIZE(displays); i++)
+      for (j = 0; j < ARRAY_SIZE(contents); j++)
+         for (k = 0; k < ARRAY_SIZE(multiples); k++)
+            for (v = 0; v < 4; v++)
+            {
+               char msg[160];
+               bool vrr   = (v & 1) != 0;
+               bool vsync = (v & 2) != 0;
+               bool plan  = (runloop_sync_plan_for(displays[i], contents[j],
+                        multiples[k], PACING_TEST_MAX_SKEW, vrr)
+                     & SP_E) != 0;
+               bool exact = (runloop_sync_plan_for(displays[i], contents[j],
+                        multiples[k], PACING_TEST_MAX_SKEW, true)
+                     & SP_E) != 0;
+               bool off   = runloop_sync_audio_exact(displays[i],
+                     contents[j], multiples[k], PACING_TEST_MAX_SKEW,
+                     vrr, false, vsync);
+               bool on    = runloop_sync_audio_exact(displays[i],
+                     contents[j], multiples[k], PACING_TEST_MAX_SKEW,
+                     vrr, true, vsync);
+
+               snprintf(msg, sizeof(msg), "%.4f Hz / %.4f fps x%.0f: "
+                     "no hold, and audio is not the plan's",
+                     displays[i], contents[j], multiples[k]);
+               check(off == plan, msg);
+               snprintf(msg, sizeof(msg), "%.4f Hz / %.4f fps x%.0f: "
+                     "the hold skewed a rate the plan kept",
+                     displays[i], contents[j], multiples[k]);
+               check(on || !off, msg);
+               snprintf(msg, sizeof(msg), "%.4f Hz / %.4f fps x%.0f: "
+                     "hold, vsync %s",
+                     displays[i], contents[j], multiples[k],
+                     vsync ? "on" : "off");
+               check(on == (vsync ? (plan || exact) : true), msg);
+            }
+
+   printf("   audio rate: the display pacing hold keeps the core's own "
+          "rate wherever the display does not hold the core back\n");
+}
+
+/* --- a schedule in microseconds keeps a period that is not ------- */
+
+static void test_content_step(void)
+{
+   static const double rates[] =
+   {
+      24.0, 50.0, 59.7275, 59.8261, 59.94, 60.0, 60.0988, 75.0, 90.0,
+      119.88, 120.0, 144.0, 240.0
+   };
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(rates); i++)
+   {
+      char     msg[160];
+      int64_t  period_ns = (int64_t)(1000000000.0 / rates[i]);
+      /* Ten minutes of frames */
+      unsigned frames    = (unsigned)(rates[i] * 600.0);
+      unsigned carry     = 0;
+      int64_t  due_us    = 0;
+      int64_t  exact_us;
+      unsigned f;
+      bool     stepped   = true;
+
+      for (f = 0; f < frames; f++)
+      {
+         retro_time_t step = runloop_content_step_us(period_ns, &carry);
+         if (step != period_ns / 1000 && step != period_ns / 1000 + 1)
+            stepped = false;
+         due_us += step;
+      }
+      exact_us = (int64_t)frames * period_ns / 1000;
+
+      snprintf(msg, sizeof(msg), "%.4f fps: a step that is neither the "
+            "period's microseconds nor one more", rates[i]);
+      check(stepped, msg);
+      /* The whole microseconds alone are up to 59 parts in a million
+       * fast - 24 ms over these ten minutes at 60 fps */
+      snprintf(msg, sizeof(msg), "%.4f fps: %u frames came due at %ld us, "
+            "not %ld", rates[i], frames, (long)due_us, (long)exact_us);
+      check(due_us - exact_us >= -1 && due_us - exact_us <= 1, msg);
+      check(carry < 1000, "a carry of a microsecond or more left over");
+   }
+   printf("   content step: a schedule in microseconds keeps the "
+          "content's period to the nanosecond over ten minutes\n");
+}
+
 #define MENU_ROW(rate, v, a, d, r, sc, want, what) \
    check(runloop_pace_decide(menu_facts(rate, v, a, d, r, sc)) == (want), what)
 
@@ -865,13 +1227,19 @@ int main(void)
    test_sample_filter();
    test_schedule();
    test_margin();
+   test_play_time();
    test_fastforward_ratios();
    test_ff_frameskip();
    test_vsync_blocks();
    test_swap_interval();
    test_sync_plan();
+   test_sync_audio_exact();
+   test_content_step();
    test_menu_table();
    test_driver_pacing();
+   test_driver_interval();
+   test_driver_fallback();
+   test_dupe_skip();
 
    if (failures)
    {

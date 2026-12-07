@@ -253,7 +253,7 @@ static id mock_compute_encoder(MockBuffer *buffer);
    id<MTLDevice> _device;
    MockBuffer *_buffer;
    void *_frameSDRPipeline;
-   BOOL fail_texture, disable_hdr;
+   BOOL fail_texture, disable_hdr, disable_planar;
    unsigned allocations;
 }
 @property(readonly) id<MTLDevice> device;
@@ -261,6 +261,7 @@ static id mock_compute_encoder(MockBuffer *buffer);
 @property(readonly) BOOL hdrEnabled;
 @property(readonly) void *frameSDRPipeline;
 @property(readonly) BOOL movieHDRSupported;
+- (bool)planarAvailable;
 - (id)linearShader;
 - (Texture *)newImportedTexture:(MTLPixelFormat)format width:(unsigned)width
       height:(unsigned)height filter:(enum texture_filter_type)filter;
@@ -268,6 +269,7 @@ static id mock_compute_encoder(MockBuffer *buffer);
 @implementation MockContext
 - (void *)frameSDRPipeline { return _frameSDRPipeline; }
 - (BOOL)movieHDRSupported { return !disable_hdr; }
+- (bool)planarAvailable { return !disable_planar; }
 - (BOOL)hdrEnabled { return !disable_hdr; }
 - (id)linearShader { return disable_hdr ? nil : self; }
 - (id<MTLDevice>)device { return _device; }
@@ -310,6 +312,7 @@ static bool encode(void *user, const metal_frame_view_t *view, void *buffer)
    assert(commands->sequence++ == 1);
    assert(view->planes[0] && view->width == 7 && view->height == 5);
    assert(view->yuv == 123 && view->color.max_cll == 1500);
+   assert(view->chroma_position == (view->planes[1] ? 2u : 0u));
    (*count)++;
    return true;
 }
@@ -350,6 +353,9 @@ static void test(unsigned format, unsigned action)
       source.ready_value = 3; source.done_value = 7;
       source.color.max_cll = 1500;
       source.width = 7; source.height = 5; source.yuv = 123; source.pixfmt = format;
+      source.chroma_position = 3;
+      assert(!metal_frame_create(&source, &frame));
+      source.chroma_position = uv ? 2 : 0;
       for (i = 0; i < 3; i++) source.backing[i] = [MockBacking new];
       memset(&frame, 0xa5, sizeof(frame)); untouched = frame;
       source.device = other;

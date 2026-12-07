@@ -36,6 +36,7 @@
 #include <retro_math.h>
 #include <gfx/video_frame.h>
 #include <gfx/scaler/pixconv.h>
+#include <memalign.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -134,7 +135,10 @@ enum gl1_flags
     * BGRA8888 on the CPU. */
    GL1_FLAG_SUPPORTS_RGB565         = (1 << 14),
    /* overlay_tex holds the overlay pack's names (load_textures) */
-   GL1_FLAG_OVERLAY_BORROWED        = (1 << 15)
+   GL1_FLAG_OVERLAY_BORROWED        = (1 << 15),
+   /* The last presented image carries frontend layers: a duped frame
+    * without any is presented once more to take them off */
+   GL1_FLAG_UI_PRESENTED            = (1 << 16)
 };
 
 /* Layout of the pixels handed to gl1_draw_tex. */
@@ -217,6 +221,15 @@ struct gl1_views_fbo
 };
 #endif
 
+#ifdef HAVE_THREADS
+typedef struct gl1_menu_mem
+{
+   struct gl1_menu_mem *next;
+   void *pixels;
+   size_t size;
+} gl1_menu_mem_t;
+#endif
+
 typedef struct gl1
 {
    struct video_viewport vp;
@@ -235,6 +248,10 @@ typedef struct gl1
    const float *vertex_ptr;
    const float *white_color_ptr;
    unsigned char *menu_frame;
+   const unsigned char *menu_source;
+#ifdef HAVE_THREADS
+   gl1_menu_mem_t *menu_mem;
+#endif
    unsigned char *video_buf;
    unsigned char *menu_video_buf;
    size_t menu_frame_cap;
@@ -280,7 +297,7 @@ typedef struct gl1
    GLuint menu_tex;
    GLuint texture[GFX_MAX_TEXTURES];
 
-   uint16_t flags;
+   uint32_t flags;
 
    /* scRGB (FP16) default framebuffer support (Windows/WGL HDR).
     * The gl1 driver rides the same context-level pixel-format and
@@ -442,6 +459,11 @@ static bool gl1_scrgb_init_program(gl1_t *gl1);
 typedef struct
 {
    gl1_t *gl;
+   /* The texels each upload is converted into, grown to the largest
+    * one asked for and kept: the whole texture for a respecify, made
+    * before the texture takes a grown atlas's size */
+   uint8_t *scratch;
+   size_t scratch_size;
    GLuint tex;
    unsigned tex_dims;            /* VIDEO_SCALE_PACK, the atlas texture */
    bool respecify;               /* The atlas grew: remake the texture */
@@ -681,7 +703,23 @@ static void gl1_raster_font_free(void *data,
 
    glDeleteTextures(1, &font->tex);
 
+   free(font->scratch);
    free(font);
+}
+
+/* Grows the font's upload scratch to @size bytes; false, with it as
+ * it was, when that cannot be had */
+static bool gl1_raster_font_scratch(gl1_raster_t *font, size_t size)
+{
+   uint8_t *buf;
+   if (size <= font->scratch_size)
+      return true;
+   if (!(buf = (uint8_t*)malloc(size)))
+      return false;
+   free(font->scratch);
+   font->scratch      = buf;
+   font->scratch_size = size;
+   return true;
 }
 
 /* Converts atlas texels to LUMINANCE_ALPHA, opaque white with the
@@ -692,7 +730,7 @@ static void gl1_raster_font_free(void *data,
  * eight bytes and reads the same under any GL_UNPACK_ALIGNMENT, and is
  * packed tightly, which OpenGL ES 2 needs for want of
  * GL_UNPACK_ROW_LENGTH. */
-static void gl1_raster_font_upload_atlas(gl1_raster_t *font,
+static bool gl1_raster_font_upload_atlas(gl1_raster_t *font,
       unsigned xy0, unsigned xy1, bool respecify)
 {
    unsigned x, y, x0, y0, x1, y1, xe;
@@ -718,15 +756,22 @@ static void gl1_raster_font_upload_atlas(gl1_raster_t *font,
       x1 = VIDEO_SCALE_W(xy1);
       y1 = VIDEO_SCALE_H(xy1);
       if (x1 <= x0 || y1 <= y0 || x1 > aw || y1 > ah)
-         return;
+         return true;
       x0 &= ~3u;
       x1  = (x1 + 3) & ~3u;
+      /* Within the texture: an atlas it has not yet followed is larger
+       * than it */
       if (x1 > tex_w)
          x1 = tex_w;
+      if (y1 > tex_h)
+         y1 = tex_h;
+      if (x1 <= x0 || y1 <= y0)
+         return true;
    }
 
-   if (!(tmp = (uint8_t*)malloc((size_t)(x1 - x0) * (y1 - y0) * 2)))
-      return;
+   if (!gl1_raster_font_scratch(font, (size_t)(x1 - x0) * (y1 - y0) * 2))
+      return false;
+   tmp = font->scratch;
 
    dst = tmp;
    for (y = y0; y < y1; y++)
@@ -772,7 +817,7 @@ static void gl1_raster_font_upload_atlas(gl1_raster_t *font,
             (GLsizei)(x1 - x0), (GLsizei)(y1 - y0),
             gl_format, GL_UNSIGNED_BYTE, tmp);
 
-   free(tmp);
+   return true;
 }
 
 static void *gl1_raster_font_init(void *data,
@@ -853,13 +898,16 @@ static void gl1_raster_font_draw_vertices(
    }
    else if (font->atlas->dirty)
    {
+      /* Kept dirty, all of it, while a region cannot be sent */
+      bool sent = true;
       unsigned r, xy0, xy1;
       for (r = 0; r < font_atlas_dirty_rects(font->atlas); r++)
       {
          font_atlas_dirty_rect(font->atlas, r, &xy0, &xy1);
-         gl1_raster_font_upload_atlas(font, xy0, xy1, false);
+         if (!gl1_raster_font_upload_atlas(font, xy0, xy1, false))
+            sent = false;
       }
-      font->atlas->dirty   = false;
+      font->atlas->dirty   = !sent;
    }
 
    glMatrixMode(GL_PROJECTION);
@@ -916,7 +964,7 @@ static void gl1_raster_font_render_message(gl1_t *gl,
       GLfloat scale, const GLfloat color[4], GLfloat pos_x, GLfloat pos_y,
       float inv_tex_size_x,
       float inv_tex_size_y,
-      float inv_win_width,
+      float win_width,
       float inv_win_height,
       unsigned text_align)
 {
@@ -931,7 +979,8 @@ static void gl1_raster_font_render_message(gl1_t *gl,
    GLfloat *font_tex_coords               = font->font_tex_coords;
    GLfloat *font_vertex                   = font->font_vertex;
    GLfloat *font_color                    = font->font_color;
-   int pre_x                              = roundf(pos_x * VIDEO_SCALE_W(gl->vp.dims));
+   float inv_win_width                    = 1.0f / win_width;
+   int pre_x                              = roundf(pos_x * win_width);
    const struct font_glyph* (*get_glyph)(void*, uint32_t)
                                           = font->font_driver->get_glyph;
    void *font_data                        = font->font_data;
@@ -1007,6 +1056,25 @@ static void gl1_raster_font_setup_viewport(
    glBindTexture(GL_TEXTURE_2D, font->tex);
 }
 
+/* Asked for before anything is laid out: the atlas may have grown,
+ * and the texture coordinates are taken from the texture's size. The
+ * texture takes the new size only with the scratch to fill it in hand,
+ * sent by the next draw's respecify. */
+static void gl1_raster_font_follow_atlas(gl1_raster_t *font)
+{
+   unsigned tex_dims;
+   font->atlas = font->font_driver->get_atlas(font->font_data);
+   tex_dims    = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
+         next_pow2(font->atlas->height));
+   if (     tex_dims != font->tex_dims
+         && gl1_raster_font_scratch(font, (size_t)VIDEO_SCALE_W(tex_dims)
+            * VIDEO_SCALE_H(tex_dims) * 2))
+   {
+      font->tex_dims  = tex_dims;
+      font->respecify = true;
+   }
+}
+
 static void gl1_raster_font_render_msg(
       void *userdata,
       void *data,
@@ -1025,18 +1093,7 @@ static void gl1_raster_font_render_msg(
    if (!font || !msg || !*msg || !gl)
       return;
 
-   /* Asked for before anything is laid out: it may have grown, and the
-    * texture coordinates are taken from the texture's size */
-   font->atlas = font->font_driver->get_atlas(font->font_data);
-   {
-      unsigned tex_dims = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
-            next_pow2(font->atlas->height));
-      if (tex_dims != font->tex_dims)
-      {
-         font->tex_dims  = tex_dims;
-         font->respecify = true;
-      }
-   }
+   gl1_raster_font_follow_atlas(font);
 
    font_driver_resolve_params(params, &rp);
    x           = rp.x;
@@ -1069,7 +1126,7 @@ static void gl1_raster_font_render_msg(
             ? gl->screen_dims : gl->frame_dims;
       float inv_tex_size_x    = 1.0f / VIDEO_SCALE_W(font->tex_dims);
       float inv_tex_size_y    = 1.0f / VIDEO_SCALE_H(font->tex_dims);
-      float inv_win_width;
+      float win_width;
       float inv_win_height;
       /* setup_viewport may change gl->vp, so capture inv_win_width/height
        * AFTER it runs — otherwise the vertex math uses one viewport while
@@ -1078,7 +1135,7 @@ static void gl1_raster_font_render_msg(
        * gl->vp as-is. */
       if (!font->block)
          gl1_raster_font_setup_viewport(gl, dims, font, full_screen);
-      inv_win_width           = 1.0f / VIDEO_SCALE_W(gl->vp.dims);
+      win_width               = VIDEO_SCALE_W(gl->vp.dims) / rp.x_scale;
       inv_win_height          = 1.0f / VIDEO_SCALE_H(gl->vp.dims);
 
       if (msg && *msg
@@ -1095,11 +1152,11 @@ static void gl1_raster_font_render_msg(
 
             gl1_raster_font_render_message(gl, font, msg, msg_len, scale,
                   color_dark,
-                  x + scale * drop_x / VIDEO_SCALE_W(gl->vp.dims),
+                  x + scale * drop_x / win_width,
                   y + scale * drop_y / VIDEO_SCALE_H(gl->vp.dims),
                   inv_tex_size_x,
                   inv_tex_size_y,
-                  inv_win_width,
+                  win_width,
                   inv_win_height,
                   text_align);
          }
@@ -1109,7 +1166,7 @@ static void gl1_raster_font_render_msg(
                x, y,
                inv_tex_size_x,
                inv_tex_size_y,
-               inv_win_width,
+               win_width,
                inv_win_height,
                text_align);
       }
@@ -1839,7 +1896,7 @@ static void gl1_draw_tex(gl1_t *gl1, int pot_width, int pot_height,
     * path; the 16bpp paths' layouts are taken by the GL as they are.
     * It writes the frame tightly packed, except on Vita, which uploads
     * whole pot-sized buffers. */
-   if (!fb_4444 && !fb_565 && !supports_native && !src_10bit)
+   if (frame && !fb_4444 && !fb_565 && !supports_native && !src_10bit)
    {
 #ifdef VITA
       int    rows = pot_height;
@@ -1894,9 +1951,12 @@ static void gl1_draw_tex(gl1_t *gl1, int pot_width, int pot_height,
       format         = GL_BGRA_EXT;
       type           = GL_UNSIGNED_INT_2_10_10_10_REV;
    }
+   /* No source draws the texture again as it stands */
 #ifdef VITA
-   glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, pot_width, pot_height, 0, format, type, frame);
+   if (frame)
+      glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, pot_width, pot_height, 0, format, type, frame);
 #else
+   if (frame)
    {
       unsigned dims        = VIDEO_SCALE_PACK(pot_width, pot_height);
       unsigned *store_dims;
@@ -2622,18 +2682,10 @@ static bool gl1_views_setup(gl1_t *gl1, video_frame_info_t *video_info,
             &gl1->views.canvas);
    per_eye = video_views_ui_per_eye(&video_info->views, layout,
          gl1_views_allowed(gl1));
-   /* No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
    ui = VIDEO_VIEWS_UI_WANTED(per_eye,
          (gl1->flags & GL1_FLAG_MENU_TEXTURE_ENABLE), msg,
          video_info->statistics_show,
-         video_info->widgets_active && gfx_widgets_visible(video_info));
-#else
-   ui = VIDEO_VIEWS_UI_WANTED(per_eye,
-         (gl1->flags & GL1_FLAG_MENU_TEXTURE_ENABLE), msg,
-         video_info->statistics_show, false);
-#endif
+         video_info->widgets_visible);
    views = video_info->views.num_views
       && gl1_views_allowed(gl1)
       && (!offscreen || *blend)
@@ -2817,6 +2869,11 @@ static bool gl1_frame(void *data, const void *frame,
    bool widgets_active              = video_info->widgets_active;
 #endif
    bool hard_sync                   = video_info->hard_sync;
+   bool ui_now                      = (msg && *msg)
+         || video_info->statistics_show
+         || (gl1->flags & (GL1_FLAG_MENU_TEXTURE_ENABLE
+                         | GL1_FLAG_OVERLAY_ENABLE))
+         || video_info->widgets_visible;
    struct font_params *osd_params   = (struct font_params*)
       &video_info->osd_stat_params;
    bool overlay_behind_menu         = video_info->overlay_behind_menu;
@@ -3006,6 +3063,27 @@ static bool gl1_frame(void *data, const void *frame,
                width, height, gl1->tex, frame_to_copy, src_row, src_fmt,
                true, true);
    }
+   /* A duped frame that carries frontend layers, or takes them off, is
+    * drawn whole again over the core image the texture still holds;
+    * one that does neither stays unpresented */
+   else if (!frame
+         && (ui_now || (gl1->flags & GL1_FLAG_UI_PRESENTED))
+#ifdef GL1_VIEWS
+         && !views
+#endif
+         )
+   {
+      glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      if (gl1->video_buf)
+      {
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+         gl1_draw_tex(gl1, pot_width, pot_height,
+               width, height, gl1->tex, NULL, 0, src_fmt, true, true);
+      }
+      do_swap = true;
+   }
 
    /* Record Game Only: a recording's readback takes the core's image
     * before anything is drawn over it. Under scRGB the image only
@@ -3047,19 +3125,11 @@ static bool gl1_frame(void *data, const void *frame,
    /* A real frame without it frees the UI layer. */
    if (frame && !views_per_eye && gl1->views.fbo)
       gl1_vv_target_drop(gl1, &gl1->views.ui_target, &gl1->views.ui);
-   /* Drawn and composited only when there is UI; overlays are hidden.
-    * No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
+   /* Drawn and composited only when there is UI; overlays are hidden. */
    views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
          (gl1->flags & GL1_FLAG_MENU_TEXTURE_ENABLE), msg,
          video_info->statistics_show,
-         widgets_active && gfx_widgets_visible(video_info))
-#else
-   views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
-         (gl1->flags & GL1_FLAG_MENU_TEXTURE_ENABLE), msg,
-         video_info->statistics_show, false)
-#endif
+         video_info->widgets_visible)
       && gl1_vv_target_ensure(gl1, &gl1->views.ui_target,
             &gl1->views.ui, video_info->views_layout.ui_dims);
    if (views_ui)
@@ -3067,7 +3137,7 @@ static bool gl1_frame(void *data, const void *frame,
 #endif
 
 #ifdef HAVE_MENU
-   if (gl1->menu_frame && menu_is_alive)
+   if (gl1->menu_source && menu_is_alive)
    {
       bool fb_4444;
 
@@ -3112,7 +3182,7 @@ static bool gl1_frame(void *data, const void *frame,
              * R in bits 15..12, G 11..8, B 7..4, A 3..0), which is what
              * GL_UNSIGNED_SHORT_4_4_4_4 reads on LE and BE hosts alike,
              * so it is uploaded from RGUI's buffer at its pitch. */
-            frame_to_copy = gl1->menu_frame;
+            frame_to_copy = gl1->menu_source;
             src_row       = pitch >> 1;
          }
          else
@@ -3121,7 +3191,7 @@ static bool gl1_frame(void *data, const void *frame,
              * GL_EXT_packed_pixels (and for the Vita build).  This
              * preserves the original behaviour. */
             conv_rgba4444_argb8888(gl1->menu_video_buf,
-                  gl1->menu_frame, width, height,
+                  gl1->menu_source, width, height,
                   pot_width * sizeof(unsigned), pitch);
             frame_to_copy = gl1->menu_video_buf;
             src_row       = pot_width;
@@ -3146,7 +3216,8 @@ static bool gl1_frame(void *data, const void *frame,
             if (gl1->views.active)
             {
                struct video_viewport vp;
-               memset(&vp, 0, sizeof(vp));
+               vp.pos       = 0;
+               vp.dims      = 0;
                vp.full_dims = video_info->dims;
                video_driver_update_viewport(&vp, false,
                      (gl1->flags & GL1_FLAG_KEEP_ASPECT) ? true : false,
@@ -3249,10 +3320,8 @@ static bool gl1_frame(void *data, const void *frame,
 #endif
       if ((msg && *msg) || video_info->statistics_show)
          ui_visible = true;
-#ifdef HAVE_GFX_WIDGETS
-      if (widgets_active)
+      if (video_info->widgets_visible)
          ui_visible = true;
-#endif
 
       /* PQ content carries its own absolute luminance - paper white
        * does not apply to it - and its UI is composited separately at
@@ -3318,8 +3387,15 @@ static bool gl1_frame(void *data, const void *frame,
       gl1_screenshot_readback(gl1, video_width, video_height);
 
 
-   if (do_swap && gl1->ctx_driver->swap_buffers)
-      gl1->ctx_driver->swap_buffers(gl1->ctx_data);
+   if (do_swap)
+   {
+      if (gl1->ctx_driver->swap_buffers)
+         gl1->ctx_driver->swap_buffers(gl1->ctx_data);
+      if (ui_now)
+         gl1->flags |=  GL1_FLAG_UI_PRESENTED;
+      else
+         gl1->flags &= ~GL1_FLAG_UI_PRESENTED;
+   }
 
  /* Emscripten has to do black frame insertion in its main loop */
 #ifndef __EMSCRIPTEN__
@@ -3453,6 +3529,80 @@ static bool gl1_focus(void *data)
 
 static bool gl1_suppress_screensaver(void *data, bool enable) { return false; }
 
+/* Context-owner menu storage. The wrapper writes only retired slots; the
+ * current source stays retained for every redraw until another is published. */
+#ifdef HAVE_THREADS
+static gl1_menu_mem_t *gl1_menu_mem_find(gl1_t *gl1,
+      const void *pixels)
+{
+   gl1_menu_mem_t *m;
+   for (m = gl1->menu_mem; m; m = m->next)
+      if (m->pixels == pixels)
+         return m;
+   return NULL;
+}
+
+static void *gl1_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t *m;
+   unsigned count = 0;
+   if (!id)
+      return NULL;
+   *id = 0;
+   if (!gl1 || !size)
+      return NULL;
+   /* The wrapper owns a fixed number of outstanding menu allocations. */
+   for (m = gl1->menu_mem; m; m = m->next)
+      if (++count == VIDEO_THREAD_MENU_MEM)
+         return NULL;
+   if (!(m = (gl1_menu_mem_t*)malloc(sizeof(*m))))
+      return NULL;
+   if (!(m->pixels = memalign_alloc(64, size)))
+   {
+      free(m);
+      return NULL;
+   }
+   m->size = size;
+   m->next = gl1->menu_mem;
+   gl1->menu_mem = m;
+   *id = (uintptr_t)m;
+   return m->pixels;
+}
+
+static bool gl1_menu_mem_ready(void *data, uintptr_t id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t *m;
+   if (!gl1)
+      return true;
+   for (m = gl1->menu_mem; m; m = m->next)
+      if ((uintptr_t)m == id)
+         return gl1->menu_source != m->pixels;
+   return true;
+}
+
+static void gl1_menu_mem_free(void *data, uintptr_t id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t **at, *m;
+   if (!gl1)
+      return;
+   for (at = &gl1->menu_mem; *at; at = &(*at)->next)
+      if ((uintptr_t)*at == id)
+      {
+         m = *at;
+         *at = m->next;
+         if (gl1->menu_source == m->pixels)
+            gl1->menu_source = NULL;
+         memalign_free(m->pixels);
+         free(m);
+         return;
+      }
+}
+
+#endif
+
 static void gl1_free(void *data)
 {
    gl1_t *gl1 = (gl1_t*)data;
@@ -3485,6 +3635,11 @@ static void gl1_free(void *data)
    if (gl1->menu_frame)
       free(gl1->menu_frame);
    gl1->menu_frame = NULL;
+   gl1->menu_source = NULL;
+#ifdef HAVE_THREADS
+   while (gl1->menu_mem)
+      gl1_menu_mem_free(gl1, (uintptr_t)gl1->menu_mem);
+#endif
 
    if (gl1->video_buf)
       free(gl1->video_buf);
@@ -3565,10 +3720,8 @@ static void gl1_viewport_info(void *data, struct video_viewport *vp)
 static bool gl1_read_viewport_internal(gl1_t *gl1, uint8_t *buffer,
       bool is_idle, bool bgrx)
 {
-   unsigned num_pixels = 0;
-
-   num_pixels                      = VIDEO_SCALE_AREA(gl1->vp.dims);
-   gl1->readback_buffer_screenshot = malloc(num_pixels * sizeof(uint32_t));
+   gl1->readback_buffer_screenshot = malloc(
+         VIDEO_SCALE_AREA(gl1->vp.dims) * sizeof(uint32_t));
 
    if (!gl1->readback_buffer_screenshot)
       return false;
@@ -3636,6 +3789,10 @@ static void gl1_set_texture_frame(void *data,
    unsigned pitch            = VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2);
    gl1_t              *gl1   = (gl1_t*)data;
    size_t required;
+   bool borrowed             = false;
+#ifdef HAVE_THREADS
+   gl1_menu_mem_t *loan;
+#endif
    /* What the last frame carried, not what the setting says now: the
     * video thread applies this in thread_update_driver_state(). */
    bool menu_linear_filter;
@@ -3650,9 +3807,17 @@ static void gl1_set_texture_frame(void *data,
    else
       gl1->flags            &= ~GL1_FLAG_MENU_SMOOTH;
 
+   if ((size_t)pitch > (size_t)-1 / VIDEO_SCALE_H(dims))
+      return;
    required = (size_t)pitch * (size_t)VIDEO_SCALE_H(dims);
+#ifdef HAVE_THREADS
+   loan = gl1_menu_mem_find(gl1, frame);
+   if (loan && loan->size < required)
+      return;
+   borrowed = loan != NULL;
+#endif
 
-   if (required > gl1->menu_frame_cap)
+   if (!borrowed && required > gl1->menu_frame_cap)
    {
       /* FIXME? We have to assume the pitch has no
        * extra padding in it because that will
@@ -3673,7 +3838,9 @@ static void gl1_set_texture_frame(void *data,
          || gl1->menu_pitch  != pitch)
       gl1->flags |= GL1_FLAG_MENU_SIZE_CHANGED;
 
-   memcpy(gl1->menu_frame, frame, required);
+   if (!borrowed)
+      memcpy(gl1->menu_frame, frame, required);
+   gl1->menu_source = borrowed ? (const unsigned char*)frame : gl1->menu_frame;
    gl1->menu_dims   = dims;
    gl1->menu_pitch  = pitch;
    gl1->menu_bits   = rgb32 ? 32 : 16;
@@ -4046,13 +4213,38 @@ static const video_poke_interface_t gl1_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    gl1_update_texture,
-#ifdef GL1_VIEWS
    NULL, /* get_swap_interval_cap */
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   gl1_set_view_count
+#ifdef GL1_VIEWS
+   gl1_set_view_count,
+#else
+   NULL, /* set_view_count */
 #endif
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gl1_menu_mem_ready,
+   gl1_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   gl1_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void gl1_get_poke_interface(void *data,
@@ -4119,8 +4311,8 @@ static bool gl1_overlay_alloc(gl1_t *gl, unsigned num_images,
    for (i = 0; i < num_images; i++)
    {
       /* Default. Stretch to whole screen. */
-      gl1_overlay_tex_geom(gl, i, 0, 0, 1, 1);
-      gl1_overlay_vertex_geom(gl, i, 0, 0, 1, 1);
+      gl1_overlay_tex_geom(gl, (unsigned)i, 0, 0, 1, 1);
+      gl1_overlay_vertex_geom(gl, (unsigned)i, 0, 0, 1, 1);
 
       for (j = 0; j < 16; j++)
          gl->overlay_color_coord[16 * i + j] = 1.0f;
@@ -4425,6 +4617,7 @@ gfx_display_ctx_driver_t gfx_display_ctx_gl1 = {
    false,
    true,
    gfx_display_gl1_scissor_begin,
-   gfx_display_gl1_scissor_end
+   gfx_display_gl1_scissor_end,
+   NULL /* music_upload_row */,
 };
 

@@ -55,16 +55,27 @@
 #ifdef GNUSTEP
 #define COMPANION_EVT_LEFT_DOWN     NSLeftMouseDown
 #define COMPANION_EVT_LEFT_UP       NSLeftMouseUp
+#define COMPANION_EVT_KEY_DOWN      NSKeyDown
+#define COMPANION_EVT_KEY_UP        NSKeyUp
 #define COMPANION_MASK_LEFT_DRAGGED NSLeftMouseDraggedMask
 #define COMPANION_MASK_LEFT_UP      NSLeftMouseUpMask
 #define COMPANION_BEZEL_ROUNDED     NSRoundedBezelStyle
 #else
 #define COMPANION_EVT_LEFT_DOWN     NSEventTypeLeftMouseDown
 #define COMPANION_EVT_LEFT_UP       NSEventTypeLeftMouseUp
+#define COMPANION_EVT_KEY_DOWN      NSEventTypeKeyDown
+#define COMPANION_EVT_KEY_UP        NSEventTypeKeyUp
 #define COMPANION_MASK_LEFT_DRAGGED NSEventMaskLeftMouseDragged
 #define COMPANION_MASK_LEFT_UP      NSEventMaskLeftMouseUp
 #define COMPANION_BEZEL_ROUNDED     NSBezelStyleRounded
 #endif
+#if defined(GNUSTEP) || !defined(MAC_OS_X_VERSION_MAX_ALLOWED) || MAC_OS_X_VERSION_MAX_ALLOWED < 101200
+#define COMPANION_COMPOSITE_ATOP    NSCompositeSourceAtop
+#else
+#define COMPANION_COMPOSITE_ATOP    NSCompositingOperationSourceAtop
+#endif
+/* Views one pane can hold: the Shortcuts buttons are the most. */
+#define CC_PANE_MAX (COMPANION_SHORTCUT_COUNT + 4)
 
 /* Window base coordinates to screen coordinates and back: the offset is
  * the window frame's origin, which is all -convertBaseToScreen: (10.0,
@@ -145,6 +156,10 @@ static NSImage *companion_folder_icon(void)
 #include "../../version.h"
 #include "../../verbosity.h"
 #include "../../input/drivers_keyboard/keyboard_event_apple.h"
+#ifdef HAVE_CORE_LOAD_CHECK
+#include "../../core_load_check.h"
+#include "../../paths.h"
+#endif
 
 #include "../ui_companion_driver.h"
 #include "../companion/companion_core.h"
@@ -240,6 +255,15 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
 }
 @end
 
+/* The main window and the table windows: their keys go past the window
+ * cycle first (the toggle hotkey), as Qt's application event filter. */
+@interface RACompanionCycleWindow : NSWindow
+{
+@public
+   RARCH_UNSAFE_UNRETAINED RACompanionController *owner;
+}
+@end
+
 @interface RACompanionGrid : NSView
 {
    RARCH_UNSAFE_UNRETAINED RACompanionController *owner; /* owner holds us; no ARC cycle */
@@ -312,6 +336,7 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
    NSImage *boxartImage[4];
    unsigned boxartDims[4];
    NSInteger boxartEntry[4];          /* entry the pane shows / awaits, -1 none */
+   char boxartPath[4][PATH_MAX_LENGTH]; /* its file */
    /* The docks: the shared model, its geometry, the metrics it was
     * laid out with, the surface that draws and drags it, a floating
     * pane's window, the side a floating pane came from, the drag in
@@ -339,8 +364,11 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
    NSTextField *searchField;
    NSButton *clearButton, *infoButton, *runButton, *stopButton;
    NSWindow *optsWindow;  NSTableView *optsTable;   /* View > Core Options */
+   int actionList;        /* the menu action list a popup shows */
    NSWindow *shpWindow;   NSTableView *shpTable;    /* View > Shader Parameters */
+   float quickMenuOpacity; /* as last applied to the two above, 0 none yet */
    NSWindow *setWindow;   NSTableView *setTable;    /* View > Options */
+   NSWindow *scWindow;    NSTableView *scTable;     /* View > Controller Shortcuts */
    NSTabView *browserTabs;            /* Playlists | File Browser */
    NSButton *brUp, *brStart, *brDownloads; /* Qt's browser toolbar */
    NSScrollView *playlistsScroll;
@@ -362,6 +390,10 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
    char *thumbNone;                   /* per row: 1 = no thumbnail file */
    NSInteger thumbNoneCount;          /* its length: rows beyond it do not exist */
    BOOL syncingSort;                  /* setSortDescriptors: from the core, not a click */
+   /* The Shortcuts pane: a button per built-in shortcut (nil when
+    * removed or not offered here), in the strip's order. */
+   NSButton *scutButton[COMPANION_SHORTCUT_COUNT];
+   unsigned char scutOrder[COMPANION_SHORTCUT_COUNT];
 }
 - (id)initWithWimp:(ui_companion_cocoa_wimp_t*)w;
 - (ui_companion_cocoa_wimp_t*)wimp;
@@ -379,6 +411,7 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
 - (void)browseDownloads:(id)sender;
 - (void)browseReload;
 - (void)browseLanded;
+- (void)thumbnailsChanged;
 - (void)hideAndFocusRetroArch;
 - (void)focusRetroArchDeferred:(id)unused;
 - (void)windowWillClose:(NSNotification*)note;
@@ -401,6 +434,15 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
 - (int)paneViews:(int)pane into:(NSView* RARCH_UNSAFE_UNRETAINED *)views max:(int)max;
 - (void)layoutPane:(int)pane in:(NSRect)r;
 - (void)showPane:(int)pane shown:(BOOL)show;
+- (BOOL)shortcutVisible:(size_t)i;
+- (void)makeShortcut:(size_t)i;
+- (void)shortcutMenus;
+- (void)shortcutClicked:(id)sender;
+- (void)shortcutRemove:(id)sender;
+- (void)shortcutAdd:(id)sender;
+- (void)shortcutStoreOrder;
+- (void)windowRowRestore:(NSWindow*)win row:(enum companion_window)row;
+- (void)windowRowStore:(NSWindow*)win row:(enum companion_window)row;
 - (void)floatPane:(int)pane;
 - (void)redockPane:(int)pane;
 - (void)trackFloat:(int)pane from:(NSEvent*)e;
@@ -429,15 +471,36 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
 - (void)searchChanged:(id)sender;
 - (void)openDocs:(id)sender;
 - (void)showCoreOptions:(id)sender;
+- (void)updateQuickMenuOpacity;
+- (BOOL)cycleStep:(BOOL)fromRetroArch;
+- (BOOL)cycleKeyEvent:(NSEvent*)event;
+- (void)cycleWindowHidden:(NSWindow*)win;
+- (void)cycleCheckKey:(id)unused;
+- (void)cycleFocusVideo:(id)closed;
+- (void)focusHostWindow;
 - (void)showOptions:(id)sender;
+- (void)showShortcuts:(id)sender;
 - (void)settingActivate:(id)sender;
+- (void)settingResetToDefault:(id)sender;
 - (void)applyTheme;
 - (void)optionCycle:(id)sender;
 - (void)optionReset:(id)sender;
-- (void)optionResetAll:(id)sender;
+- (void)optionManage:(id)sender;
+- (void)optionOverrides:(id)sender;
+- (void)optionRemaps:(id)sender;
+- (size_t)optionAtRow:(NSInteger)row;
+- (NSString*)pickFile:(const char*)title dir:(const char*)dir save:(BOOL)save;
+- (void)actionsPopup:(enum companion_action_list)which sender:(id)sender
+      extra:(NSMenu*)extra;
+- (void)actionChosen:(id)sender;
+- (void)presetLoadChosen:(id)sender;
+- (void)coreOptionsChanged:(id)unused;
 - (void)showShaderParams:(id)sender;
 - (void)shaderApply:(id)sender;
 - (void)shaderReset:(id)sender;
+- (void)shaderPresets:(id)sender;
+- (void)shaderPasses:(id)sender;
+- (void)passChosen:(id)sender;
 - (void)renamePlaylist:(id)sender;
 - (void)rebuildHiddenMenu;
 - (void)hidePlaylist:(id)sender;
@@ -475,6 +538,7 @@ typedef struct ui_companion_cocoa_wimp ui_companion_cocoa_wimp_t;
 - (void)toggleBoxart:(id)sender;
 - (void)showClosedDock:(id)sender;
 - (void)refreshBoxart;
+- (void)refreshBoxartKeeping:(BOOL)keep;
 - (BOOL)installThumbnailFromPath:(const char*)imagePath pane:(int)pane;
 - (void)refreshInfo;
 - (void)infoFollowCore;
@@ -551,6 +615,13 @@ static void cc_on_browse_changed(void *ud)
       [CC_CTRL(w) browseLanded];
 }
 
+static void cc_on_thumbnails_changed(void *ud)
+{
+   ui_companion_cocoa_wimp_t *w = (ui_companion_cocoa_wimp_t*)ud;
+   if (w && w->controller)
+      [CC_CTRL(w) thumbnailsChanged];
+}
+
 static const companion_callbacks_t cc_callbacks = {
    cc_on_playlists_changed,
    cc_on_playlist_changed,
@@ -559,8 +630,8 @@ static const companion_callbacks_t cc_callbacks = {
    cc_on_notify_refresh,
    cc_on_scan_finished,
    NULL, /* on_thumbnail_downloaded */
-   NULL, /* on_thumbnail_pack_finished */
-   cc_on_browse_changed
+   cc_on_browse_changed,
+   cc_on_thumbnails_changed
 };
 
 /* --- Controller ------------------------------------------------------- */
@@ -601,6 +672,17 @@ static const companion_callbacks_t cc_callbacks = {
 {
    if (owner)
       [owner dockMouseUp:[self convertPoint:[e locationInWindow] fromView:nil]];
+}
+@end
+
+@implementation RACompanionCycleWindow
+- (void)sendEvent:(NSEvent*)e
+{
+   if (     owner
+         && ([e type] == COMPANION_EVT_KEY_DOWN || [e type] == COMPANION_EVT_KEY_UP)
+         && [owner cycleKeyEvent:e])
+      return;
+   [super sendEvent:e];
 }
 @end
 
@@ -963,6 +1045,17 @@ static const companion_callbacks_t cc_callbacks = {
    }
 }
 
+/* Rows marked "no file" may have a stored match now: the grid re-asks
+ * for its screen, and the selection's panes for a changed file. */
+- (void)thumbnailsChanged
+{
+   if (thumbNone && thumbNoneCount > 0)
+      memset(thumbNone, 0, (size_t)thumbNoneCount);
+   visFirst = visLast = -1;
+   if (!browseMode)
+      [self refreshBoxartKeeping:YES];
+}
+
 - (void)reloadEntries
 {
    char buf[64];
@@ -1058,8 +1151,8 @@ static const companion_callbacks_t cc_callbacks = {
    const struct playlist_entry *e = companion_core_entry(wimp->core, (size_t)row);
    if (!e)
       return NO;
-   strlcpy(db_name, e->db_name ? e->db_name : "", sizeof(db_name));
-   path_remove_extension(db_name);
+   companion_core_entry_thumbnail_system(wimp->core, (size_t)row,
+         db_name, sizeof(db_name));
    return companion_core_thumbnail_path(wimp->core, db_name,
          thumbSubdir ? thumbSubdir : COMPANION_THUMB_BOXART,
          !string_is_empty(e->label) ? e->label : path_basename(e->path),
@@ -1357,12 +1450,13 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    NSMenuItem *item   = nil;
    NSTabViewItem *tab = nil;
 
-   window = [[NSWindow alloc] initWithContentRect:frame
+   window = [[RACompanionCycleWindow alloc] initWithContentRect:frame
       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
       backing:NSBackingStoreBuffered defer:NO];
    if (!window)
       return NO;
+   ((RACompanionCycleWindow*)window)->owner = self;
 
    [window setTitle:@"RetroArch"];
    [window setDelegate:self];
@@ -1424,6 +1518,17 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       action:@selector(clearSearch:)];
    KEEP_IVAR(clearButton);
    [content addSubview:clearButton];
+
+   /* Shortcuts: the shared table in the saved order. */
+   {
+      settings_t *settings = config_get_ptr();
+      size_t k;
+      companion_shortcuts_order(settings, scutOrder);
+      for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+         if (!companion_shortcut_removed(settings, scutOrder[k]))
+            [self makeShortcut:scutOrder[k]];
+      [self shortcutMenus];
+   }
 
 
    /* Playlists: icon + name, tall rows like Qt's. */
@@ -1661,6 +1766,9 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_OPTIONS))
       action:@selector(showOptions:) keyEquivalent:@","];
    [item setTarget:self];
+   item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_CONTROLLER_SHORTCUTS))
+      action:@selector(showShortcuts:) keyEquivalent:@""];
+   [item setTarget:self];
    [menu addItem:[NSMenuItem separatorItem]];
    item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_MENU_HELP_DOCUMENTATION))
       action:@selector(openDocs:) keyEquivalent:@""];
@@ -1751,6 +1859,7 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       case COMPANION_DOCK_LOGO:       return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_THUMBNAIL_LOGO);
       case COMPANION_DOCK_CORE_INFO:  return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_CORE_INFO);
       case COMPANION_DOCK_LOG:        return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_LOG);
+      case COMPANION_DOCK_SHORTCUTS:  return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS);
       default:                        break;
    }
    return "";
@@ -1779,6 +1888,13 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       case COMPANION_DOCK_LOG:
          CC_ADD(logScroll);
          break;
+      case COMPANION_DOCK_SHORTCUTS:
+      {
+         size_t i;
+         for (i = 0; i < COMPANION_SHORTCUT_COUNT; i++)
+            CC_ADD(scutButton[i]);
+         break;
+      }
       default:
          if (pane >= COMPANION_DOCK_BOXART && pane <= COMPANION_DOCK_LOGO)
             CC_ADD(boxart[pane - COMPANION_DOCK_BOXART]);
@@ -1796,9 +1912,9 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    CGFloat x = r.origin.x + CC_PAD, w = r.size.width - 2 * CC_PAD;
    CGFloat h = r.size.height - 2 * CC_PAD;
    NSView *parent = nil;
-   RARCH_UNSAFE_UNRETAINED NSView *vs[8];
+   RARCH_UNSAFE_UNRETAINED NSView *vs[CC_PANE_MAX];
    BOOL flipped;
-   if ([self paneViews:pane into:vs max:8] > 0)
+   if ([self paneViews:pane into:vs max:CC_PANE_MAX] > 0)
       parent = [vs[0] superview];
    flipped = parent ? [parent isFlipped] : YES;
    if (w < 0) w = 0;
@@ -1842,6 +1958,24 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       case COMPANION_DOCK_LOG:
          [logScroll setFrame:NSMakeRect(x, CC_ROW(0, h), w, h)];
          break;
+      case COMPANION_DOCK_SHORTCUTS:
+      {
+         /* 36 pt buttons 2 pt apart, in rows as wide as the pane. */
+         int cols = (int)((w + 2.0) / 38.0), n = 0;
+         size_t k;
+         if (cols < 1)
+            cols = 1;
+         for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+         {
+            size_t i = scutOrder[k];
+            if (![self shortcutVisible:i])
+               continue;
+            [scutButton[i] setFrame:NSMakeRect(x + (n % cols) * 38.0,
+                  CC_ROW((n / cols) * 38.0, 36.0), 36.0, 36.0)];
+            n++;
+         }
+         break;
+      }
       default:
          if (pane >= COMPANION_DOCK_BOXART && pane <= COMPANION_DOCK_LOGO)
             [boxart[pane - COMPANION_DOCK_BOXART] setFrame:NSMakeRect(x, CC_ROW(0, h), w, h)];
@@ -1853,8 +1987,8 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
 /* Move pane @pane's views into @parent. */
 - (void)reparentPane:(int)pane to:(NSView*)parent
 {
-   RARCH_UNSAFE_UNRETAINED NSView *vs[8];
-   int i, n = [self paneViews:pane into:vs max:8];
+   RARCH_UNSAFE_UNRETAINED NSView *vs[CC_PANE_MAX];
+   int i, n = [self paneViews:pane into:vs max:CC_PANE_MAX];
    for (i = 0; i < n; i++)
       if ([vs[i] superview] != parent)
       {
@@ -1867,8 +2001,16 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
 
 - (void)setPane:(int)pane hidden:(BOOL)hidden
 {
-   RARCH_UNSAFE_UNRETAINED NSView *vs[8];
-   int i, n = [self paneViews:pane into:vs max:8];
+   RARCH_UNSAFE_UNRETAINED NSView *vs[CC_PANE_MAX];
+   int i, n = [self paneViews:pane into:vs max:CC_PANE_MAX];
+   if (pane == COMPANION_DOCK_SHORTCUTS)
+   {
+      size_t k;
+      for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+         if (scutButton[k])
+            [scutButton[k] setHidden:hidden || ![self shortcutVisible:k]];
+      return;
+   }
    for (i = 0; i < n; i++)
    {
       if ((vs[i] == brUp || vs[i] == brStart || vs[i] == brDownloads) && !browseMode)
@@ -1964,6 +2106,7 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    dm.def_side = (int)CC_PANE_W;
    dm.def_bar  = 120;
    dm.def_slot = 200;
+   dm.def_shortcuts = dm.strip_h + 36 + 2 * (int)CC_PAD;
    companion_dock_layout(&dock, &dm, &client, &geom);
 
    for (i = 0; i < COMPANION_DOCK_COUNT; i++)
@@ -2332,7 +2475,7 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
          const companion_dock_slot_t *sl;
          if (!companion_dock_find(&dock, (enum companion_dock_id)i, &side, &idx))
             continue;
-         sl = &dock.slots[side][idx];
+         sl = &dock.slot[side][idx];
          for (k = 0; k < sl->n; k++)
             if (dock.shown[sl->members[k]])
                shown++;
@@ -2413,6 +2556,10 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       [self dockStore];
       return;
    }
+   if (optsWindow && [note object] == optsWindow)
+      [self windowRowStore:optsWindow row:COMPANION_WINDOW_CORE_OPTIONS];
+   if (shpWindow && [note object] == shpWindow)
+      [self windowRowStore:shpWindow row:COMPANION_WINDOW_SHADER_PARAMS];
    if ([note object] != window)
       return;
    [self layoutViews];
@@ -2428,6 +2575,10 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       [self dockStore];
       return;
    }
+   if (optsWindow && [note object] == optsWindow)
+      [self windowRowStore:optsWindow row:COMPANION_WINDOW_CORE_OPTIONS];
+   if (shpWindow && [note object] == shpWindow)
+      [self windowRowStore:shpWindow row:COMPANION_WINDOW_SHADER_PARAMS];
    if ([note object] == window)
       [self geometryStore];
 }
@@ -2547,6 +2698,11 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    RELEASE(dockView);
    RELEASE(itemsLabel);
    RELEASE(zoomLabel);    RELEASE(searchField);  RELEASE(clearButton);
+   {
+      size_t k;
+      for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+         RELEASE(scutButton[k]);
+   }
    RELEASE(infoButton);   RELEASE(runButton);    RELEASE(browserTabs);
    RELEASE(playlistsScroll); RELEASE(corePopup); RELEASE(corePaths);
    RELEASE(viewPopup);    RELEASE(thumbPopup);   RELEASE(zoomSlider);
@@ -2556,7 +2712,8 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    if (optsWindow) { [optsWindow orderOut:nil]; RELEASE(optsWindow); }
    if (shpWindow)  { [shpWindow orderOut:nil];  RELEASE(shpWindow); }
    if (setWindow)  { [setWindow orderOut:nil];  RELEASE(setWindow); }
-   RELEASE(optsTable); RELEASE(shpTable); RELEASE(setTable);
+   if (scWindow)   { [scWindow orderOut:nil];   RELEASE(scWindow); }
+   RELEASE(optsTable); RELEASE(shpTable); RELEASE(setTable); RELEASE(scTable);
    free(rowMap);
    rowMap = NULL;
    string_list_free(infoKeys);
@@ -2661,8 +2818,19 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       return nil;
    if (tv == setTable)
       help = companion_core_setting_sublabel(wimp->core, (size_t)row);
+   else if (tv == scTable)
+   {
+      static char sc_help[2048];
+      help = companion_core_shortcut_help(wimp->core,
+            companion_core_shortcut_is_macro(wimp->core, (size_t)row),
+            sc_help, sizeof(sc_help));
+   }
    else if (tv == optsTable)
-      help = companion_core_option_info(wimp->core, (size_t)row);
+   {
+      companion_option_row_t orow;
+      if (companion_core_option_row(wimp->core, (size_t)row, &orow))
+         help = orow.info;
+   }
    return (help && *help) ? [NSString stringWithUTF8String:help] : nil;
 }
 
@@ -2671,11 +2839,13 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    if (!wimp)
       return 0;
    if (tv == optsTable)
-      return (NSInteger)companion_core_option_count(wimp->core);
+      return (NSInteger)companion_core_option_rows(wimp->core, NULL);
    if (tv == shpTable)
       return (NSInteger)companion_core_shader_param_count(wimp->core);
    if (tv == setTable)
       return (NSInteger)companion_core_setting_count(wimp->core);
+   if (tv == scTable)
+      return (NSInteger)companion_core_shortcut_count(wimp->core);
    if (tv == playlists)
       return browseMode
          ? (NSInteger)companion_core_browse_dir_count(wimp->core)
@@ -2732,23 +2902,36 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    }
    else if (tv == optsTable)
    {
+      /* a category heads the options under it, which are indented */
+      companion_option_row_t orow;
+      if (!companion_core_option_row(wimp->core, (size_t)row, &orow))
+         return @"";
       if ([[col identifier] isEqualToString:@"val"])
-         s = companion_core_option_value_label(wimp->core, (size_t)row,
-               companion_core_option_current(wimp->core, (size_t)row));
+      {
+         if (orow.kind == COMPANION_OPTION_ROW_CATEGORY)
+            return @"";
+         s = companion_core_option_value_label(wimp->core, orow.option,
+               companion_core_option_current(wimp->core, orow.option));
+      }
+      else if (orow.kind == COMPANION_OPTION_ROW_CATEGORY)
+         return [NSString stringWithFormat:@"[%@]", BOXSTRING(orow.desc)];
+      else if (orow.heading != (size_t)-1)
+         return [NSString stringWithFormat:@"    %@", BOXSTRING(orow.desc)];
       else
-         s = companion_core_option_desc(wimp->core, (size_t)row);
+         s = orow.desc;
    }
    else if (tv == shpTable)
    {
       NSString *cid = [col identifier];
+      float mn = 0, mx = 0, st = 0, ini = 0;
+      companion_core_shader_param_range(wimp->core, (size_t)row, &mn, &mx, &st, &ini);
+      /* an empty range is a heading, with no value */
+      if (mn == mx && ([cid isEqualToString:@"pval"] || [cid isEqualToString:@"range"]))
+         return @"";
       if ([cid isEqualToString:@"pval"])
          return [NSString stringWithFormat:@"%g", (double)companion_core_shader_param_current(wimp->core, (size_t)row)];
       if ([cid isEqualToString:@"range"])
-      {
-         float mn = 0, mx = 0, st = 0, ini = 0;
-         companion_core_shader_param_range(wimp->core, (size_t)row, &mn, &mx, &st, &ini);
          return [NSString stringWithFormat:@"%g .. %g (step %g)", (double)mn, (double)mx, (double)st];
-      }
       s = companion_core_shader_param_desc(wimp->core, (size_t)row);
    }
    else if (tv == setTable)
@@ -2763,6 +2946,13 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       }
       else
          s = companion_core_setting_label(wimp->core, (size_t)row);
+   }
+   else if (tv == scTable)
+   {
+      static char scbuf[512];
+      s = [[col identifier] isEqualToString:@"sctext"]
+         ? companion_core_shortcut_get(wimp->core, (size_t)row, scbuf, sizeof(scbuf))
+         : companion_core_shortcut_label(wimp->core, (size_t)row, scbuf, sizeof(scbuf));
    }
    else if (tv == coresTable)
       s = [[col identifier] isEqualToString:@"core"]
@@ -2859,7 +3049,8 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
    {
       [NSApp activateIgnoringOtherApps:YES];
       [host makeKeyAndOrderFront:nil];
-      [host makeMainWindow];
+      if ([host canBecomeMainWindow])
+         [host makeMainWindow];
       if (rv && [rv isKindOfClass:[NSView class]])
          [host makeFirstResponder:(NSView*)rv];
    }
@@ -2871,11 +3062,17 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
  * the next run-loop pass, to win over that arbitration. */
 - (void)focusRetroArchDeferred:(id)unused
 {
-   NSWindow *host = nil;
-   id rv          = nil;
    (void)unused;
    if ([window isVisible])
       return;                     /* re-shown meanwhile: leave it */
+   [self focusHostWindow];
+}
+
+/* RetroArch's window key again, its render view first responder */
+- (void)focusHostWindow
+{
+   NSWindow *host = nil;
+   id rv          = nil;
    if ([(id)apple_platform respondsToSelector:@selector(hostWindow)])
       host = [(id)apple_platform hostWindow];
    if ([(id)apple_platform respondsToSelector:@selector(renderView)])
@@ -2886,7 +3083,8 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       return;
    }
    [host makeKeyAndOrderFront:nil];
-   [host makeMainWindow];
+   if ([host canBecomeMainWindow])
+      [host makeMainWindow];
    if (rv && [rv isKindOfClass:[NSView class]])
       [host makeFirstResponder:(NSView*)rv];
    RARCH_LOG("[Companion] focus hand-back: host key=%d main=%d appKey=%s\n",
@@ -2908,6 +3106,12 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
       [self coresDismiss];
       return;
    }
+   if (     (optsWindow && [note object] == optsWindow)
+         || (shpWindow && [note object] == shpWindow))
+   {
+      [self cycleWindowHidden:(NSWindow*)[note object]];
+      return;
+   }
    if ([note object] != window)
       return;
    [self focusRetroArchDeferred:nil];
@@ -2921,6 +3125,12 @@ static void cc_thumb_done(void *ud, const char *path, unsigned dims,
  * the window under it) but key events go nowhere. */
 - (void)windowDidResignKey:(NSNotification*)note
 {
+   /* The cycle starts over once the key window is none of its own;
+    * which one AppKit picks is known on the next pass */
+   if (     [note object] == window
+         || (optsWindow && [note object] == optsWindow)
+         || (shpWindow && [note object] == shpWindow))
+      [self performSelector:@selector(cycleCheckKey:) withObject:nil afterDelay:0];
    if ([note object] != window || [window isVisible])
       return;
    [self scheduleFocusHandback];
@@ -3282,6 +3492,13 @@ static const char *cc_thumb_subdir(int t)
  * decodes on the UI thread. */
 - (void)refreshBoxart
 {
+   [self refreshBoxartKeeping:NO];
+}
+
+/* @keep: a pane still showing the same entry's same file is left as
+ * it is, image and animation. */
+- (void)refreshBoxartKeeping:(BOOL)keep
+{
    NSInteger row = -1, ent = -1;
    char path[PATH_MAX_LENGTH];
    char db_name[NAME_MAX_LENGTH];
@@ -3289,7 +3506,7 @@ static const char *cc_thumb_subdir(int t)
    const char *fp = NULL;
    int t;
 
-   if (thumbs)
+   if (thumbs && !keep)
       companion_thumbs_animate_stop(thumbs); /* the old selection's animation */
    if (browseMode)
    {
@@ -3308,8 +3525,8 @@ static const char *cc_thumb_subdir(int t)
       if (row >= 0 && (e = companion_core_entry(wimp->core, (size_t)row)))
       {
          ent = row;
-         strlcpy(db_name, e->db_name ? e->db_name : "", sizeof(db_name));
-         path_remove_extension(db_name);
+         companion_core_entry_thumbnail_system(wimp->core, (size_t)row,
+               db_name, sizeof(db_name));
       }
    }
    for (t = 0; t < 4; t++)
@@ -3319,18 +3536,26 @@ static const char *cc_thumb_subdir(int t)
       unsigned dims;
       if (!boxart[t] || [boxart[t] isHidden] || ![boxart[t] window])
          continue;
+      path[0] = '\0';
+      if (ent >= 0 && thumbs)
+      {
+         if (fp)
+            strlcpy(path, fp, sizeof(path));
+         else if (!companion_core_thumbnail_path(wimp->core, db_name, cc_thumb_subdir(t),
+                  !string_is_empty(e->label) ? e->label : path_basename(e->path),
+                  e->path, path, sizeof(path)))
+            path[0] = '\0';
+      }
+      if (     keep && boxartImage[t] && boxartEntry[t] == ent
+            && string_is_equal(path, boxartPath[t]))
+         continue;
       [boxart[t] setImage:nil];
       RELEASE(boxartRep[t]);
       RELEASE(boxartImage[t]);
       boxartRep[t] = nil; boxartImage[t] = nil; boxartDims[t] = 0;
       boxartEntry[t] = ent;
-      if (ent < 0 || !thumbs)
-         continue;
-      if (fp)
-         strlcpy(path, fp, sizeof(path));
-      else if (!companion_core_thumbnail_path(wimp->core, db_name, cc_thumb_subdir(t),
-               !string_is_empty(e->label) ? e->label : path_basename(e->path),
-               e->path, path, sizeof(path)))
+      strlcpy(boxartPath[t], path, sizeof(boxartPath[t]));
+      if (!*path)
          continue;
       sz = [boxart[t] bounds].size;
       if ((int)sz.width < 5 || (int)sz.height < 5)
@@ -3872,12 +4097,12 @@ static const char *cc_thumb_subdir(int t)
    row = iconView ? [grid selectedRow] : [self entryForRow:[entries selectedRow]];
    if (row < 0 || !(e = companion_core_entry(wimp->core, (size_t)row)))
       return NO;
-   strlcpy(db_name, e->db_name ? e->db_name : "", sizeof(db_name));
-   path_remove_extension(db_name);
+   companion_core_entry_thumbnail_system(wimp->core, (size_t)row,
+         db_name, sizeof(db_name));
    if (!companion_core_thumbnail_install(wimp->core, db_name,
             cc_thumb_subdir(pane),
             !string_is_empty(e->label) ? e->label : path_basename(e->path),
-            imagePath, out, sizeof(out)))
+            e->path, imagePath, out, sizeof(out)))
    {
       [self setStatus:"Could not save the thumbnail"];
       return NO;
@@ -3922,13 +4147,14 @@ static const char *cc_thumb_subdir(int t)
       buttons:(NSArray*)buttonTitles actions:(NSArray*)actions
 {
    NSRect fr = NSMakeRect(0, 0, 600, 420);
-   NSWindow *win = [[NSWindow alloc] initWithContentRect:fr
+   NSWindow *win = [[RACompanionCycleWindow alloc] initWithContentRect:fr
       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
       backing:NSBackingStoreBuffered defer:NO];
    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(0, 40, 600, 380)] autorelease_compat];
    NSTableView *tv  = [[[NSTableView alloc] initWithFrame:[[sv contentView] bounds]] autorelease_compat];
    NSUInteger i;
    CGFloat x = 8;
+   ((RACompanionCycleWindow*)win)->owner = self;
    [win setTitle:BOXSTRING(title)];
    [win setReleasedWhenClosed:NO];
    for (i = 0; i < [titles count]; i++)
@@ -3960,6 +4186,205 @@ static const char *cc_thumb_subdir(int t)
    return win;
 }
 
+/* --- Shortcuts pane ---------------------------------------------------
+ *
+ * Qt's Shortcuts dock from the shared table: an icon button per utility
+ * window and per dock, a dock's button only while that dock is closed;
+ * its right-click menu removes it or adds a removed one back. Order and
+ * removals are the shared rows. No Controls window here, so no button
+ * for it. */
+
+- (BOOL)shortcutVisible:(size_t)i
+{
+   const companion_shortcut_t *sc = companion_shortcut_get(i);
+   if (!sc || !scutButton[i])
+      return NO;
+   return sc->kind != COMPANION_SHORTCUT_DOCK || !dock.shown[sc->target];
+}
+
+- (void)makeShortcut:(size_t)i
+{
+   const companion_shortcut_t *sc = companion_shortcut_get(i);
+   char path[PATH_MAX_LENGTH];
+   NSImage *src = nil;
+   NSButton *b;
+   /* Where the pane's views live: its float window, or the docks. */
+   NSView *parent = floats[COMPANION_DOCK_SHORTCUTS]
+      && dock.area[COMPANION_DOCK_SHORTCUTS] == COMPANION_DOCK_FLOAT
+      ? [floats[COMPANION_DOCK_SHORTCUTS] contentView]
+      : dockView ? (NSView*)dockView : [window contentView];
+   if (!sc || scutButton[i])
+      return;
+   if (sc->kind == COMPANION_SHORTCUT_WINDOW && sc->target == COMPANION_WINDOW_CONTROLS)
+      return;
+   b = [self makeButton:"" action:@selector(shortcutClicked:)];
+   [b setTag:(NSInteger)i];
+   [b setToolTip:BOXSTRING(msg_hash_to_str((enum msg_hash_enums)sc->label))];
+   if (companion_shortcut_icon_path(config_get_ptr(), i, path, sizeof(path)))
+      src = [[[NSImage alloc] initWithContentsOfFile:BOXSTRING(path)] autorelease_compat];
+   if (src && [src size].width > 0)
+   {
+      /* Qt's 24 px inset trimmed, tinted to the control text colour. */
+      NSSize   sz  = [src size];
+      NSRect   from = NSMakeRect(0, 0, sz.width, sz.height);
+      NSImage *ico = [[[NSImage alloc] initWithSize:NSMakeSize(32, 32)] autorelease_compat];
+      if (sz.width > 48 && sz.height > 48)
+         from = NSInsetRect(from, 24, 24);
+      [ico lockFocus];
+      [src drawInRect:NSMakeRect(0, 0, 32, 32) fromRect:from
+         operation:NSCompositingOperationSourceOver fraction:1.0];
+      [[NSColor controlTextColor] set];
+      NSRectFillUsingOperation(NSMakeRect(0, 0, 32, 32), COMPANION_COMPOSITE_ATOP);
+      [ico unlockFocus];
+      [b setImage:ico];
+      [b setImagePosition:NSImageOnly];
+   }
+   else
+      [b setTitle:BOXSTRING(msg_hash_to_str((enum msg_hash_enums)sc->label))];
+   scutButton[i] = RETAIN_COMPAT(b);
+   [parent addSubview:b];
+}
+
+/* Every button's right-click menu: Remove it, Add to Shortcuts what
+ * was removed. Rebuilt whenever the set changes. */
+- (void)shortcutMenus
+{
+   settings_t *settings = config_get_ptr();
+   size_t i, k;
+   for (i = 0; i < COMPANION_SHORTCUT_COUNT; i++)
+   {
+      NSMenu *menu, *add = nil;
+      NSMenuItem *item;
+      if (!scutButton[i])
+         continue;
+      menu = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+      item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_REMOVE))
+         action:@selector(shortcutRemove:) keyEquivalent:@""];
+      [item setTarget:self];
+      [item setTag:(NSInteger)i];
+      for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+      {
+         const companion_shortcut_t *sc = companion_shortcut_get(k);
+         if (!companion_shortcut_removed(settings, k)
+               || (sc->kind == COMPANION_SHORTCUT_WINDOW
+                  && sc->target == COMPANION_WINDOW_CONTROLS))
+            continue;
+         if (!add)
+         {
+            NSMenuItem *sub = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_ADD)) action:NULL keyEquivalent:@""];
+            add = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+            [menu setSubmenu:add forItem:sub];
+         }
+         item = [add addItemWithTitle:BOXSTRING(msg_hash_to_str((enum msg_hash_enums)sc->label))
+            action:@selector(shortcutAdd:) keyEquivalent:@""];
+         [item setTarget:self];
+         [item setTag:(NSInteger)k];
+      }
+      [scutButton[i] setMenu:menu];
+   }
+}
+
+- (void)shortcutClicked:(id)sender
+{
+   const companion_shortcut_t *sc = companion_shortcut_get((size_t)[sender tag]);
+   if (!sc)
+      return;
+   if (sc->kind == COMPANION_SHORTCUT_DOCK)
+      [self showPane:sc->target shown:YES];
+   else if (sc->target == COMPANION_WINDOW_CORE_OPTIONS)
+      [self showCoreOptions:sender];
+   else if (sc->target == COMPANION_WINDOW_SHADER_PARAMS)
+      [self showShaderParams:sender];
+}
+
+/* The strip's order into the shared row, other companions' tokens
+ * (Qt's pinned pages) left where they are. */
+- (void)shortcutStoreOrder
+{
+   settings_t *settings = config_get_ptr();
+   const char *keys[COMPANION_SHORTCUT_COUNT];
+   size_t k, n = 0;
+   for (k = 0; k < COMPANION_SHORTCUT_COUNT; k++)
+      if (scutButton[scutOrder[k]])
+         keys[n++] = companion_shortcut_get(scutOrder[k])->key;
+   companion_list_merge_order(settings->arrays.desktop_menu_shortcuts_order,
+         sizeof(settings->arrays.desktop_menu_shortcuts_order), keys, n);
+}
+
+- (void)shortcutRemove:(id)sender
+{
+   settings_t *settings = config_get_ptr();
+   size_t i = (size_t)[sender tag];
+   if (i >= COMPANION_SHORTCUT_COUNT || !scutButton[i])
+      return;
+   companion_list_add(settings->arrays.desktop_menu_shortcuts_removed,
+         sizeof(settings->arrays.desktop_menu_shortcuts_removed),
+         companion_shortcut_get(i)->key);
+   [scutButton[i] removeFromSuperview];
+   RELEASE(scutButton[i]);
+   scutButton[i] = nil;
+   [self shortcutStoreOrder];
+   [self shortcutMenus];
+   [self layoutViews];
+}
+
+- (void)shortcutAdd:(id)sender
+{
+   settings_t *settings = config_get_ptr();
+   size_t i = (size_t)[sender tag];
+   if (i >= COMPANION_SHORTCUT_COUNT)
+      return;
+   companion_list_remove(settings->arrays.desktop_menu_shortcuts_removed,
+         companion_shortcut_get(i)->key);
+   [self makeShortcut:i];
+   [self shortcutStoreOrder];
+   [self shortcutMenus];
+   [self layoutViews];
+}
+
+/* The shared desktop_menu_*_window rows: the content rect, top-left
+ * origin on the primary screen, as Qt's geometry() keeps it. */
+- (void)windowRowRestore:(NSWindow*)win row:(enum companion_window)row
+{
+   settings_t *settings = config_get_ptr();
+   NSArray *screens     = [NSScreen screens];
+   companion_rect_t r;
+   size_t len;
+   NSRect cr;
+   CGFloat top;
+   if (     !win || !settings->bools.desktop_menu_save_geometry || ![screens count]
+         || !companion_window_row_parse(companion_window_row(settings, row, &len), &r))
+      return;
+   top = [[screens objectAtIndex:0] frame].size.height;
+   cr  = NSMakeRect(VIDEO_POS_X(r.pos),
+         top - VIDEO_POS_Y(r.pos) - (CGFloat)VIDEO_SCALE_H(r.dims),
+         VIDEO_SCALE_W(r.dims), VIDEO_SCALE_H(r.dims));
+   [win setFrame:[win frameRectForContentRect:cr] display:NO];
+}
+
+- (void)windowRowStore:(NSWindow*)win row:(enum companion_window)row
+{
+   settings_t *settings = config_get_ptr();
+   NSArray *screens     = [NSScreen screens];
+   companion_rect_t r;
+   size_t len;
+   char *s;
+   NSRect cr;
+   if (     !win || !settings->bools.desktop_menu_save_geometry || ![screens count]
+         || ![win isVisible] || [win isMiniaturized]
+         || !(s = companion_window_row(settings, row, &len)))
+      return;
+   cr = [win contentRectForFrameRect:[win frame]];
+   if (cr.size.width <= 0 || cr.size.height <= 0)
+      return;
+   r.pos  = VIDEO_POS_PACK((int)cr.origin.x,
+         (int)([[screens objectAtIndex:0] frame].size.height
+            - cr.origin.y - cr.size.height));
+   r.dims = VIDEO_SCALE_PACK((unsigned)cr.size.width, (unsigned)cr.size.height);
+   companion_window_row_format(s, len, &r);
+}
+
 - (void)showCoreOptions:(id)sender
 {
    if (!optsWindow)
@@ -3970,42 +4395,329 @@ static const char *cc_thumb_subdir(int t)
          ids:[NSArray arrayWithObjects:@"opt", @"val", nil]
          widths:[NSArray arrayWithObjects:[NSNumber numberWithDouble:330.0], [NSNumber numberWithDouble:220.0], nil]
          table:&tv
-         buttons:[NSArray arrayWithObjects:@"Reset", @"Reset All", nil]
-         actions:[NSArray arrayWithObjects:@"optionReset:", @"optionResetAll:", nil]];
+         buttons:[NSArray arrayWithObjects:@"Reset",
+            BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_OPTION_OVERRIDE_LIST)),
+            BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QUICK_MENU_OVERRIDE_OPTIONS)),
+            BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_REMAP_FILE_MANAGER_LIST)), nil]
+         actions:[NSArray arrayWithObjects:@"optionReset:", @"optionManage:",
+            @"optionOverrides:", @"optionRemaps:", nil]];
       optsTable = tv;
+      [self windowRowRestore:optsWindow row:COMPANION_WINDOW_CORE_OPTIONS];
+      [optsWindow setDelegate:(id)self];
       [optsTable setTarget:self];
       [optsTable setDoubleAction:@selector(optionCycle:)];
    }
    [optsTable reloadData];
+   [optsWindow setAlphaValue:companion_core_quick_menu_opacity()];
    [optsWindow makeKeyAndOrderFront:nil];
+}
+
+/* The option table row @row shows, or (size_t)-1 */
+- (size_t)optionAtRow:(NSInteger)row
+{
+   companion_option_row_t orow;
+   if (     !wimp || row < 0
+         || !companion_core_option_row(wimp->core, (size_t)row, &orow)
+         || orow.kind != COMPANION_OPTION_ROW_OPTION)
+      return (size_t)-1;
+   return orow.option;
 }
 
 - (void)optionCycle:(id)sender
 {
    NSInteger row = [optsTable clickedRow] >= 0 ? [optsTable clickedRow] : [optsTable selectedRow];
-   size_t nv;
-   if (!wimp || row < 0)
+   size_t nv, opt = [self optionAtRow:row];
+   if (opt == (size_t)-1)
       return;
-   nv = companion_core_option_value_count(wimp->core, (size_t)row);
+   nv = companion_core_option_value_count(wimp->core, opt);
    if (nv)
-      companion_core_option_set(wimp->core, (size_t)row,
-            (companion_core_option_current(wimp->core, (size_t)row) + 1) % nv);
+      companion_core_option_set(wimp->core, opt,
+            (companion_core_option_current(wimp->core, opt) + 1) % nv);
    [optsTable reloadData];
 }
 
 - (void)optionReset:(id)sender
 {
-   NSInteger row = [optsTable selectedRow];
-   if (wimp && row >= 0)
-      companion_core_option_reset(wimp->core, (size_t)row);
+   size_t opt = [self optionAtRow:[optsTable selectedRow]];
+   if (opt != (size_t)-1)
+      companion_core_option_reset(wimp->core, opt);
    [optsTable reloadData];
 }
 
-- (void)optionResetAll:(id)sender
+/* RetroArch says the options changed: one wake for any number */
+- (void)coreOptionsChanged:(id)unused
 {
-   if (wimp)
-      companion_core_option_reset_all(wimp->core);
+   if (!wimp)
+      return;
+   companion_core_option_take_changed(wimp->core);
+   if (optsWindow && [optsWindow isVisible])
+      [optsTable reloadData];
+}
+
+/* An open or save panel in @dir; the chosen path, or nil. The 10.6+
+ * URL API when present, else the 10.4 selectors through objc_msgSend
+ * so a modern SDK does not see the removed declarations. */
+- (NSString*)pickFile:(const char*)title dir:(const char*)dir save:(BOOL)save
+{
+   NSSavePanel *panel = save ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+   NSString *start    = (dir && *dir) ? BOXSTRING(dir) : nil;
+   NSInteger response = 0;
+   id path            = nil;
+   [panel setTitle:BOXSTRING(title)];
+   if (!save)
+   {
+      [(NSOpenPanel*)panel setCanChooseDirectories:NO];
+      [(NSOpenPanel*)panel setCanChooseFiles:YES];
+      [(NSOpenPanel*)panel setAllowsMultipleSelection:NO];
+   }
+   if ([panel respondsToSelector:@selector(URL)])
+   {
+      if (start && [panel respondsToSelector:@selector(setDirectoryURL:)])
+         [panel performSelector:@selector(setDirectoryURL:)
+               withObject:[NSURL fileURLWithPath:start]];
+      response = [panel runModal];
+      if (response == 1)
+         path = [[panel performSelector:@selector(URL)] path];
+   }
+#ifndef GNUSTEP
+   else
+   {
+      response = ((NSInteger (*)(id, SEL, id, id))objc_msgSend)(panel,
+            @selector(runModalForDirectory:file:), start, nil);
+      if (response == 1)
+         path = ((id (*)(id, SEL))objc_msgSend)(panel, @selector(filename));
+   }
+#endif
+   return response == 1 ? path : nil;
+}
+
+/* A menu action list (Manage Core Options, Overrides, presets) as the
+ * menu builds it, popped up at @sender; the in-use file heads it. */
+- (void)actionsPopup:(enum companion_action_list)which sender:(id)sender
+      extra:(NSMenu*)extra
+{
+   size_t i, n;
+   NSMenuItem *item;
+   NSMenu *menu = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+   if (!wimp)
+      return;
+   [menu setAutoenablesItems:NO];
+   if (extra)
+   {
+      item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_LOAD)) action:NULL keyEquivalent:@""];
+      [item setSubmenu:extra];
+      [menu addItem:[NSMenuItem separatorItem]];
+   }
+   actionList = (int)which;
+   n          = companion_core_actions_build(wimp->core, which);
+   for (i = 0; i < n; i++)
+   {
+      char value[NAME_MAX_LENGTH];
+      enum companion_action_kind kind;
+      const char *label = companion_core_action(wimp->core, i, &kind,
+            value, sizeof(value));
+      if (!label)
+         continue;
+      if (kind == COMPANION_ACTION_INFO)
+      {
+         item = [menu addItemWithTitle:[NSString stringWithFormat:@"%@: %@",
+               BOXSTRING(label), BOXSTRING(value)] action:NULL keyEquivalent:@""];
+         [item setEnabled:NO];
+         [menu addItem:[NSMenuItem separatorItem]];
+         continue;
+      }
+      item = [menu addItemWithTitle:kind == COMPANION_ACTION_RUN
+            ? BOXSTRING(label)
+            : [NSString stringWithFormat:@"%@...", BOXSTRING(label)]
+         action:@selector(actionChosen:) keyEquivalent:@""];
+      [item setTarget:self];
+      [item setTag:(NSInteger)i];
+   }
+   [NSMenu popUpContextMenu:menu withEvent:[NSApp currentEvent] forView:sender];
+}
+
+- (void)actionChosen:(id)sender
+{
+   NSString *arg = nil;
+   enum companion_action_kind kind;
+   size_t i = (size_t)[sender tag];
+   const char *label;
+   if (!wimp)
+      return;
+   companion_core_actions_build(wimp->core,
+         (enum companion_action_list)actionList);
+   if (!(label = companion_core_action(wimp->core, i, &kind, NULL, 0)))
+      return;
+   if (kind != COMPANION_ACTION_RUN)
+   {
+      char dir[PATH_MAX_LENGTH];
+      companion_core_action_browse(wimp->core, i, dir, sizeof(dir));
+      if (!(arg = [self pickFile:label dir:dir
+                  save:kind == COMPANION_ACTION_NAME]))
+         return;
+      /* a name is saved under the entry's own folder */
+      if (kind == COMPANION_ACTION_NAME)
+         arg = [[arg lastPathComponent] stringByDeletingPathExtension];
+   }
+   companion_core_action_run(wimp->core, i, arg ? [arg UTF8String] : NULL);
    [optsTable reloadData];
+   [shpTable reloadData];
+}
+
+- (void)optionManage:(id)sender
+{
+   [self actionsPopup:COMPANION_ACTIONS_CORE_OPTIONS sender:sender extra:nil];
+}
+
+- (void)optionOverrides:(id)sender
+{
+   [self actionsPopup:COMPANION_ACTIONS_OVERRIDES sender:sender extra:nil];
+}
+
+- (void)optionRemaps:(id)sender
+{
+   [self actionsPopup:COMPANION_ACTIONS_REMAPS sender:sender extra:nil];
+}
+
+- (void)presetLoadChosen:(id)sender
+{
+   char dir[PATH_MAX_LENGTH];
+   NSString *path;
+   if (!wimp)
+      return;
+   companion_core_shader_preset_browse(wimp->core, false, dir, sizeof(dir), NULL, 0);
+   if ((path = [self pickFile:msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SHADER_PRESET) dir:dir save:NO]))
+      companion_core_shader_preset_load(wimp->core, [path UTF8String],
+            (enum companion_shader_load)[sender tag]);
+   [shpTable reloadData];
+}
+
+/* A pass's edit k as tag n * 16 + k: k < 3 a filter, then 3 + a
+ * scale, then up, down and remove; -1 adds a pass, -2 removes all */
+#define CC_PASS_UP     (3 + COMPANION_SHADER_SCALE_MAX + 1)
+#define CC_PASS_DOWN   (CC_PASS_UP + 1)
+#define CC_PASS_REMOVE (CC_PASS_UP + 2)
+
+- (NSMenuItem*)addPassItem:(NSMenu*)menu title:(NSString*)title tag:(NSInteger)tag
+{
+   NSMenuItem *item = [menu addItemWithTitle:title action:@selector(passChosen:)
+      keyEquivalent:@""];
+   [item setTarget:self];
+   [item setTag:tag];
+   return item;
+}
+
+/* Every pass as a submenu of its filter, scale, place and removal,
+ * then a pass to add and all to remove; the pick is applied. */
+- (void)shaderPasses:(id)sender
+{
+   size_t i, n;
+   unsigned k;
+   NSMenu *menu = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+   if (!wimp)
+      return;
+   [menu setAutoenablesItems:NO];
+   n = companion_core_shader_pass_count(wimp->core);
+   for (i = 0; i < n; i++)
+   {
+      companion_shader_pass_t pass;
+      NSInteger base = (NSInteger)i * 16;
+      NSMenu *sub;
+      NSMenuItem *item;
+      if (!companion_core_shader_pass(wimp->core, i, &pass))
+         continue;
+      sub = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+      [sub setAutoenablesItems:NO];
+      for (k = 0; companion_core_shader_filter_label(k); k++)
+         [[self addPassItem:sub title:BOXSTRING(companion_core_shader_filter_label(k))
+            tag:base + k] setState:k == pass.filter ? NSControlStateValueOn : NSControlStateValueOff];
+      [sub addItem:[NSMenuItem separatorItem]];
+      for (k = 0; k <= COMPANION_SHADER_SCALE_MAX; k++)
+         [[self addPassItem:sub title:k
+            ? [NSString stringWithFormat:@"%ux", k]
+            : BOXSTRING(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DONT_CARE))
+            tag:base + 3 + k] setState:k == pass.scale ? NSControlStateValueOn : NSControlStateValueOff];
+      [sub addItem:[NSMenuItem separatorItem]];
+      [[self addPassItem:sub title:@"Move Up" tag:base + CC_PASS_UP]
+         setEnabled:i > 0];
+      [[self addPassItem:sub title:@"Move Down" tag:base + CC_PASS_DOWN]
+         setEnabled:i + 1 < n];
+      [self addPassItem:sub title:BOXSTRING(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_REMOVE)) tag:base + CC_PASS_REMOVE];
+      item = [menu addItemWithTitle:[NSString stringWithFormat:@"%u: %@",
+            (unsigned)(i + 1), BOXSTRING(path_basename(pass.path))]
+         action:NULL keyEquivalent:@""];
+      [item setSubmenu:sub];
+   }
+   if (n)
+      [menu addItem:[NSMenuItem separatorItem]];
+   [self addPassItem:menu title:BOXSTRING(msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_QT_SHADER_ADD_PASS)) tag:-1];
+   [[self addPassItem:menu title:BOXSTRING(msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_QT_SHADER_CLEAR_ALL_PASSES)) tag:-2]
+      setEnabled:n > 0];
+   [NSMenu popUpContextMenu:menu withEvent:[NSApp currentEvent] forView:sender];
+}
+
+- (void)passChosen:(id)sender
+{
+   companion_shader_pass_t pass;
+   NSInteger tag = [sender tag];
+   size_t i;
+   unsigned k;
+   if (!wimp)
+      return;
+   if (tag == -2)
+      companion_core_shader_pass_remove(wimp->core, (size_t)-1);
+   else if (tag == -1)
+   {
+      char dir[PATH_MAX_LENGTH];
+      NSString *path;
+      companion_core_shader_preset_browse(wimp->core, true, dir, sizeof(dir),
+            NULL, 0);
+      if ((path = [self pickFile:msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_QT_SHADER_ADD_PASS) dir:dir save:NO]))
+         companion_core_shader_pass_add(wimp->core, [path UTF8String]);
+   }
+   else if (tag >= 0)
+   {
+      i = (size_t)(tag / 16);
+      k = (unsigned)(tag % 16);
+      if (companion_core_shader_pass(wimp->core, i, &pass))
+      {
+         if (k < 3)
+            companion_core_shader_pass_set(wimp->core, i, k, pass.scale);
+         else if (k < CC_PASS_UP)
+            companion_core_shader_pass_set(wimp->core, i, pass.filter, k - 3);
+         else if (k == CC_PASS_UP || k == CC_PASS_DOWN)
+            companion_core_shader_pass_move(wimp->core, i, k == CC_PASS_UP);
+         else if (k == CC_PASS_REMOVE)
+            companion_core_shader_pass_remove(wimp->core, i);
+      }
+   }
+   [shpTable reloadData];
+}
+
+- (void)shaderPresets:(id)sender
+{
+   NSMenu *load = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+   static const enum msg_hash_enums labels[] = {
+      MENU_ENUM_LABEL_VALUE_VIDEO_SHADER_PRESET,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SHADER_PRESET_PREPEND,
+      MENU_ENUM_LABEL_VALUE_VIDEO_SHADER_PRESET_APPEND
+   };
+   NSInteger i;
+   for (i = 0; i < 3; i++)
+   {
+      NSMenuItem *item = [load addItemWithTitle:BOXSTRING(msg_hash_to_str(labels[i]))
+         action:@selector(presetLoadChosen:) keyEquivalent:@""];
+      [item setTarget:self];
+      /* the order of enum companion_shader_load */
+      [item setTag:i];
+   }
+   [self actionsPopup:COMPANION_ACTIONS_SHADER_PRESETS sender:sender extra:load];
 }
 
 - (void)showShaderParams:(id)sender
@@ -4018,13 +4730,139 @@ static const char *cc_thumb_subdir(int t)
          ids:[NSArray arrayWithObjects:@"param", @"pval", @"range", nil]
          widths:[NSArray arrayWithObjects:[NSNumber numberWithDouble:280.0], [NSNumber numberWithDouble:90.0], [NSNumber numberWithDouble:200.0], nil]
          table:&tv
-         buttons:[NSArray arrayWithObjects:@"Apply", @"Reset", nil]
-         actions:[NSArray arrayWithObjects:@"shaderApply:", @"shaderReset:", nil]];
+         buttons:[NSArray arrayWithObjects:@"Apply", @"Reset", @"Presets",
+            @"Passes", nil]
+         actions:[NSArray arrayWithObjects:@"shaderApply:", @"shaderReset:",
+            @"shaderPresets:", @"shaderPasses:", nil]];
       shpTable = tv;
+      [self windowRowRestore:shpWindow row:COMPANION_WINDOW_SHADER_PARAMS];
+      [shpWindow setDelegate:(id)self];
       [[shpTable tableColumnWithIdentifier:@"pval"] setEditable:YES];
    }
    [shpTable reloadData];
+   [shpWindow setAlphaValue:companion_core_quick_menu_opacity()];
    [shpWindow makeKeyAndOrderFront:nil];
+}
+
+/* --- Window cycle (companion_core_cycle_*) --- */
+
+- (enum companion_cycle_window)cycleWindowOf:(NSWindow*)win
+{
+   if (!win)
+      return COMPANION_CYCLE_INACTIVE;
+   if (win == window)
+      return COMPANION_CYCLE_MAIN;
+   if (win == optsWindow)
+      return COMPANION_CYCLE_CORE_OPTIONS;
+   if (win == shpWindow)
+      return COMPANION_CYCLE_SHADERS;
+   return COMPANION_CYCLE_INACTIVE;
+}
+
+- (NSWindow*)cycleNSWindow:(enum companion_cycle_window)which
+{
+   switch (which)
+   {
+      case COMPANION_CYCLE_MAIN:         return window;
+      case COMPANION_CYCLE_CORE_OPTIONS: return optsWindow;
+      case COMPANION_CYCLE_SHADERS:      return shpWindow;
+      default:                           break;
+   }
+   return nil;
+}
+
+/* A toggle press; NO with the cycle off (the plain toggle then). No
+ * Controls window here: the cycle passes over it. */
+- (BOOL)cycleStep:(BOOL)fromRetroArch
+{
+   enum companion_cycle_window show, hide;
+   NSWindow *old;
+   if (!wimp || !companion_core_cycle_step(wimp->core, fromRetroArch ? true : false,
+            COMPANION_CYCLE_MASK(COMPANION_CYCLE_MAIN)
+          | COMPANION_CYCLE_MASK(COMPANION_CYCLE_CORE_OPTIONS)
+          | COMPANION_CYCLE_MASK(COMPANION_CYCLE_SHADERS), &show, &hide))
+      return NO;
+   switch (show)
+   {
+      case COMPANION_CYCLE_CORE_OPTIONS:
+         [self showCoreOptions:nil];
+         if ([window isVisible])
+            [window orderBack:nil]; /* orderBack: would show it */
+         break;
+      case COMPANION_CYCLE_SHADERS:
+         [self showShaderParams:nil];
+         if ([window isVisible])
+            [window orderBack:nil]; /* orderBack: would show it */
+         break;
+      default:
+         [window makeKeyAndOrderFront:nil];
+         break;
+   }
+   /* Out after the next is up, so the main window never shows between
+    * two quick menu windows */
+   if ((old = [self cycleNSWindow:hide]))
+      [old orderOut:nil];
+   companion_core_cycle_step_done(wimp->core);
+   return YES;
+}
+
+- (BOOL)cycleKeyEvent:(NSEvent*)event
+{
+   if (!wimp || [event isARepeat])
+      return NO;
+   if (!companion_core_cycle_key(wimp->core,
+            apple_input_keycode_to_retrok([event keyCode]),
+            [event type] == COMPANION_EVT_KEY_DOWN))
+      return NO;
+   [self cycleStep:NO];
+   return YES;
+}
+
+/* A quick menu window closed by hand */
+- (void)cycleWindowHidden:(NSWindow*)win
+{
+   unsigned todo;
+   if (!wimp)
+      return;
+   todo = companion_core_cycle_window_hidden(wimp->core,
+         [self cycleWindowOf:win], [win isKeyWindow] ? true : false);
+   if ((todo & COMPANION_CYCLE_LOWER_MAIN) && [window isVisible])
+      [window orderBack:nil];
+   if (todo & COMPANION_CYCLE_RETURN_FOCUS)
+      [self performSelector:@selector(cycleFocusVideo:) withObject:win afterDelay:0];
+}
+
+/* Once AppKit's close has run: the video's window gets the keyboard,
+ * unless the user went to another of ours meanwhile */
+- (void)cycleFocusVideo:(id)closed
+{
+   NSWindow *key = [NSApp keyWindow];
+   if ([(NSWindow*)closed isVisible])
+      return;
+   if (key && key != (NSWindow*)closed
+         && [self cycleWindowOf:key] != COMPANION_CYCLE_INACTIVE)
+      return;
+   [self focusHostWindow];
+}
+
+- (void)cycleCheckKey:(id)unused
+{
+   (void)unused;
+   if (wimp && [self cycleWindowOf:[NSApp keyWindow]] == COMPANION_CYCLE_INACTIVE)
+      companion_core_cycle_deactivate(wimp->core);
+}
+
+/* Once a frame: one float compare, the windows touched only on a change */
+- (void)updateQuickMenuOpacity
+{
+   float opacity = companion_core_quick_menu_opacity();
+   if (opacity == quickMenuOpacity)
+      return;
+   quickMenuOpacity = opacity;
+   if (optsWindow)
+      [optsWindow setAlphaValue:opacity];
+   if (shpWindow)
+      [shpWindow setAlphaValue:opacity];
 }
 
 - (void)shaderApply:(id)sender
@@ -4038,10 +4876,7 @@ static const char *cc_thumb_subdir(int t)
 {
    NSInteger row = [shpTable selectedRow];
    if (wimp && row >= 0)
-   {
       companion_core_shader_param_reset(wimp->core, (size_t)row);
-      companion_core_shader_apply(wimp->core);
-   }
    [shpTable reloadData];
 }
 
@@ -4049,7 +4884,20 @@ static const char *cc_thumb_subdir(int t)
 - (void)tableView:(NSTableView*)tv setObjectValue:(id)obj forTableColumn:(NSTableColumn*)col row:(NSInteger)row
 {
    if (tv == shpTable && wimp && [[col identifier] isEqualToString:@"pval"])
-      companion_core_shader_param_set(wimp->core, (size_t)row, [[obj description] floatValue]);
+   {
+      float mn = 0, mx = 0;
+      if (     companion_core_shader_param_range(wimp->core, (size_t)row,
+                  &mn, &mx, NULL, NULL) && mn != mx)
+         companion_core_shader_param_set(wimp->core, (size_t)row,
+               [[obj description] floatValue]);
+   }
+   else if (tv == scTable && wimp && [[col identifier] isEqualToString:@"sctext"])
+   {
+      /* the rows follow what there is: the empty row moves on */
+      if (!companion_core_shortcut_set(wimp->core, (size_t)row, [[obj description] UTF8String]))
+         NSBeep();
+      [scTable reloadData];
+   }
    else if (tv == setTable && wimp && [[col identifier] isEqualToString:@"sval"])
    {
       if (!companion_core_setting_set(wimp->core, (size_t)row, [[obj description] UTF8String]))
@@ -4076,9 +4924,49 @@ static const char *cc_thumb_subdir(int t)
       [[setTable tableColumnWithIdentifier:@"sval"] setEditable:YES];
       [setTable setTarget:self];
       [setTable setDoubleAction:@selector(settingActivate:)];
+      {
+         /* Qt's right-click Reset to Default, on the row clicked */
+         NSMenu *menu     = [[[NSMenu alloc] initWithTitle:@""] autorelease_compat];
+         NSMenuItem *item = [menu addItemWithTitle:BOXSTRING(msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_QT_RESET_TO_DEFAULT))
+            action:@selector(settingResetToDefault:) keyEquivalent:@""];
+         [item setTarget:self];
+         [setTable setMenu:menu];
+      }
    }
    [setTable reloadData];
    [setWindow makeKeyAndOrderFront:nil];
+}
+
+/* --- Controller Shortcuts window ----------------------------------------
+ * The hotkeys list's combinations and macros as rows of text, the text
+ * editable; how a row is written is its tooltip. An empty text takes
+ * the row out. */
+- (void)showShortcuts:(id)sender
+{
+   if (!scWindow)
+   {
+      NSTableView *tv = nil;
+      scWindow = [self makeTableWindow:msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_CONTROLLER_SHORTCUTS)
+         columns:[NSArray arrayWithObjects:@"Shortcut", @"As written", nil]
+         ids:[NSArray arrayWithObjects:@"sclabel", @"sctext", nil]
+         widths:[NSArray arrayWithObjects:[NSNumber numberWithDouble:160.0], [NSNumber numberWithDouble:450.0], nil]
+         table:&tv
+         buttons:[NSArray array] actions:[NSArray array]];
+      scTable = tv;
+      [[scTable tableColumnWithIdentifier:@"sctext"] setEditable:YES];
+   }
+   [scTable reloadData];
+   [scWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)settingResetToDefault:(id)sender
+{
+   NSInteger row = [self actionRowIn:setTable];
+   (void)sender;
+   if (wimp && row >= 0
+         && companion_core_setting_row_reset(wimp->core, (size_t)row))
+      [setTable reloadData];
 }
 
 - (void)settingActivate:(id)sender
@@ -4174,7 +5062,7 @@ static const char *cc_thumb_subdir(int t)
    if (companion_core_request_scan(wimp->core, [path UTF8String]))
       [self setStatus:"Scanning..."];
    else
-      [self setStatus:"Scanning is not available in this build."];
+      [self setStatus:companion_core_scan_refusal()];
 }
 
 /* The companion's own Load Core window (like Qt's LoadCoreWindow):
@@ -4271,7 +5159,15 @@ static const char *cc_thumb_subdir(int t)
       [self setStatus:"Core loaded."];
    }
    else
+   {
+#ifdef HAVE_CORE_LOAD_CHECK
+      /* Held back by the load check, which says why */
+      if (core_load_check_refused([path UTF8String]))
+         [self setStatus:""];
+      else
+#endif
       [self setStatus:"Failed to load the core."];
+   }
 }
 
 - (void)loadCore:(id)sender
@@ -4424,7 +5320,16 @@ static const char *cc_thumb_subdir(int t)
             companion_core_installed_core_path(wimp->core, (size_t)row)))
       [self setStatus:"Core loaded."];
    else
+   {
+#ifdef HAVE_CORE_LOAD_CHECK
+      /* Held back by the load check, which says why. The list's path
+       * went with the load's rebuild of the list. */
+      if (core_load_check_refused(path_get(RARCH_PATH_CORE)))
+         [self setStatus:""];
+      else
+#endif
       [self setStatus:"Failed to load the core."];
+   }
 }
 
 - (void)cancelLoadCore:(id)sender
@@ -4501,8 +5406,11 @@ static void ui_companion_cocoa_wimp_toggle(void *data, bool force)
    if (!(settings->bools.ui_companion_toggle || force))
       return;
 
-   companion_core_prepare_show_window(w->core);
-   [[CC_CTRL(w) window] makeKeyAndOrderFront:nil];
+   if (![CC_CTRL(w) cycleStep:YES])
+   {
+      companion_core_prepare_show_window(w->core);
+      [[CC_CTRL(w) window] makeKeyAndOrderFront:nil];
+   }
    /* The keys that opened us (a hotkey, Enter in the menu) will be
     * released into this window, not RetroArch's: forget them there, or
     * the menu waits for a release that never comes and the keyboard is
@@ -4522,6 +5430,7 @@ static void ui_companion_cocoa_wimp_iterate(void *data)
    {
       [CC_CTRL(w) iconTick];
       [CC_CTRL(w) infoFollowCore];
+      [CC_CTRL(w) updateQuickMenuOpacity];
    }
 }
 
@@ -4551,6 +5460,23 @@ static void ui_companion_cocoa_wimp_notify_refresh(void *data)
    ui_companion_cocoa_wimp_t *w = (ui_companion_cocoa_wimp_t*)data;
    if (w)
       companion_core_notify_refresh(w->core);
+}
+
+static void ui_companion_cocoa_wimp_notify_thumbnails(void *data,
+      const char *playlist_path)
+{
+   ui_companion_cocoa_wimp_t *w = (ui_companion_cocoa_wimp_t*)data;
+   if (w)
+      companion_core_notify_thumbnails(w->core, playlist_path);
+}
+
+static void ui_companion_cocoa_wimp_notify_core_options(void *data)
+{
+   ui_companion_cocoa_wimp_t *w = (ui_companion_cocoa_wimp_t*)data;
+   /* any thread: one wake on the main thread for any number of changes */
+   if (w && w->controller && companion_core_option_mark_changed(w->core))
+      [CC_CTRL(w) performSelectorOnMainThread:@selector(coreOptionsChanged:)
+         withObject:nil waitUntilDone:NO];
 }
 
 static void ui_companion_cocoa_wimp_msg_queue_push(void *data,
@@ -4589,6 +5515,9 @@ ui_companion_driver_t ui_companion_wimp_cocoa = {
    ui_companion_cocoa_wimp_iterate,
    ui_companion_cocoa_wimp_event_command,
    ui_companion_cocoa_wimp_notify_refresh,
+   ui_companion_cocoa_wimp_notify_thumbnails,
+   NULL, /* notify_core_updater_list */
+   ui_companion_cocoa_wimp_notify_core_options,
    ui_companion_cocoa_wimp_msg_queue_push,
    NULL, /* render_messagebox */
    ui_companion_cocoa_wimp_get_main_window,

@@ -33,8 +33,10 @@
 
 #include "../video_display_server.h"
 #include "dbus_runtime.h"
+#include <queues/retro_retire.h>
 
-#if defined(RARCH_HAVE_DBUS_RUNTIME) && defined(HAVE_THREADS)
+#if defined(RARCH_HAVE_DBUS_RUNTIME) && defined(HAVE_THREADS) \
+      && defined(RETRO_RETIRE_LOCK_FREE)
 #define RARCH_HAVE_MUTTER_DC 1
 #endif
 
@@ -75,6 +77,13 @@ bool mutter_displayconfig_available(void);
 enum mutter_dc_result mutter_displayconfig_get_resolution_list(
       const mutter_dc_target_t *target,
       video_display_config_t **list, unsigned *len);
+
+/* Whether the target head lists a mode of size dims (packed) at hz,
+ * read from the published state in place, as the list would show it.
+ * MUTTER_DC_OK or MUTTER_DC_FAILED; MUTTER_DC_UNAVAILABLE without
+ * Mutter. */
+enum mutter_dc_result mutter_displayconfig_has_rate(
+      const mutter_dc_target_t *target, unsigned dims, float hz);
 
 /* Switch the target head to the listed mode of that size nearest the
  * rate; a zero width or height keeps the current one. Checked against

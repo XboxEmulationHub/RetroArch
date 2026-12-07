@@ -34,6 +34,7 @@
 #include <retro_common_api.h>
 
 #include <formats/video_hw_frame.h>
+#include <formats/video_audio_track.h>
 
 RETRO_BEGIN_DECLS
 
@@ -82,6 +83,10 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
 
 typedef struct rmp4_video_stream rmp4_video_stream_t;
 
+/* Zero-based audio ordinal; metadata borrows the live stream. */
+bool rmp4_video_stream_audio_track(const rmp4_video_stream_t *stream,
+      unsigned ordinal, video_audio_track_t *out);
+
 /* Take ownership of the stream a successful rmp4_video_process_image
  * left open, positioned just past the first displayed frame, so the
  * caller can continue the video as an animation without re-opening
@@ -117,11 +122,9 @@ rmp4_video_stream_t *rmp4_video_stream_open_hw_avail(const uint8_t *buf,
 
 void rmp4_video_stream_close(rmp4_video_stream_t *stream);
 
-/* num_frames is the number of coded video packets, saturating at the
- * pre-scan cap (a few thousand): treat it as "at least this many", an
- * upper bound on displayed frames only below the cap (the stream may
- * carry non-shown frames).  loop_count is always 0: video loops
- * indefinitely. */
+/* num_frames is the number of coded video samples accepted by the
+ * demuxer, an upper bound on displayed frames (some may be non-shown).
+ * loop_count is always 0: video loops indefinitely. */
 void rmp4_video_stream_get_info(const rmp4_video_stream_t *stream,
       unsigned *width, unsigned *height, int *num_frames, int *loop_count);
 
@@ -181,7 +184,11 @@ void rmp4_video_stream_set_output(rmp4_video_stream_t *stream,
 int rmp4_video_stream_set_output_stride(rmp4_video_stream_t *stream,
       uint32_t *out, unsigned stride);
 
-/* H.264/HEVC/AV1 on the hardware backend: true when the
+/* Owner-thread hardware HEVC input pipelining; default off. Persists across
+ * rewind and leaves software behavior unchanged. */
+void rmp4_video_stream_set_decode_ahead(rmp4_video_stream_t *stream, int enable);
+
+/* H.264/HEVC/VP9/AV1 on the hardware backend: true when the
  * frames will come from it, false when they stay in software - another
  * codec, a colour the GPU frame cannot carry, or a backend that will
  * not take the stream. A stream already under way starts over from
@@ -210,6 +217,38 @@ void rmp4_video_stream_set_want_fp16(rmp4_video_stream_t *stream,
       int want);
 int rmp4_video_stream_is_fp16(const rmp4_video_stream_t *stream);
 int rmp4_video_stream_is_hdr(const rmp4_video_stream_t *stream);
+
+/* The decoded planes of an 8-bit 4:2:0 SDR source, for a caller whose
+ * GPU converts them: can_planar answers from the container before any
+ * decode; with set_planar on (0 where the stream cannot), each frame
+ * decoded into the caller's frame (rmp4_video_stream_set_output) is
+ * packed I420 of the stream's size - Y, then Cb, then Cr - and a
+ * frame that cannot be so ends the stream. planar_yuv is that
+ * frame's IMAGE_YUV_FLAG_* (BT709, FULL_RANGE). */
+int rmp4_video_stream_can_planar(const rmp4_video_stream_t *stream);
+/* planar 2 borrows arbitrary strides, 3 only tightly packed planes,
+ * instead of filling the output
+ * slot where possible. The next successful frame returns that slot as
+ * usual; borrowed_planar tells whether to read the planes instead.
+ * The borrow ends at the next decode, seek, rewind or stream free. */
+int rmp4_video_stream_set_planar(rmp4_video_stream_t *stream, int planar);
+struct texture_planar;
+/* Retain the current borrowed planes when their decoder provides immutable
+ * counted storage. On success release(*owner) retires the lease once. */
+bool rmp4_video_stream_retain_planar(const rmp4_video_stream_t *s,
+      void **owner, void (**release)(void*));
+const struct texture_planar *rmp4_video_stream_borrowed_planar(
+      const rmp4_video_stream_t *stream);
+unsigned rmp4_video_stream_planar_yuv(const rmp4_video_stream_t *stream);
+
+/* The picture the last step showed, as its decoded 8-bit 4:2:0 planes
+ * where they lie in the decoder - lent until the next call that decodes
+ * - with the IMAGE_YUV_FLAG_* of its matrix and range and its size
+ * clipped to the track's. 0 for a picture that is not so, or in
+ * BT.2020, which the caller then renders. */
+int rmp4_video_stream_planes(const rmp4_video_stream_t *stream,
+      const uint8_t *planes[3], unsigned strides[3],
+      unsigned *width, unsigned *height, unsigned *yuv);
 
 /* Convert decoded frames in @bands row bands on @pool (an rthreads
  * tpool_t of at least bands - 1 threads; the calling thread takes one
@@ -250,8 +289,16 @@ void rmp4_video_stream_set_avail(rmp4_video_stream_t *stream,
 /* Bounded-memory streaming support (see rmp4_media_floor/consumed). */
 size_t rmp4_video_stream_media_floor(rmp4_video_stream_t *s);
 size_t rmp4_video_stream_consumed(rmp4_video_stream_t *s);
+void rmp4_video_stream_read_span(const rmp4_video_stream_t *s,
+      size_t *lo, size_t *hi);
+/* Exact input range while seeking through AV1 metadata; 0 otherwise. */
+int rmp4_video_stream_seek_span(rmp4_video_stream_t *s,
+      size_t *lo, size_t *hi);
 /* Container duration in nanoseconds (mvhd), 0 when absent. */
 int64_t rmp4_video_stream_duration_ns(rmp4_video_stream_t *s);
+
+/* Last advance exhausted input and drained output without failure. */
+int rmp4_video_stream_completed(const rmp4_video_stream_t *stream);
 
 void rmp4_video_stream_rewind(rmp4_video_stream_t *stream);
 
@@ -261,6 +308,15 @@ void rmp4_video_stream_rewind(rmp4_video_stream_t *stream);
  * returns the frame at the position. Returns the position in
  * ms actually reached (the next slot's timestamp), or -1 on a
  * stream without timing. */
+/* Resumable owner-thread seek. Begin selects a presentation target;
+ * each step examines at most 256 key flags or decodes one packet.
+ * Step returns -1 failed, 0 retry (feed the consumed byte frontier if
+ * waiting for input), 1 ready for next(). The target picture is not
+ * consumed. A new begin or rewind cancels an unfinished request. */
+int rmp4_video_stream_seek_begin_ns(rmp4_video_stream_t *stream, int64_t ns);
+int rmp4_video_stream_seek_step(rmp4_video_stream_t *stream,
+      int64_t *position_us);
+
 int64_t rmp4_video_stream_seek_ms(rmp4_video_stream_t *stream, int64_t ms);
 
 /* Seek to a zero-based display slot, clamped to the timeline. The next
@@ -276,6 +332,32 @@ int rmp4_video_stream_frame_index(const rmp4_video_stream_t *stream);
  * mean rate; the track duration also counts the final frame's own
  * duration, which skews a rate derived from it. */
 int64_t rmp4_video_stream_span_ms(const rmp4_video_stream_t *stream);
+
+/* Leading empty edit before this video track, in movie nanoseconds.
+ * Zero for a stream without such an edit, or a NULL stream. Durations
+ * and raw decoder seek coordinates remain relative to the video track. */
+int64_t rmp4_video_stream_presentation_delay_ns(const rmp4_video_stream_t *stream);
+
+/* Movie-relative timestamp of the most recently decoded display frame,
+ * including the leading empty edit. Query only on the decoder owner,
+ * after a successful next/skip. -1 before a frame, after rewind, or
+ * when no timestamp is available. Decoder-relative seek APIs are unchanged. */
+int64_t rmp4_video_stream_frame_time_ns(const rmp4_video_stream_t *stream);
+/* Upcoming frame's end on the millisecond pacing clock, in ns; -1 if unknown.
+ * Reads metadata only and does not advance the stream. */
+int64_t rmp4_video_stream_next_end_time_ns(const rmp4_video_stream_t *stream);
+
+/* Synchronous movie-coordinate counterpart of seek_ms. Leaves the selected
+ * picture for next/skip; returns movie ms, preserving an empty-interval target. */
+int64_t rmp4_video_stream_seek_movie_ms(rmp4_video_stream_t *stream, int64_t ms);
+
+/* Movie-relative bounded seek, including leading and trailing empty
+ * video intervals. The decoder-relative APIs below remain unchanged. */
+int rmp4_video_stream_seek_movie_begin_ns(rmp4_video_stream_t *stream, int64_t ns);
+int rmp4_video_stream_seek_movie_step(rmp4_video_stream_t *stream,
+      int64_t *position_us);
+
+
 
 RETRO_END_DECLS
 

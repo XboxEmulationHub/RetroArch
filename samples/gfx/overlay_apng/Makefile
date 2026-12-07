@@ -11,7 +11,6 @@ SOURCES := \
 	overlay_apng_test.c \
 	stubs_retroarch.c \
 	$(REPO_ROOT)/gfx/gfx_surface.c \
-	$(REPO_ROOT)/gfx/gfx_surface_player.c \
 	$(LIBRETRO_COMM_DIR)/formats/video_player.c \
 	$(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
 	$(REPO_ROOT)/libretro-common/formats/image/image_yuv_blit.c \
@@ -23,7 +22,7 @@ SOURCES := \
 	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path_io.c \
-	$(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+	$(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
 	$(LIBRETRO_COMM_DIR)/formats/image_texture_set.c \
 	$(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
 	$(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
@@ -46,6 +45,11 @@ OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 -DHAVE_RPNG -ffunction-sections \
            -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include
 LDFLAGS += -Wl,--gc-sections -lm
+
+ifeq ($(OS),Windows_NT)
+CFLAGS += -flto
+LDFLAGS += -flto
+endif
 
 ifneq ($(SANITIZER),)
    CFLAGS  := -fsanitize=$(SANITIZER) -fno-omit-frame-pointer $(CFLAGS)

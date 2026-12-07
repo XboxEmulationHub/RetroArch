@@ -28,6 +28,8 @@
 #include "../verbosity.h"
 #include "../frontend/thread_elevation.h"
 
+#define AUDIO_THREAD_ACK_EXITED 2
+
 /* How long a handshake between the main thread and the audio thread
  * may run before it is reported. Both are sub-millisecond on a device
  * that is answering, so anything near this is a device that has
@@ -37,14 +39,6 @@
  * that has not returned by now is not going to, and the frontend goes
  * on without audio rather than never returning from drivers_init(). */
 #define AUDIO_THREAD_HANDSHAKE_GIVEUP_US (30 * 1000 * 1000)
-
-/* How long the loop parks when audio_driver_callback() had nothing to
- * render or consume - a core paused behind the menu, or a callback
- * that pushed no samples. There is no device write to pace on in that
- * case, so this is the poll interval for the core coming back, and
- * the bound on how late the first samples after it come out. A stop
- * request signals the condition and cuts the wait short. */
-#define AUDIO_THREAD_IDLE_WAIT_US 1000
 
 enum audio_thread_init_state
 {
@@ -137,8 +131,9 @@ static void audio_thread_park_stopped(audio_thread_t *thr)
  */
 static void audio_thread_loop(void *data)
 {
-   bool is_shutdown;
    thread_elevation_token_t elevation;
+   bool is_shutdown;
+   bool consuming      = false;
    audio_thread_t *thr = (audio_thread_t*)data;
 
    if (!thr)
@@ -228,8 +223,13 @@ static void audio_thread_loop(void *data)
 
    /* The loop below only calls the driver's start() when it comes out
     * of a stop; the initial start has to be made here, on this thread,
-    * for drivers whose init() leaves the device paused (SDL). */
-   thr->driver->start(thr->driver_data, is_shutdown);
+    * for drivers whose init() leaves the device paused (SDL). A thread
+    * freed while parked leaves from the loop's first test instead. */
+   if (retro_atomic_load_acquire_int(&thr->alive))
+   {
+      thr->driver->start(thr->driver_data, is_shutdown);
+      consuming = true;
+   }
 
    for (;;)
    {
@@ -240,7 +240,7 @@ static void audio_thread_loop(void *data)
        * was taken before. */
       if (!retro_atomic_load_acquire_int(&thr->alive))
       {
-         retro_atomic_store_release_int(&thr->stopped_ack, 1);
+         retro_atomic_store_release_int(&thr->stopped_ack, AUDIO_THREAD_ACK_EXITED);
          retro_eventcount_notify(&thr->ec);
          break;
       }
@@ -248,8 +248,14 @@ static void audio_thread_loop(void *data)
       if (retro_atomic_load_acquire_int(&thr->stopped))
       {
          thr->driver->stop(thr->driver_data);
+         consuming = false;
          audio_thread_park_stopped(thr);
+         /* Freed while parked: everything the consumer reads may have
+          * been rebuilt for another device since the stop. */
+         if (!retro_atomic_load_acquire_int(&thr->alive))
+            continue;
          thr->driver->start(thr->driver_data, thr->is_shutdown);
+         consuming = true;
       }
 
       if (!audio_driver_callback())
@@ -260,14 +266,26 @@ static void audio_thread_loop(void *data)
          int key = retro_eventcount_prepare_wait(&thr->ec);
          if (     retro_atomic_load_acquire_int(&thr->alive)
                && !retro_atomic_load_acquire_int(&thr->stopped))
+            /* audio_driver_callback() had nothing to render or
+             * consume, and there is no device write to pace on. A core
+             * paused behind the menu is waited for: the resume notifies
+             * this park (audio_driver_callback_park_set()), so the
+             * bound is only a guard. A callback that pushed no samples
+             * is asked again when a device would ask, a pass of its
+             * buffer on. It was a flat millisecond: a thousand wakes a
+             * second, paused or not. A stop request notifies the park
+             * and cuts the wait short either way. */
             retro_eventcount_commit_wait_timeout(&thr->ec, key,
-                  AUDIO_THREAD_IDLE_WAIT_US);
+                  audio_driver_callback_idle_us());
          else
             retro_eventcount_cancel_wait(&thr->ec);
       }
    }
 
-   audio_driver_pipeline_consumer_exit();
+   /* Only a consumer that was running says it has gone; a parked one
+    * would say so to a pipeline that is no longer its own. */
+   if (consuming)
+      audio_driver_pipeline_consumer_exit();
    thr->driver->free(thr->driver_data);
    thread_elevation_lower_current(&elevation);
    thread_elevation_note(THREAD_ELEVATION_SLOT_AUDIO,
@@ -293,7 +311,8 @@ static void audio_thread_block(audio_thread_t *thr)
     * for. */
    if (!retro_atomic_load_acquire_int(&thr->alive))
       return;
-   retro_atomic_store_release_int(&thr->stopped_ack, 0);
+   /* A terminal acknowledgement cannot be cleared by a late stop. */
+   retro_atomic_cas_int(&thr->stopped_ack, 1, 0);
    retro_atomic_store_release_int(&thr->stopped, 1);
    retro_eventcount_notify(&thr->ec);
    /* The thread may be asleep in the pipeline waiting for data; wake it
@@ -356,58 +375,52 @@ static void audio_thread_free(void *data)
 
    if (thr->thread)
    {
+      /* A parked thread leaves from the park without consuming again:
+       * the pipeline may already belong to the next device. */
+      bool parked = audio_thread_parked(thr);
       /* Let the thread out of whichever wait it is in; it leaves its
-       * loop on seeing alive false. */
-      retro_atomic_store_release_int(&thr->stopped, 0);
+       * loop on seeing alive false, which is published before the
+       * release from the park so that it is seen on the way out. */
       retro_atomic_store_release_int(&thr->alive,    0);
+      retro_atomic_store_release_int(&thr->stopped, 0);
       retro_eventcount_notify(&thr->ec);
 
-      /* It may be asleep in the pipeline waiting for data; wake it so
-       * it sees alive == false now rather than after its timeout. */
-      audio_driver_pipeline_wake();
+      /* A running one may be asleep in the pipeline waiting for data;
+       * wake it so it sees alive == false now rather than after its
+       * timeout. */
+      if (!parked)
+         audio_driver_pipeline_wake();
       sthread_join(thr->thread);
       /* Wait for the audio thread to exit, ensure that it's really dead.
        * (It will call the wrapped driver's free() function.) */
    }
 
+   audio_driver_callback_park_clear(&thr->ec);
    retro_eventcount_free(&thr->ec);
    free(thr);
    /* The audio driver is done, clean up the thread itself. */
 }
 
+/* Main thread. is_paused is written only by stop() and start(), on this
+ * thread, so it is read without parking the audio thread: a park and
+ * release would stop and restart the device, and on a stopped thread
+ * the release would set it running again. A thread that has ended
+ * after a failed write reports the device as not alive. */
 static bool audio_thread_alive(void *data)
 {
-   bool alive          = false;
    audio_thread_t *thr = (audio_thread_t*)data;
-
-   if (!thr)
-      return false;
-
-   /* A thread that has ended after a failed write reports the device
-    * as not alive, which is what it is; block() below is a no-op then,
-    * and the answer has to come from somewhere. */
-   if (!retro_atomic_load_acquire_int(&thr->alive))
-      return false;
-
-   audio_thread_block(thr);
-   alive = !thr->is_paused;
-   audio_thread_unblock(thr);
-
-   return alive;
+   return thr
+      && retro_atomic_load_acquire_int(&thr->alive)
+      && !thr->is_paused;
 }
 
-void audio_thread_apply_control(void *data,
-      void (*control)(void *userdata), void *userdata)
+bool audio_thread_parked(void *data)
 {
    audio_thread_t *thr = (audio_thread_t*)data;
-   bool running;
-   if (!thr || !control)
-      return;
-   running = !retro_atomic_load_acquire_int(&thr->stopped);
-   audio_thread_block(thr);
-   control(userdata);
-   if (running)
-      audio_thread_unblock(thr);
+   if (!thr || !retro_atomic_load_acquire_int(&thr->alive))
+      return true;
+   return retro_atomic_load_acquire_int(&thr->stopped)
+      && retro_atomic_load_acquire_int(&thr->stopped_ack) == 1;
 }
 
 static bool audio_thread_stop(void *data)
@@ -527,6 +540,22 @@ static enum audio_thread_grant audio_thread_thread_grant(void *data)
    if (!thr || !thr->driver->thread_grant || !thr->driver_data)
       return AUDIO_THREAD_GRANT_NONE;
    return thr->driver->thread_grant(thr->driver_data);
+}
+
+static bool audio_thread_presentation_position(void *data,
+      audio_presentation_position_t *position)
+{
+   audio_thread_t *thr = (audio_thread_t*)data;
+   return thr && thr->driver_data && thr->driver->presentation_position
+      && thr->driver->presentation_position(thr->driver_data, position);
+}
+
+static size_t audio_thread_set_pass_bytes(void *data, size_t bytes)
+{
+   audio_thread_t *thr = (audio_thread_t*)data;
+   if (!thr || !thr->driver_data || !thr->driver->set_pass_bytes)
+      return 0;
+   return thr->driver->set_pass_bytes(thr->driver_data, bytes);
 }
 
 static size_t audio_thread_frames_consumed(void *data)
@@ -657,7 +686,9 @@ static const audio_driver_t audio_thread = {
    audio_thread_device_clock_ppm,
    audio_thread_thread_grant,
    audio_thread_write_begin,
-   audio_thread_write_end
+   audio_thread_write_end,
+   audio_thread_presentation_position,
+   audio_thread_set_pass_bytes
 };
 
 /**
@@ -768,6 +799,8 @@ bool audio_init_thread(const audio_driver_t **out_driver,
 
    *out_driver         = &audio_thread;
    *out_data           = thr;
+   /* A resume wakes the callback loop's park, not a timer */
+   audio_driver_callback_park_set(&thr->ec);
    return true;
 
 error:

@@ -12,7 +12,9 @@
  * driver, the entry that opens the share settings it uses is in the
  * Cloud Sync screen too, under that driver only, and does what the
  * Network one does. Minimum Audio Latency is reachable from Settings >
- * Latency, and picking from its list sets the value picked. */
+ * Latency, and picking from its list sets the value picked.
+ * Settings > Camera has its rows, and its Preview runs the camera
+ * only while it is selected and shown. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,9 +35,15 @@
 #include "../../../configuration.h"
 #include "../../../retroarch.h"
 #include "../../../config.def.h"
+#include "../../../gfx/gfx_display.h"
+#include "../../../gfx/gfx_animation.h"
 #include "../../../menu/menu_setting.h"
 #include "../../../menu/menu_entries.h"
 #include "../../../frontend/frontend_driver.h"
+#include "../../../input/input_driver.h"
+#include "../../../camera/camera_driver.h"
+#include "../../../gfx/gfx_thumbnail.h"
+#include "../../../gfx/video_driver.h"
 
 static unsigned failures;
 #define CHECK(cond, what) do { if (cond) fprintf(stderr, "ok:   %s\n", what); \
@@ -148,10 +156,229 @@ static long pick_uint(enum msg_hash_enums e, const char *want)
       if (!cbs || !cbs->action_ok)
          return -1;
       cbs->action_ok(buf->list[i].path, buf->list[i].label,
-            buf->list[i].type, i, i);
+            buf->list[i].type, i, buf->list[i].entry_idx);
       return (long)*setting->value.target.unsigned_integer;
    }
    return -1;
+}
+
+static void media_settings(const char *cfg_path)
+{
+   settings_t *settings = config_get_ptr();
+   file_list_t *buf;
+   menu_file_list_cbs_t *cbs;
+   size_t i;
+   bool found = false;
+   bool show_browser = settings->bools.settings_show_file_browser;
+   bool kiosk = settings->bools.kiosk_mode_enable;
+   config_file_t *cfg;
+   unsigned seek = 0, timeout = 1, resolution = 0;
+   bool lod = true;
+   CHECK(settings->uints.media_player_seek_seconds == 5
+         && settings->uints.media_player_controls_timeout == 3, "media control defaults");
+   settings->bools.settings_show_file_browser = true;
+   settings->bools.kiosk_mode_enable = false;
+   open_list(DISPLAYLIST_LOAD_CONTENT_LIST,
+         MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+   buf = selection_buf();
+   for (i = 0; buf && i + 1 < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS_STR))
+      {
+         found = string_is_equal(buf->list[i + 1].label, MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR);
+         break;
+      }
+   CHECK(found, "Media Player appears directly below File Browser");
+   cbs = entry_cbs(MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR);
+   CHECK(cbs && cbs->action_ok, "Media Player has an OK action");
+   CHECK(string_is_equal(msg_hash_to_str(MENU_ENUM_LABEL_DEFERRED_MEDIA_PLAYER_SETTINGS_LIST),
+            MENU_ENUM_LABEL_DEFERRED_MEDIA_PLAYER_SETTINGS_LIST_STR), "deferred media label resolves");
+   if (found && cbs && cbs->action_ok)
+   {
+      i++;
+      cbs->action_ok(buf->list[i].path, buf->list[i].label, buf->list[i].type, i, 0);
+      menu_driver_iterate(menu_state_get_ptr(), disp_get_ptr(), anim_get_ptr(),
+            settings, MENU_ACTION_NOOP, cpu_features_get_time_usec());
+      CHECK(list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_SEEK_SECONDS_STR)
+            && list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_CONTROLS_TIMEOUT_STR),
+            "Media Player OK opens both backed settings");
+   }
+   CHECK(settings->bools.media_player_visualizer_lod, "visualizer LOD defaults to enabled");
+   CHECK(list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_LOD_STR),
+         "Media Player lists visualizer Level of Detail");
+   cbs = entry_cbs(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_LOD_STR);
+   CHECK(cbs && cbs->action_ok, "visualizer LOD has a toggle action");
+   buf = selection_buf();
+   for (i = 0; buf && i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_LOD_STR)
+            && cbs && cbs->action_ok)
+      {
+         menu_state_get_ptr()->selection_ptr = i;
+         cbs->action_ok(buf->list[i].path, buf->list[i].label,
+               buf->list[i].type, i, buf->list[i].entry_idx);
+         break;
+      }
+   CHECK(!settings->bools.media_player_visualizer_lod, "visualizer LOD toggles off");
+   CHECK(settings->uints.media_player_visualizer_resolution == 0,
+         "visualizer internal resolution defaults to Auto");
+   CHECK(list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_RESOLUTION_STR),
+         "Media Player lists the visualizer internal resolution");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_RESOLUTION, "640x360") == 1,
+         "visualizer resolution offers its fixed size");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_RESOLUTION, "Auto") == 0,
+         "visualizer resolution offers Auto");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_RESOLUTION, "640x360") == 1,
+         "visualizer resolution keeps the fixed size");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_SEEK_SECONDS, "12") == 12, "seek step is editable");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_SEEK_SECONDS, "0") == -1, "zero seek step is not offered");
+   CHECK(pick_uint(MENU_ENUM_LABEL_MEDIA_PLAYER_CONTROLS_TIMEOUT, "0") == 0, "controls can remain visible");
+   CHECK(config_save_file(cfg_path), "media settings save");
+   cfg = config_file_new_from_path_to_string(cfg_path);
+   CHECK(cfg && config_get_uint(cfg, "media_player_seek_seconds", &seek) && seek == 12
+         && config_get_uint(cfg, "media_player_controls_timeout", &timeout) && timeout == 0
+         && config_get_uint(cfg, "media_player_visualizer_resolution", &resolution)
+         && resolution == 1
+         && config_get_bool(cfg, "media_player_visualizer_lod", &lod) && !lod,
+         "saved media settings retain selected values");
+   if (cfg) config_file_free(cfg);
+   settings->uints.media_player_visualizer_resolution = 0;
+   settings->bools.media_player_visualizer_lod = true;
+   settings->bools.kiosk_mode_enable = true;
+   open_list(DISPLAYLIST_LOAD_CONTENT_LIST,
+         MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+   CHECK(!list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR), "kiosk hides media settings");
+   settings->bools.kiosk_mode_enable = false;
+   settings->bools.settings_show_file_browser = false;
+   open_list(DISPLAYLIST_LOAD_CONTENT_LIST,
+         MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR, MENU_ENUM_LABEL_LOAD_CONTENT_LIST);
+   CHECK(!list_has_label(MENU_ENUM_LABEL_MEDIA_PLAYER_SETTINGS_STR), "browser settings visibility respected");
+   settings->bools.settings_show_file_browser = show_browser;
+   settings->bools.kiosk_mode_enable = kiosk;
+}
+
+/* Settings > Camera: reachable, with its rows, and its Preview runs
+ * the camera only while it is selected and shown. */
+static void camera_settings(void)
+{
+   settings_t *settings      = config_get_ptr();
+   camera_driver_state_t *st = camera_state_get_ptr();
+   struct menu_state *menu_st = menu_state_get_ptr();
+   file_list_t *buf;
+   gfx_thumbnail_t thumb;
+   size_t i, preview = (size_t)-1;
+   bool allow = settings->bools.camera_allow;
+
+   CHECK(string_is_equal(msg_hash_to_str(MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST),
+            MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST_STR),
+         "deferred camera settings list label resolves");
+   open_list(DISPLAYLIST_SETTINGS_ALL, MENU_ENUM_LABEL_SETTINGS_STR,
+         MENU_ENUM_LABEL_SETTINGS);
+   CHECK(list_has_label(MENU_ENUM_LABEL_CAMERA_SETTINGS_STR), "Camera is under Settings");
+   CHECK(entry_cbs(MENU_ENUM_LABEL_CAMERA_SETTINGS_STR)
+         && entry_cbs(MENU_ENUM_LABEL_CAMERA_SETTINGS_STR)->action_ok,
+         "Camera has an OK action");
+
+   open_list(DISPLAYLIST_CAMERA_SETTINGS_LIST,
+         msg_hash_to_str(MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST),
+         MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST);
+   CHECK(list_has_label(MENU_ENUM_LABEL_CAMERA_DRIVER_STR)
+         && list_has_label(MENU_ENUM_LABEL_CAMERA_DEVICE_STR)
+         && list_has_label(MENU_ENUM_LABEL_CAMERA_ALLOW_STR)
+         && list_has_label(MENU_ENUM_LABEL_CAMERA_PREVIEW_STR),
+         "Settings > Camera has Driver, Device, Allow and Preview");
+   buf = selection_buf();
+   for (i = 0; buf && i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, MENU_ENUM_LABEL_CAMERA_PREVIEW_STR))
+         preview = i;
+
+   menu_st->selection_ptr = 0;
+   CHECK(!menu_camera_preview_selected(), "another entry is not the preview");
+   menu_st->selection_ptr = preview;
+   CHECK(menu_camera_preview_selected(), "the Preview entry is the preview");
+
+   /* The null driver: a camera that always opens */
+   strlcpy(settings->arrays.camera_driver, "null",
+         sizeof(settings->arrays.camera_driver));
+   memset(&thumb, 0, sizeof(thumb));
+   settings->bools.camera_allow = false;
+   CHECK(menu_camera_preview_frame(&thumb) == CAMERA_PREVIEW_DISALLOWED
+         && !st->preview_data, "disallowed: the preview opens no camera");
+   settings->bools.camera_allow = true;
+   CHECK(menu_camera_preview_frame(&thumb) == CAMERA_PREVIEW_OWN
+         && st->preview_on && st->preview_data,
+         "allowed: the preview opens a camera of its own");
+   CHECK(menu_camera_preview_update(&thumb) && st->preview_data,
+         "kept while selected");
+   menu_st->selection_ptr = 0;
+   CHECK(!menu_camera_preview_update(&thumb) && !st->preview_on
+         && !st->preview_data, "moving off the entry closes the camera");
+   menu_st->selection_ptr = preview;
+   menu_camera_preview_frame(&thumb);
+   menu_camera_preview_stop();
+   CHECK(!st->preview_on && !st->preview_data
+         && thumb.status == GFX_THUMBNAIL_STATUS_UNKNOWN,
+         "a hidden menu closes the camera");
+   menu_camera_preview_frame(&thumb);
+   gfx_thumbnail_reset(&thumb);
+   CHECK(!st->preview_on, "resetting the thumbnail closes the camera");
+
+   /* The menu driver's own frame: it runs the preview while the entry
+    * is selected and closes it after. */
+   {
+      video_frame_info_t *video_info = (video_frame_info_t*)calloc(1,
+            sizeof(*video_info));
+      if (video_info)
+      {
+         /* The menu's half of the info is filled for a menu shown */
+         unsigned flags  = menu_st->flags;
+         menu_st->flags |= MENU_ST_FLAG_ALIVE;
+         video_driver_build_info(video_info);
+         menu_st->flags  = flags;
+         menu_st->selection_ptr = preview;
+         menu_driver_frame(true, video_info);
+         CHECK(st->preview_on && st->preview_data,
+               "the menu driver's frame opens the preview");
+         menu_driver_frame(true, video_info);
+         CHECK(st->preview_on, "and keeps it while selected");
+         /* The null camera delivers nothing: frames handed to the
+          * driver's sink as a camera would, planar at an odd size and
+          * raw with padded rows, then drawn. */
+         {
+            static uint8_t  planes[322 * 242 * 3 / 2];
+            static uint32_t pixels[(320 + 8) * 240];
+            struct retro_camera_planar_frame f;
+            memset(planes, 128, sizeof(planes));
+            memset(pixels, 0x40, sizeof(pixels));
+            memset(&f, 0, sizeof(f));
+            f.planes[0]   = planes;
+            f.planes[1]   = planes + 322 * 242;
+            f.planes[2]   = f.planes[1] + 1;
+            f.strides[0]  = f.strides[1] = f.strides[2] = 322;
+            f.chroma_step = 2;
+            f.width       = 321;
+            f.height      = 241;
+            f.flags       = RETRO_CAMERA_PLANAR_FULL_RANGE;
+            if (st->preview.planar)
+               st->preview.planar(st->preview.user, &f);
+            menu_driver_frame(true, video_info);
+            if (st->preview.raw)
+               st->preview.raw(st->preview.user, pixels, 320, 240,
+                     (320 + 8) * 4);
+            menu_driver_frame(true, video_info);
+            CHECK(st->preview.planar && st->preview.raw,
+                  "the driver's sink takes planes and raw frames");
+         }
+         menu_st->selection_ptr = 0;
+         menu_driver_frame(true, video_info);
+         CHECK(!st->preview_on && !st->preview_data,
+               "and closes it when the entry is left");
+         menu_st->selection_ptr = preview;
+         menu_driver_frame(true, video_info);
+         menu_camera_preview_stop();
+         CHECK(!st->preview_on, "a hidden menu closes the driver's preview");
+         free(video_info);
+      }
+   }
+   settings->bools.camera_allow = allow;
 }
 
 int main(int argc, char *argv[])
@@ -160,9 +387,10 @@ int main(int argc, char *argv[])
    char fixture_dir[128], cmd[300];
    char *rarch_argv[8];
    int rarch_argc = 0;
+   const char *menu_driver = argc > 1 ? argv[1] : "rgui";
    size_t n;
 
-   (void)argc; (void)argv;
+
    snprintf(fixture_dir, sizeof(fixture_dir), "/tmp/menu_net_%ld", (long)getpid());
    snprintf(cmd, sizeof(cmd), "mkdir -p %s", fixture_dir);
    if (system(cmd) != 0)
@@ -174,8 +402,8 @@ int main(int argc, char *argv[])
          return 1;
       fprintf(cfg, "video_driver = \"null\"\naudio_driver = \"null\"\n"
             "input_driver = \"null\"\ninput_joypad_driver = \"null\"\n"
-            "menu_driver = \"rgui\"\nvideo_threaded = \"false\"\n"
-            "smb_client_enable = \"true\"\n");
+            "menu_driver = \"%s\"\nvideo_threaded = \"false\"\n"
+            "smb_client_enable = \"true\"\n", menu_driver);
 #if defined(HAVE_CLOUDSYNC) && defined(HAVE_NFSCLIENT)
       fprintf(cfg, "cloud_sync_nfs_subdir = \"retroarch\"\n");
 #endif
@@ -201,6 +429,10 @@ int main(int argc, char *argv[])
       fprintf(stderr, "FAIL: the menu came up without an entry list\n");
       return 1;
    }
+
+   CHECK(string_is_equal(menu_driver_ident(), menu_driver), "requested menu initialized");
+   media_settings(cfg_path);
+   camera_settings();
 
    /* the labels the deferred lists are pushed with must be identifiers */
 #ifdef HAVE_SMBCLIENT
@@ -362,6 +594,30 @@ int main(int argc, char *argv[])
          "Minimum Audio Latency: picking 16 sets 16");
    CHECK(pick_uint(MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR, "0") == -1,
          "Minimum Audio Latency: 0 is not offered");
+
+   /* Mouse Index lists only the mice there are; the one after an index
+    * left out is still picked by its own index */
+   input_config_set_mouse_display_name(0, "First Mouse");
+   input_config_set_mouse_display_name(2, "Third Mouse");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_MOUSE_INDEX, "#2: N/A") == -1,
+         "Mouse Index: #2, with no mouse, is not offered");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_MOUSE_INDEX, "#3: Third Mouse") == 2,
+         "Mouse Index: picking #3 sets #3");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_MOUSE_INDEX, "#1: First Mouse") == 0,
+         "Mouse Index: picking #1 sets #1");
+   input_config_clear_mouse_info();
+
+   /* Keyboard Index lists All and the keyboards there are, the same */
+   input_config_set_keyboard_display_name(0, "First Keyboard");
+   input_config_set_keyboard_display_name(2, "Third Keyboard");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_KEYBOARD_INDEX, "#2: N/A") == -1,
+         "Keyboard Index: #2, with no keyboard, is not offered");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_KEYBOARD_INDEX,
+            "#3: Third Keyboard") == 3,
+         "Keyboard Index: picking #3 sets #3");
+   CHECK(pick_uint(MENU_ENUM_LABEL_INPUT_KEYBOARD_INDEX, "All") == 0,
+         "Keyboard Index: picking All sets All");
+   input_config_clear_keyboard_display_names();
 
    /* and neither sits in the Quick Menu */
    n = open_list(DISPLAYLIST_CONTENT_SETTINGS,

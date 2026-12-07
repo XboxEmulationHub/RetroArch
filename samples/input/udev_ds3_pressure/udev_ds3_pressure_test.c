@@ -29,9 +29,9 @@ settings_t *config_get_ptr(void) { return &stub_settings; }
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 void RARCH_DBG(const char *fmt, ...) { (void)fmt; }
 void RARCH_ERR(const char *fmt, ...) { (void)fmt; }
-bool input_autoconfigure_connect(const char *name, const char *display_name,
-      const char *phys, const char *driver, unsigned port, unsigned vid,
-      unsigned pid)
+bool input_autoconfigure_connect_uniq(const char *name,
+      const char *display_name, const char *phys, const char *uniq,
+      const char *driver, unsigned port, unsigned vid, unsigned pid)
 { return true; }
 bool input_autoconfigure_disconnect(unsigned port, const char *name)
 { return true; }
@@ -80,6 +80,7 @@ int main(void)
    /* a pad with six axes of its own, the left stick pushed right */
    memset(pad, 0, sizeof(*pad));
    pad->sensor_fd = -1;
+   pad->touch_fd  = -1;
    pad->axes[0]   = 20000;
    udev_pad_set_fd(0, evdev[0]);
    udev_pressure_attach(pad, sv[0], &axes);

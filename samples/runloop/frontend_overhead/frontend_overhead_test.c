@@ -59,10 +59,11 @@
  *     default mapping, a remap, analog-to-d-pad, the four turbo modes,
  *     hold, and run-ahead; a recording of the pattern must play back
  *     as the same sequence; and hosting netplay with nobody connected
- *     must not change it. The mappings are run twice, reading the
- *     driver directly and reading it through the snapshot bridge
- *     (input plan, WP-03 and WP-05), and must give the same digests
- *     both ways. This is the reference the frame-local view has to reproduce: it is
+ *     must not change it. The mappings are run three times, reading
+ *     the driver directly, through the snapshot bridge's copy (input
+ *     plan, WP-03 and WP-05), and through the pad's state the driver
+ *     lends the bridge, and must give the same digests each way; lent,
+ *     the driver is asked for nothing but the pad. This is the reference the frame-local view has to reproduce: it is
  *     what the state path does today, pinned before that path changes.
  *
  *   - The device registry (input plan, WP-02) follows the drivers.
@@ -92,6 +93,9 @@
 #include <features/features_cpu.h>
 #include <time/rtime.h>
 #include <rthreads/rthreads.h>
+#ifdef HAVE_THREADS
+#include <rthreads/retro_eventcount.h>
+#endif
 #include <retro_timers.h>
 #include "../../../runloop.h"
 #include "../../../runahead.h"
@@ -107,11 +111,16 @@
 #include "../../../frontend/frontend_driver.h"
 #include "../../../gfx/video_driver.h"
 #include "../../../audio/audio_driver.h"
+#include "../../../camera/camera_driver.h"
 #include "../../../input/input_driver.h"
 #include "../../../input/input_registry.h"
 #include "../../../input/input_remapping.h"
 #include "../../../tasks/tasks_internal.h"
 #include "../../../menu/menu_driver.h"
+#include "../../../core_instance.h"
+#include <retro_atomic.h>
+
+#include "harness_core_entries.h"
 
 #define FRAME_US_LIMIT   1000.0
 #define HEAP_FRAMES      300
@@ -176,6 +185,22 @@ static void fast_forward(bool on)
    }
    command_event(CMD_EVENT_SET_FRAME_LIMIT, NULL);
 }
+
+#ifdef HAVE_CHEEVOS
+/* Hardcore as the frontend sees it: the real answer while this is
+ * negative, else this. Linked over the real function with --wrap
+ * (see build.sh), so a lane can begin and end hardcore with no
+ * achievements server. */
+static int hardcore_forced = -1;
+bool __real_rcheevos_hardcore_active(void);
+bool __wrap_rcheevos_hardcore_active(void);
+bool __wrap_rcheevos_hardcore_active(void)
+{
+   if (hardcore_forced < 0)
+      return __real_rcheevos_hardcore_active();
+   return hardcore_forced != 0;
+}
+#endif
 
 /* Heap counting by glibc interposition, as the threaded-video harness
  * does it; only where that works and no allocator sanitizer is in the
@@ -434,6 +459,30 @@ static void lane_input_cost(void)
                RETRO_DEVICE_ID_JOYPAD_X) == input_driver_state_wrapper(1,
                RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X),
             "SET_INPUT: another port changed");
+      /* What a command holds is what the core is given, exactly: not
+       * cleaned of opposing directions and not turned with the
+       * picture, which are for a person's hands on a pad - a script
+       * says what the game is to see. */
+      {
+         settings_t *settings = config_get_ptr();
+         unsigned socd_h      = settings->uints.input_socd_horizontal;
+         unsigned rotation    = settings->uints.input_rotation;
+         const int16_t lr     = (1 << RETRO_DEVICE_ID_JOYPAD_LEFT)
+                              | (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+         settings->uints.input_socd_horizontal = INPUT_SOCD_NEUTRAL;
+         settings->uints.input_rotation        = 1;
+         input_st->cmd_buttons[0] = (uint16_t)lr;
+         run_loop_frames(1);
+         CHECK((input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+                  RETRO_DEVICE_ID_JOYPAD_MASK) & lr) == lr
+               && input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+                  RETRO_DEVICE_ID_JOYPAD_LEFT)
+               && input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+                  RETRO_DEVICE_ID_JOYPAD_RIGHT),
+               "SET_INPUT: held left and right were cleaned or turned");
+         settings->uints.input_socd_horizontal = socd_h;
+         settings->uints.input_rotation        = rotation;
+      }
       input_st->cmd_buttons[0]   = 0;
       input_st->cmd_analog[0][1] = 0;
       input_st->cmd_input        = false;
@@ -641,7 +690,7 @@ static void lane_device_registry(void)
       /* back to the pads and the mapping the other lanes expect */
       for (i = 0; i < MAX_USERS; i++)
          settings->uints.input_joypad_index[i] = i;
-         input_driver_deadzones_refresh();
+      input_driver_deadzones_refresh();
       input_driver_registry_restart();
       for (i = 0; i < 8; i++)
          input_autoconfigure_connect("Harness pad", NULL, NULL,
@@ -660,6 +709,308 @@ static void lane_device_registry(void)
             " user set\n");
 #else
    printf("[skip] registry lane: need the test drivers\n");
+#endif
+}
+
+/* Several ports may read one controller (#19875): one pad as two N64
+ * pads for GoldenEye's two-stick styles. Two ports on one index are
+ * kept when the mapping is read and saved, a menu step moves only the
+ * port being edited, and a hotplug or a driver restart moves the
+ * ports on a pad together. */
+static void lane_shared_ports(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   settings_t *settings = config_get_ptr();
+   unsigned *idx        = settings->uints.input_joypad_index;
+   unsigned had         = failures;
+   unsigned i;
+   char     path[512];
+   char     line[256];
+   bool     saved_shared = false;
+   FILE    *f;
+
+   fast_forward(true);
+
+   /* read: a repeated index is kept, one out of range is put right */
+   idx[1] = 0;
+   idx[2] = 99;
+   CHECK(input_config_sanitize_joypad_indices(),
+         "shared: an index out of range was left");
+   CHECK(idx[0] == 0 && idx[1] == 0,
+         "shared: two ports on one pad were split when read");
+   CHECK(idx[2] == 1,
+         "shared: an index out of range was not put on a free one");
+   idx[2] = 2;
+   input_driver_deadzones_refresh();
+
+   /* saved as set */
+   snprintf(path, sizeof(path), "%s/shared.cfg", harness_dir_g);
+   CHECK(config_save_file(path),
+         "shared: the config could not be saved");
+   if ((f = fopen(path, "rb")))
+   {
+      while (fgets(line, sizeof(line), f))
+         if (strstr(line, "input_player2_joypad_index = \"0\""))
+            saved_shared = true;
+      fclose(f);
+   }
+   CHECK(saved_shared,
+         "shared: the saved config does not keep two ports on one pad");
+
+#ifdef HAVE_MENU
+   {
+      char shown[256];
+      rarch_setting_t *p1 = menu_setting_find("input_player1_joypad_index");
+      rarch_setting_t *p2 = menu_setting_find("input_player2_joypad_index");
+      CHECK(p1 && p2 && p2->actions && p2->actions->right && p2->actions->left,
+            "shared: the device index settings are not found");
+      if (p1 && p2 && p2->actions && p2->actions->right && p2->actions->left)
+      {
+         shown[0] = '\0';
+         if (p1->actions && p1->actions->repr)
+            p1->actions->repr(p1, shown, sizeof(shown));
+         CHECK(strstr(shown, "Port 2") != NULL,
+               "shared: port 1 does not show that port 2 shares its pad");
+         p2->actions->right(p2, 0, false);
+         CHECK(idx[1] == 1 && idx[0] == 0,
+               "shared: a step on port 2 moved port 1");
+         p2->actions->left(p2, 0, false);
+         CHECK(idx[1] == 0 && idx[0] == 0,
+               "shared: stepping port 2 onto port 1's pad moved port 1");
+      }
+   }
+#endif
+
+   /* a pad reserved for port 3 arrives: port 3 takes it, the pair stays */
+   settings->uints.input_device_reservation_type[2] = INPUT_DEVICE_RESERVATION_PREFERRED;
+   strlcpy(settings->arrays.input_reserved_devices[2], "Red pad",
+         sizeof(settings->arrays.input_reserved_devices[2]));
+   input_autoconfigure_connect("Red pad", NULL, NULL, "test", 5, 0x1111, 0x0001);
+   run_loop_frames(20);
+   CHECK(idx[2] == 5,
+         "shared: the reserved pad did not go to its port");
+   CHECK(idx[0] == 0 && idx[1] == 0,
+         "shared: a hotplug split two ports on one pad");
+   /* and one arriving where no port is, with a reservation set */
+   input_autoconfigure_connect("Blue pad", NULL, NULL, "test", 1, 0x1111, 0x0002);
+   run_loop_frames(20);
+   CHECK(idx[0] == 0 && idx[1] == 0,
+         "shared: a pad no port reads split the pair");
+   settings->uints.input_device_reservation_type[2] = INPUT_DEVICE_RESERVATION_NONE;
+   settings->arrays.input_reserved_devices[2][0]    = '\0';
+
+   /* the driver restarts and reports the shared pad in another slot */
+   for (i = 0; i < MAX_USERS; i++)
+      idx[i] = i;
+   idx[1] = 0;
+   input_driver_deadzones_refresh();
+   input_driver_registry_restart();
+   input_autoconfigure_connect("Red pad",  NULL, NULL, "test", 0, 0x1111, 0x0001);
+   input_autoconfigure_connect("Blue pad", NULL, NULL, "test", 1, 0x1111, 0x0002);
+   for (i = 2; i < 8; i++)
+      input_autoconfigure_connect("Harness pad", NULL, NULL, "test", i, 0x045e, 0x028e);
+   run_loop_frames(30);
+   CHECK(idx[0] == 0 && idx[1] == 0,
+         "shared: the pair is not on the red pad to begin with");
+   input_driver_registry_restart();
+   input_autoconfigure_connect("Blue pad", NULL, NULL, "test", 0, 0x1111, 0x0002);
+   input_autoconfigure_connect("Red pad",  NULL, NULL, "test", 1, 0x1111, 0x0001);
+   for (i = 2; i < 8; i++)
+      input_autoconfigure_connect("Harness pad", NULL, NULL, "test", i, 0x045e, 0x028e);
+   run_loop_frames(30);
+   CHECK(idx[0] == 1 && idx[1] == 1,
+         "shared: after a driver restart the pair did not follow its pad");
+   for (i = 2; i < 8; i++)
+      CHECK(idx[i] == i,
+            "shared: a port on its own pad moved on the restart");
+
+   /* back to the pads and the mapping the other lanes expect */
+   for (i = 0; i < MAX_USERS; i++)
+      idx[i] = i;
+   input_driver_deadzones_refresh();
+   input_driver_registry_restart();
+   for (i = 0; i < 8; i++)
+      input_autoconfigure_connect("Harness pad", NULL, NULL, "test", i, 0x045e, 0x028e);
+   run_loop_frames(30);
+   CHECK(pad_connected(0) && idx[0] == 0 && idx[1] == 1,
+         "shared: the lane did not leave the pads as it found them");
+
+   fast_forward(false);
+   if (failures == had)
+      printf("[pass] shared ports: two ports on one pad are kept when read and"
+            " saved, a menu step moves one port, and a hotplug or a driver"
+            " restart moves the pair together\n");
+#else
+   printf("[skip] shared-ports lane: need the test drivers\n");
+#endif
+}
+
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+/* The Plays As entries a configuration's @text gives. */
+static void plays_as_entries(const char *text)
+{
+   char buf[256];
+   config_file_t *conf;
+   strlcpy(buf, text, sizeof(buf));
+   conf = config_file_new_from_string(buf, NULL);
+   input_plays_as_read(conf);
+   config_file_free(conf);
+}
+#endif
+
+/* Two pads of one model and a Plays As entry for one: Update Controller
+ * Profiles reports the connected pads again and none takes an entry,
+ * so the one on Auto does not take the unplugged one's. A driver's
+ * report during the update's scan gives one toast, not two. A joypad
+ * driver restart's own reports still take, a profile update queued
+ * among them or not. */
+static void lane_plays_as_reconnect(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   settings_t *settings = config_get_ptr();
+   unsigned had         = failures;
+   unsigned i;
+
+   fast_forward(true);
+   plays_as_entries(
+         "input_plays_as_device_1 = \"2222:0001 Twin pad\"\n"
+         "input_plays_as_player_1 = \"2\"\n");
+   input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 0, 0x2222, 0x0001);
+   input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 1, 0x2222, 0x0001);
+   run_loop_frames(20);
+   CHECK(input_config_plays_as_entry(0) == 0
+         && input_config_plays_as_entry(1) == -1,
+         "plays as: the first twin does not hold the entry, or the second does");
+
+   /* the first unplugged, profiles updated */
+   input_autoconfigure_disconnect(0, "Twin pad");
+   run_loop_frames(20);
+   input_autoconfigure_reconnect(1);
+   run_loop_frames(20);
+   CHECK(input_config_plays_as_entry(1) == -1
+         && input_config_plays_as_player(1) == 0,
+         "plays as: reported again by a profile update, the Auto twin took the unplugged one's entry");
+   input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 0, 0x2222, 0x0001);
+   run_loop_frames(20);
+   CHECK(input_config_plays_as_entry(0) == 0
+         && input_config_plays_as_player(0) == 2,
+         "plays as: the unplugged twin, back, does not play its own Player 2");
+
+   /* the driver's report during a profile update's scan: one toast.
+    * Each check is a pass of the scans, and with no frame nothing pulls
+    * the toasts; the harness starts no message queue of its own. */
+   if (!task_queue_is_threaded())
+   {
+      runloop_state_t *runloop_st = runloop_state_get_ptr();
+      msg_queue_t *queue          = &runloop_st->msg_queue;
+      bool started                = !queue->size
+            && msg_queue_initialize(queue, 8);
+      msg_queue_clear(queue);
+      input_autoconfigure_reconnect(1);
+      input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 1, 0x2222, 0x0001);
+      for (i = 0; i < 30; i++)
+         task_queue_check();
+      CHECK(msg_queue_size(queue) == 1,
+            "plays as: a profile update the driver's report superseded did not show one toast");
+      if (started)
+      {
+         msg_queue_deinitialize(queue);
+         runloop_st->msg_queue_size = 0;
+      }
+   }
+
+   /* a restart, a profile update queued before the driver's report */
+   input_driver_registry_restart();
+   input_autoconfigure_reconnect(0);
+   input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 0, 0x2222, 0x0001);
+   input_autoconfigure_reconnect(1);
+   input_autoconfigure_connect("Twin pad", NULL, NULL, "test", 1, 0x2222, 0x0001);
+   run_loop_frames(30);
+   CHECK(input_config_plays_as_entry(0) == 0
+         && input_config_plays_as_player(0) == 2
+         && input_config_plays_as_entry(1) == -1,
+         "plays as: after a restart with a profile update queued, the first reported does not take the entry");
+
+   /* back to the pads and the mapping the other lanes expect */
+   plays_as_entries("");
+   for (i = 0; i < MAX_USERS; i++)
+      settings->uints.input_joypad_index[i] = i;
+   input_driver_deadzones_refresh();
+   input_driver_registry_restart();
+   for (i = 0; i < 8; i++)
+      input_autoconfigure_connect("Harness pad", NULL, NULL,
+            "test", i, 0x045e, 0x028e);
+   run_loop_frames(30);
+   CHECK(pad_connected(0) && settings->uints.input_joypad_index[0] == 0
+         && settings->uints.input_joypad_index[1] == 1
+         && input_config_plays_as_entry(0) == -1,
+         "plays as: the lane did not leave the pads as it found them");
+
+   fast_forward(false);
+   if (failures == had)
+      printf("[pass] plays as: a profile update leaves an Auto twin on Auto"
+            " with the other unplugged, and one a driver's report supersedes"
+            " shows no toast; a restart's reports still take the entry\n");
+#else
+   printf("[skip] plays-as lane: need the test drivers\n");
+#endif
+}
+
+/* A connect a disconnect on its port supersedes still shows its
+ * "configured" toast: the disconnect shows only its own. */
+static void lane_superseded_connect_toast(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   unsigned had = failures;
+
+   /* as in lane_plays_as_reconnect: no frame pulls the toasts */
+   if (!task_queue_is_threaded())
+   {
+      runloop_state_t *runloop_st = runloop_state_get_ptr();
+      msg_queue_t *queue          = &runloop_st->msg_queue;
+      bool started                = !queue->size
+            && msg_queue_initialize(queue, 8);
+      msg_queue_entry_t entry;
+      char want[128];
+      unsigned i;
+      unsigned seen               = 0;
+
+      input_autoconfigure_disconnect(7, "Harness pad");
+      for (i = 0; i < 30; i++)
+         task_queue_check();
+      msg_queue_clear(queue);
+      input_autoconfigure_connect("Harness pad", NULL, NULL,
+            "test", 7, 0x045e, 0x028e);
+      input_autoconfigure_disconnect(7, "Harness pad");
+      for (i = 0; i < 30; i++)
+         task_queue_check();
+      snprintf(want, sizeof(want),
+            msg_hash_to_str(MSG_DEVICE_CONFIGURED_IN_PORT_NR),
+            "Harness pad", 8);
+      while (msg_queue_extract(queue, &entry))
+         if (strstr(entry.msg, want))
+            seen++;
+      CHECK(seen == 1,
+            "autoconfig: a connect a disconnect superseded did not show its \"configured\" toast");
+      if (started)
+      {
+         msg_queue_deinitialize(queue);
+         runloop_st->msg_queue_size = 0;
+      }
+   }
+
+   /* back to the pads the other lanes expect */
+   input_autoconfigure_connect("Harness pad", NULL, NULL,
+         "test", 7, 0x045e, 0x028e);
+   run_loop_frames(30);
+   CHECK(pad_connected(7),
+         "autoconfig: the lane did not leave the pads as it found them");
+
+   if (failures == had)
+      printf("[pass] autoconfig: a connect a disconnect superseded still"
+            " shows its \"configured\" toast\n");
+#else
+   printf("[skip] superseded-connect lane: need the test drivers\n");
 #endif
 }
 
@@ -737,6 +1088,11 @@ static void run_sited_frames(unsigned n)
    unsigned i;
    for (i = 0; i < n; i++)
    {
+      /* The stamp is in microseconds and these frames take well under
+       * one: start each on a new microsecond, so the poll's stamp moves
+       * every frame and not only when the clock happened to tick */
+      retro_time_t t = cpu_features_get_time_usec();
+      while (cpu_features_get_time_usec() == t) { }
       site_mark = poll_calls;
       runloop_iterate();
       site_take(SITE_AFTER_RUN);
@@ -804,9 +1160,8 @@ static void lane_input_poll_sites(const char *loaded_with)
       /* The stamp is the poll's: it moves where this mode polls, once
        * a frame, and nowhere else - also after the mode was switched
        * while running - and each new one lies inside the stretch it
-       * was taken in. (Two polls a frame apart can land on the same
-       * microsecond when frames are this short, so "once a frame" is
-       * held to within a few.) */
+       * was taken in. (Each frame starts on a new microsecond, and
+       * "once a frame" is still held only to within a few.) */
       {
          bool stamp_ok = (stamp_outside == 0)
             && stamp_moves[home[m]] <= site_runs
@@ -1049,6 +1404,31 @@ static void syn_get_buttons(unsigned pad, input_bits_t *state)
          BIT256_SET_PTR(state, i);
 }
 
+/* The pad lent to the snapshot bridge in place of its copy, as a
+ * driver whose state changes only in its poll lends it. */
+static unsigned long syn_calls_view;
+static input_pad_view_t syn_lent;
+
+static const input_pad_view_t *syn_view(unsigned pad)
+{
+   unsigned i;
+   syn_calls_view++;
+   memset(&syn_lent, 0, sizeof(syn_lent));
+   if (pad != syn_pad_index)
+      return &syn_lent;
+   for (i = 0; i < 32; i++)
+      if (syn_buttons & (1u << i))
+         BIT256_SET(syn_lent.buttons, i);
+   for (i = 0; i < 4; i++)
+      syn_lent.axes[i] = syn_axes[i];
+   syn_lent.hats = (uint16_t)(
+           ((syn_hat & HAT_UP_MASK)    ? 1 : 0)
+         | ((syn_hat & HAT_DOWN_MASK)  ? 2 : 0)
+         | ((syn_hat & HAT_LEFT_MASK)  ? 4 : 0)
+         | ((syn_hat & HAT_RIGHT_MASK) ? 8 : 0));
+   return &syn_lent;
+}
+
 /* The RetroPad mask from the binds, as every joypad driver builds it. */
 static int16_t syn_state(rarch_joypad_info_t *joypad_info,
       const uint16_t *joykeys, const uint32_t *joyaxes, unsigned port)
@@ -1200,6 +1580,7 @@ static void lane_core_view(void)
     * buttons and axes the lane sets frame by frame */
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -1228,16 +1609,20 @@ static void lane_core_view(void)
    run_loop_frames(5);
    trace(0, 0);
 
-   /* Everything twice: read from the driver, as shipped, and read
-    * through the snapshot bridge. The core must see the same. */
-   for (bridged = 0; bridged < 2; bridged++)
+   /* Everything three times: read from the driver, as shipped, read
+    * through the snapshot bridge's copy, and through the state the
+    * driver lends it. The core must see the same. */
+   for (bridged = 0; bridged < 3; bridged++)
    {
    unsigned long frames_run = 0;
 
+   input_driver_set_snapshot_bridge(false);
+   syn_joypad.view = (bridged == 2) ? syn_view : NULL;
    input_driver_set_snapshot_bridge(bridged != 0);
    run_loop_frames(5);
    syn_calls_state = 0;
    syn_calls_other = 0;
+   syn_calls_view  = 0;
 
    for (sc = 0; sc < VIEW_SCENARIOS; sc++)
    {
@@ -1309,7 +1694,8 @@ static void lane_core_view(void)
             "core view: input was not polled once a frame");
       if (input_st->turbo_btns.count != VIEW_FRAMES)
          fprintf(stderr, "       %s%s: %u polls in %u frames\n", golden[sc].name,
-               bridged ? ", through the snapshot bridge" : "",
+               bridged == 2 ? ", lent to the snapshot bridge"
+               : bridged ? ", through the snapshot bridge" : "",
                (unsigned)input_st->turbo_btns.count, (unsigned)VIEW_FRAMES);
 
       /* run-ahead by one frame runs the core twice an iterate; if it
@@ -1343,8 +1729,9 @@ static void lane_core_view(void)
          printf("[info] core view, %s: digest %08x over %u frames\n",
                golden[sc].name, (unsigned)digest, (unsigned)VIEW_FRAMES);
       if (bridged && digest != golden[sc].digest)
-         fprintf(stderr, "       %s, through the snapshot bridge: digest %08x\n",
-               golden[sc].name, (unsigned)digest);
+         fprintf(stderr, "       %s, %s: digest %08x\n", golden[sc].name,
+               bridged == 2 ? "lent to the snapshot bridge"
+               : "through the snapshot bridge", (unsigned)digest);
       if (differ)
          fprintf(stderr, "       %s: %u frame(s) differ between the two"
                " readings; frame %u read %04x button by button and %04x"
@@ -1376,9 +1763,21 @@ static void lane_core_view(void)
    /* Who read the driver. Through the bridge its state() is not called
     * at all, and what is called is the copy being taken. */
    printf("[info] core view, %s: %.1f calls into the driver a frame\n",
-         bridged ? "through the snapshot bridge" : "read from the driver",
-         frames_run ? (double)(syn_calls_state + syn_calls_other) / frames_run : 0.0);
-   if (bridged)
+         bridged == 2 ? "lent to the snapshot bridge"
+         : bridged ? "through the snapshot bridge" : "read from the driver",
+         frames_run ? (double)(syn_calls_state + syn_calls_other
+            + syn_calls_view) / frames_run : 0.0);
+   /* Lent, the pad is read where the driver keeps it: the driver is
+    * asked for it once a poll and for nothing else. */
+   if (bridged == 2)
+   {
+      CHECK(syn_calls_other == 0 && syn_calls_view > 0,
+            "core view: a lent pad was still read through the driver");
+      if (syn_calls_other)
+         fprintf(stderr, "       %lu reads through the driver, %lu views\n",
+               syn_calls_other, syn_calls_view);
+   }
+   if (bridged == 1)
    {
       /* Something reads every axis for a few frames, as the bind
        * screen does. Once it stops, the copy must go back to what the
@@ -1564,9 +1963,9 @@ static void lane_core_view(void)
    run_loop_frames(5);
    if (failures == had)
       printf("[pass] core view: button by button and as a mask agree, match"
-            " the recorded digests read from the driver and through the"
-            " snapshot bridge, play back from a recording, and are the same"
-            " under netplay\n");
+            " the recorded digests read from the driver, through the"
+            " snapshot bridge's copy and lent to it, play back from a"
+            " recording, and are the same under netplay\n");
 #else
    printf("[skip] core-view lane: need the test drivers and dlopen\n");
 #endif
@@ -1628,6 +2027,11 @@ static void kept_joy_destroy(void)
    kept_joy_destroy_real();
 }
 
+/* the joypad driver's own say: it is kept with the input driver only
+ * when both can stay */
+static bool kept_joy_answer = true;
+static bool kept_joy_survives(void) { return kept_joy_answer; }
+
 /* the joypad driver in use, with its destroy counted */
 static void kept_wrap_joypad(input_driver_state_t *input_st)
 {
@@ -1636,6 +2040,7 @@ static void kept_wrap_joypad(input_driver_state_t *input_st)
    kept_joy_wrap            = *input_st->primary_joypad;
    kept_joy_destroy_real    = kept_joy_wrap.destroy;
    kept_joy_wrap.destroy    = kept_joy_destroy;
+   kept_joy_wrap.survives_video = kept_joy_survives;
    input_st->primary_joypad = &kept_joy_wrap;
 }
 #endif
@@ -1713,6 +2118,7 @@ static void lane_socd(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -1842,6 +2248,7 @@ static void lane_remap_idle(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -1936,6 +2343,7 @@ static void lane_input_rotation(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -2089,6 +2497,7 @@ static void lane_triggers(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -2207,6 +2616,9 @@ static unsigned pressure_frame(uint32_t buttons, int a2, int a3,
  * slot 0, whose buttons are beside_buttons. */
 static uint32_t beside_buttons;
 static int beside_init_number = -2;
+static unsigned long beside_calls_read; /* button, get_buttons, axis */
+static unsigned long beside_calls_view;
+static input_pad_view_t beside_lent;
 
 /* a pad already there is found in init, as WinUSB's are */
 static void *beside_init(void)
@@ -2219,15 +2631,31 @@ static void beside_free(const void *data) { (void)data; }
 static bool beside_query(void *data, unsigned pad) { return pad < 16; }
 static int16_t beside_button(void *data, unsigned pad, uint16_t key)
 {
+   beside_calls_read++;
    return pad == 0 && key < 32 && ((beside_buttons >> key) & 1);
 }
 static void beside_get_buttons(void *data, unsigned pad, input_bits_t *state)
 {
+   beside_calls_read++;
    BIT256_CLEAR_ALL_PTR(state);
    if (pad == 0)
       BITS_COPY32_PTR(state, beside_buttons);
 }
-static int16_t beside_axis(void *data, unsigned pad, uint32_t axis) { return 0; }
+static int16_t beside_axis(void *data, unsigned pad, uint32_t axis)
+{
+   beside_calls_read++;
+   return 0;
+}
+/* lent, as WinUSB lends its pads */
+static const input_pad_view_t *beside_view(void *data, unsigned pad)
+{
+   beside_calls_view++;
+   if (pad != 0)
+      return NULL;
+   memset(&beside_lent, 0, sizeof(beside_lent));
+   BITS_COPY32_PTR(&beside_lent.buttons, beside_buttons);
+   return &beside_lent;
+}
 static int16_t beside_state(void *data, rarch_joypad_info_t *info,
       const uint16_t *joykeys, const uint32_t *joyaxes, unsigned port)
 {
@@ -2259,7 +2687,8 @@ static void lane_beside_source(void)
 #ifdef HAVE_HID
    input_driver_state_t *input_st     = input_state_get_ptr();
    settings_t *settings               = config_get_ptr();
-   const input_device_driver_t *real  = input_st->primary_joypad;
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   const input_device_driver_t *real  = joypad_real;
    struct retro_keybind *b_bind       = &input_autoconf_binds[15][RETRO_DEVICE_ID_JOYPAD_B];
    struct retro_keybind saved_b       = *b_bind;
    unsigned saved_index               = settings->uints.input_joypad_index[1];
@@ -2271,6 +2700,21 @@ static void lane_beside_source(void)
       printf("[skip] beside source: no joypad driver, or it is HID's own\n");
       return;
    }
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   /* the scripted pad's driver, which can lend, with nothing held */
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   syn_joypad.view          = NULL;
+   syn_hat                  = 0;
+   syn_buttons              = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+   input_st->primary_joypad = &syn_joypad;
+   real                     = &syn_joypad;
+#endif
    input_driver_beside_override(&beside_hid);
    run_loop_frames(1);
    CHECK(beside_init_number == 15,
@@ -2307,6 +2751,42 @@ static void lane_beside_source(void)
             RETRO_DEVICE_ID_JOYPAD_B),
          "beside source: the pad's release does not reach its port");
 
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   /* through the snapshot bridge, both lending: the source's pad is
+    * read where the source keeps it, and the driver's pads stay lent */
+   {
+      bool pressed, other;
+
+      input_driver_set_snapshot_bridge(false);
+      syn_joypad.view = syn_view;
+      beside_hid.view = beside_view;
+      input_driver_set_snapshot_bridge(true);
+      beside_buttons  = 1;
+      run_loop_frames(1);
+      beside_calls_read = beside_calls_view = 0;
+      syn_calls_view    = 0;
+      run_loop_frames(1);
+      pressed = input_driver_state_wrapper(1, RETRO_DEVICE_JOYPAD, 0,
+            RETRO_DEVICE_ID_JOYPAD_B) != 0;
+      other   = input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+            RETRO_DEVICE_ID_JOYPAD_B) != 0;
+      CHECK(pressed && !other,
+            "beside source: lent, the pad's press does not reach its port alone");
+      CHECK(beside_calls_view && !beside_calls_read,
+            "beside source: its lent pad was still read through it");
+      CHECK(syn_calls_view,
+            "beside source: the driver's pads are not lent beside it");
+      beside_buttons = 0;
+      run_loop_frames(1);
+      CHECK(!input_driver_state_wrapper(1, RETRO_DEVICE_JOYPAD, 0,
+               RETRO_DEVICE_ID_JOYPAD_B),
+            "beside source: lent, the pad's release does not reach its port");
+      input_driver_set_snapshot_bridge(false);
+      syn_joypad.view = NULL;
+      beside_hid.view = NULL;
+   }
+#endif
+
    /* gone: the driver is reached directly again */
    input_driver_hid_release(&beside_buttons, 0);
    run_loop_frames(1);
@@ -2329,10 +2809,13 @@ static void lane_beside_source(void)
    run_loop_frames(2);
    CHECK(input_st->primary_joypad == real,
          "beside source: stopping the source left the driver stood in for");
+   input_st->primary_joypad = joypad_real;
    if (failures == had)
       printf("[pass] beside source: a pad beside the joypad driver takes a"
             " pooled device number, its port reads it, the driver's ports"
-            " do not, and the driver is reached directly once it is gone\n");
+            " do not; lent through the snapshot bridge, with the driver's"
+            " pads lent beside it; the driver is reached directly once it"
+            " is gone\n");
 #else
    printf("[skip] beside source: no HID\n");
 #endif
@@ -2376,6 +2859,7 @@ static void lane_remap_pressure(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -2519,6 +3003,26 @@ static void np_send(int fd, const struct sockaddr_in *to,
    sendto(fd, (const char*)&m, sizeof(m), 0,
          (const struct sockaddr*)to, sizeof(*to));
 }
+
+/* The same message from a sender of the other byte order. */
+static uint32_t np_swap32(uint32_t x)
+{
+   return (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24);
+}
+
+static void np_send_swapped(int fd, const struct sockaddr_in *to,
+      int device, int index, int id, int state)
+{
+   struct remote_message m;
+   memset(&m, 0, sizeof(m));
+   m.device = (int)np_swap32((uint32_t)device);
+   m.index  = (int)np_swap32((uint32_t)index);
+   m.id     = (int)np_swap32((uint32_t)id);
+   m.state  = (uint16_t)((((unsigned)state & 0xff) << 8)
+            | (((unsigned)state >> 8) & 0xff));
+   sendto(fd, (const char*)&m, sizeof(m), 0,
+         (const struct sockaddr*)to, sizeof(*to));
+}
 #endif
 
 /* Network RetroPad: a controller sent over UDP by another RetroArch. */
@@ -2593,6 +3097,31 @@ static void lane_network_retropad(void)
    trace_last(&seen, axes);
    CHECK((seen & (A | B)) == B,
          "network pad: a release did not arrive, or a stray message let a control go");
+
+   /* negative ids and indices are not ours either: an analog index of
+    * -2 lands index*2+id on the first user's buttons, an id of -1 on
+    * another user's, and a joypad id of -1 is a negative shift */
+   {
+      input_remote_state_t before = input_st->remote_st_ptr;
+      np_send(fd, &to, RETRO_DEVICE_ANALOG, -2, 0, 0xffff);
+      np_send(fd, &to, RETRO_DEVICE_ANALOG, 0, -1, 0x7fff);
+      np_send(fd, &to, RETRO_DEVICE_JOYPAD, 0, -1, 1);
+      run_loop_frames(2);
+      trace_last(&seen, axes);
+      CHECK(!memcmp(&before, &input_st->remote_st_ptr, sizeof(before))
+            && (seen & (A | B)) == B && axes[0] == 12345,
+            "network pad: a negative id or index changed the pad's state");
+   }
+
+   /* a sender of the other byte order is heard as well */
+   np_send_swapped(fd, &to, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, 1);
+   np_send_swapped(fd, &to, RETRO_DEVICE_ANALOG, 0, RETRO_DEVICE_ID_ANALOG_X, 0x1234);
+   run_loop_frames(2);
+   trace_last(&seen, axes);
+   CHECK((seen & (A | B)) == (A | B) && axes[0] == 0x1234,
+         "network pad: a sender of the other byte order was not heard");
+   np_send_swapped(fd, &to, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, 0);
+   run_loop_frames(2);
 
    /* a burst longer than one poll takes (but not than the socket
     * holds): it ends up where it ended */
@@ -2678,6 +3207,8 @@ done:
    if (failures == had)
       printf("[pass] network pad: messages sent together arrive together;"
             " what is held stays held; a stray message changes nothing;"
+            " a negative id or index changes nothing;"
+            " a sender of the other byte order is heard;"
             " a burst ends where it ended; First Sender Only keeps to the"
             " first device; a button of it counts as a first press\n");
 #else
@@ -2831,10 +3362,10 @@ static bool combo_opens(unsigned pad, unsigned overlay)
    for (i = 0; i < 16; i++)
       if (pad & (1u << i))
          syn_buttons |= 1u << (input_autoconf_binds[0][i].joykey & 31);
-   BIT256_CLEAR_ALL(input_st->overlay_ptr->overlay_state.buttons);
+   BIT256_CLEAR_ALL(INPUT_OVERLAY_ST(input_st->overlay_ptr)->buttons);
    for (i = 0; i < 16; i++)
       if (overlay & (1u << i))
-         BIT256_SET(input_st->overlay_ptr->overlay_state.buttons, i);
+         BIT256_SET(INPUT_OVERLAY_ST(input_st->overlay_ptr)->buttons, i);
    /* a poll for the pad, then the system's input as the run loop
     * collects it, and the gate as the run loop applies it */
    input_driver_poll();
@@ -2866,6 +3397,7 @@ static void lane_menu_combo_gate(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -2902,12 +3434,12 @@ static void lane_menu_combo_gate(void)
       unsigned saved_combo = settings->uints.input_menu_toggle_gamepad_combo;
       settings->uints.input_menu_toggle_gamepad_combo = INPUT_COMBO_L3_R3;
       syn_buttons = 0;
-      BIT256_SET(ol.overlay_state.buttons, RETRO_DEVICE_ID_JOYPAD_L3);
-      BIT256_SET(ol.overlay_state.buttons, RETRO_DEVICE_ID_JOYPAD_R3);
+      BIT256_SET(INPUT_OVERLAY_ST(&ol)->buttons, RETRO_DEVICE_ID_JOYPAD_L3);
+      BIT256_SET(INPUT_OVERLAY_ST(&ol)->buttons, RETRO_DEVICE_ID_JOYPAD_R3);
       run_loop_frames(3);
       CHECK(!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE),
             "menu combination: the run loop opened the menu for two overlay buttons");
-      BIT256_CLEAR_ALL(ol.overlay_state.buttons);
+      BIT256_CLEAR_ALL(INPUT_OVERLAY_ST(&ol)->buttons);
       run_loop_frames(2);
       settings->uints.input_menu_toggle_gamepad_combo = saved_combo;
    }
@@ -3019,6 +3551,290 @@ static void hf_press(uint32_t first, uint32_t then)
    run_loop_frames(3);
 }
 
+/* "Hotkey Enable Tap Delay": Select shares the enabler's button. A tap
+ * reaches the core on release for as long as it was held, a hold once
+ * the delay passes, and a hotkey keeps it from the core. */
+static unsigned et_select(void)
+{
+   return input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+         RETRO_DEVICE_ID_JOYPAD_SELECT) ? 1 : 0;
+}
+
+static unsigned et_select_mask(void)
+{
+   return (input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0,
+         RETRO_DEVICE_ID_JOYPAD_MASK) >> RETRO_DEVICE_ID_JOYPAD_SELECT) & 1;
+}
+
+static void lane_enabler_tap(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   input_driver_state_t *input_st = input_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   struct retro_keybind saved_pause = input_config_binds[0][RARCH_PAUSE_TOGGLE];
+   struct retro_keybind saved_en    = input_config_binds[0][RARCH_ENABLE_HOTKEY];
+   struct retro_keybind saved_sel   = input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT];
+   struct retro_keybind saved_b     = input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B];
+   unsigned saved_delay             = settings->uints.input_hotkey_tap_delay;
+   const uint32_t pause_bit = 1u << 20, en_bit = 1u << 23, b_bit = 1u << 19;
+   unsigned had = failures, seen, i;
+   retro_time_t t0;
+   void *core;
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(pm_runs = (long (*)(void))dlsym(core, "harness_core_runs"))
+       || !joypad_real)
+   {
+      CHECK(false, "enabler tap: the harness core's entry point or the joypad driver");
+      return;
+   }
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   input_st->primary_joypad = &syn_joypad;
+   syn_hat                  = 0;
+   syn_buttons              = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+
+   input_config_binds[0][RARCH_PAUSE_TOGGLE].joykey            = 20;
+   input_config_binds[0][RARCH_ENABLE_HOTKEY].joykey           = 23;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT].joykey = 23;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B].joykey      = 19;
+   binds_written_by_a_lane();
+
+   /* off: nothing armed */
+   settings->uints.input_hotkey_tap_delay = 0;
+   syn_buttons = en_bit;
+   run_loop_frames(3);
+   CHECK(!input_st->enabler_tap_active, "enabler tap: armed with the setting off");
+   syn_buttons = 0;
+   run_loop_frames(3);
+
+   settings->uints.input_hotkey_tap_delay = 1000;
+
+   /* a one-frame tap: kept while down, two frames on release */
+   syn_buttons = en_bit;
+   run_loop_frames(1);
+   CHECK(!et_select() && !et_select_mask(), "enabler tap: the game saw the enabler while down");
+   syn_buttons = 0;
+   seen = 0;
+   for (i = 0; i < 5; i++)
+   {
+      run_loop_frames(1);
+      seen += et_select();
+   }
+   CHECK(seen == 2, "enabler tap: a one-frame tap was not two frames of Select on release");
+
+   /* a four-frame tap: four frames on release, by mask too */
+   syn_buttons = en_bit;
+   run_loop_frames(4);
+   CHECK(!et_select(), "enabler tap: the game saw a held enabler before the delay");
+   syn_buttons = 0;
+   seen = 0;
+   for (i = 0; i < 8; i++)
+   {
+      run_loop_frames(1);
+      seen += et_select_mask();
+   }
+   CHECK(seen == 4, "enabler tap: a four-frame tap was not four frames of Select");
+
+   /* used for a hotkey: the game never sees it */
+   CHECK(!hf_paused(), "enabler tap: paused before the hotkey");
+   syn_buttons = en_bit;
+   run_loop_frames(2);
+   syn_buttons = en_bit | pause_bit;
+   run_loop_frames(2);
+   seen = et_select();
+   syn_buttons = 0;
+   for (i = 0; i < 4; i++)
+   {
+      run_loop_frames(1);
+      seen += et_select();
+   }
+   CHECK(seen == 0, "enabler tap: the game saw the enabler used for a hotkey");
+   CHECK(hf_paused(), "enabler tap: the hotkey did not pause");
+   hf_press(en_bit, pause_bit);
+   CHECK(!hf_paused(), "enabler tap: the hotkey did not unpause");
+
+   /* held past the delay: the game's, with its other buttons; then a
+    * hotkey takes it back at once */
+   settings->uints.input_hotkey_tap_delay = 20;
+   syn_buttons = en_bit;
+   t0 = cpu_features_get_time_usec();
+   while (cpu_features_get_time_usec() - t0 < 30000)
+   {
+      run_loop_frames(1);
+      retro_sleep(2);
+   }
+   run_loop_frames(2);
+   CHECK(et_select(), "enabler tap: held past the delay, the game did not see it");
+   syn_buttons = en_bit | b_bit;
+   run_loop_frames(2);
+   CHECK(input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B),
+         "enabler tap: held past the delay, the game's other buttons were blocked");
+   syn_buttons = en_bit | pause_bit;
+   run_loop_frames(2);
+   CHECK(!et_select(), "enabler tap: a hotkey after the delay did not take it back");
+   syn_buttons = 0;
+   run_loop_frames(3);
+   CHECK(!et_select() && !input_st->enabler_tap_active,
+         "enabler tap: still armed after release");
+   if (hf_paused())
+      hf_press(en_bit, pause_bit);
+
+   settings->uints.input_hotkey_tap_delay = saved_delay;
+   input_config_binds[0][RARCH_PAUSE_TOGGLE]            = saved_pause;
+   input_config_binds[0][RARCH_ENABLE_HOTKEY]           = saved_en;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT] = saved_sel;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B]      = saved_b;
+   binds_written_by_a_lane();
+   syn_buttons              = 0;
+   input_st->primary_joypad = joypad_real;
+   run_loop_frames(3);
+   if (failures == had)
+      fprintf(stderr, "[pass] enabler-tap lane (tap on release for as long as held,"
+            " hold after the delay, never with a hotkey)\n");
+#endif
+}
+
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+/* A pad's poll comes after the hotkey pass, so a press reaches the core
+ * a frame before the pass sees it. Here the pad's poll takes the
+ * frame's buttons, as a driver's does. Under each poll mode, read by
+ * button and as a mask: a tap is kept from the core from its first
+ * frame and played on release, and a hold past the delay is the
+ * game's. */
+static uint32_t et_next;
+
+static void et_poll(void)
+{
+   syn_buttons = et_next;
+}
+
+/* the enabler held @held frames, then let go for six: the frames the
+ * core saw Select, as bits */
+static unsigned et_polled_run(void (*trace_last)(unsigned*, int*),
+      unsigned held)
+{
+   unsigned i;
+   unsigned frames = 0;
+   for (i = 0; i < held + 6; i++)
+   {
+      unsigned b;
+      int axes[4];
+      et_next = (i < held) ? (1u << 23) : 0;
+      run_loop_frames(1);
+      trace_last(&b, axes);
+      if (b & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT))
+         frames |= 1u << i;
+   }
+   return frames;
+}
+#endif
+
+static void lane_enabler_tap_polled(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   static const char *mode_name[3] = { "early", "normal", "late" };
+   input_driver_state_t *input_st = input_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   struct retro_keybind saved_en  = input_config_binds[0][RARCH_ENABLE_HOTKEY];
+   struct retro_keybind saved_sel = input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT];
+   unsigned saved_delay           = settings->uints.input_hotkey_tap_delay;
+   void (*trace)(int, int);
+   void (*trace_last)(unsigned*, int*);
+   unsigned had = failures;
+   unsigned m, r;
+   void *core;
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(trace = (void (*)(int, int))dlsym(core, "harness_core_trace"))
+       || !(trace_last = (void (*)(unsigned*, int*))dlsym(core, "harness_core_trace_last"))
+       || !joypad_real)
+   {
+      CHECK(false, "enabler tap, polled: the harness core's trace entry points or the joypad driver");
+      return;
+   }
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   syn_joypad.poll          = et_poll;
+   input_st->primary_joypad = &syn_joypad;
+   syn_hat                  = 0;
+   syn_buttons              = 0;
+   et_next                  = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+
+   input_config_binds[0][RARCH_ENABLE_HOTKEY].joykey           = 23;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT].joykey = 23;
+   binds_written_by_a_lane();
+
+   for (m = POLL_TYPE_EARLY; m <= POLL_TYPE_LATE; m++)
+      for (r = 1; r <= 2; r++)
+      {
+         unsigned frames, n, b;
+         unsigned first, held;
+         int axes[4];
+         retro_time_t t0;
+
+         core_set_poll_type(m);
+         trace((int)r, 0);
+         settings->uints.input_hotkey_tap_delay = 1000;
+         run_loop_frames(3);
+         frames = et_polled_run(trace_last, 4);
+         for (n = 0, b = frames >> 4; b; b &= b - 1)
+            n++;
+         printf("[info] enabler tap, %s polling, read %s: Select on frames 0x%03x\n",
+               mode_name[m], r == 1 ? "by button" : "as a mask", frames);
+         CHECK(!(frames & 0xf),
+               "enabler tap, polled: the core saw a held enabler");
+         CHECK(n == 4,
+               "enabler tap, polled: a four-frame tap was not four frames of Select");
+
+         settings->uints.input_hotkey_tap_delay = 20;
+         et_next = 1u << 23;
+         run_loop_frames(1);
+         trace_last(&first, axes);
+         t0 = cpu_features_get_time_usec();
+         while (cpu_features_get_time_usec() - t0 < 30000)
+         {
+            run_loop_frames(1);
+            retro_sleep(2);
+         }
+         run_loop_frames(2);
+         trace_last(&held, axes);
+         et_next = 0;
+         run_loop_frames(4);
+         CHECK(!(first & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT)),
+               "enabler tap, polled: the core saw a hold's first frame");
+         CHECK(held & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT),
+               "enabler tap, polled: held past the delay, the core did not see it");
+      }
+
+   trace(0, 0);
+   core_set_poll_type(POLL_TYPE_LATE);
+   settings->uints.input_hotkey_tap_delay = saved_delay;
+   input_config_binds[0][RARCH_ENABLE_HOTKEY]           = saved_en;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_SELECT] = saved_sel;
+   binds_written_by_a_lane();
+   syn_buttons              = 0;
+   et_next                  = 0;
+   input_st->primary_joypad = joypad_real;
+   run_loop_frames(3);
+   if (failures == had)
+      fprintf(stderr, "[pass] enabler-tap polled lane (kept from its first"
+            " frame under early, normal and late polling)\n");
+#endif
+}
+
 static void lane_hotkey_facts(void)
 {
 #if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
@@ -3043,6 +3859,7 @@ static void lane_hotkey_facts(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -3295,6 +4112,7 @@ static void lane_gun_buttons_kept_mice(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -3463,6 +4281,7 @@ static void lane_menu_pause(void)
    }
 
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -3481,6 +4300,8 @@ static void lane_menu_pause(void)
    saved_input              = input_st->current_driver;
    pm_input                 = *saved_input;
    pm_input.input_state     = pm_input_state;
+   /* its keys are answered by input_state */
+   pm_input.keys_down       = NULL;
    pm_return_down           = false;
    input_st->current_driver = &pm_input;
    /* the pause hotkey on a button of its own */
@@ -3921,6 +4742,7 @@ static void lane_dpad_sticks_once(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -4066,6 +4888,7 @@ static void lane_deadzone_numbers(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -4274,6 +5097,7 @@ static void lane_sticks_read_once(void)
    }
    /* the stand-in pad, with the sticks on its axes 0-3 */
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -4369,6 +5193,97 @@ static void lane_sticks_read_once(void)
 #endif
 }
 
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+/* Whether the menu's input has @bit with the right stick as held and
+ * the menu list's first entry typed @type. */
+static bool menu_stick_bit(unsigned type, unsigned bit)
+{
+   input_bits_t bits;
+   input_driver_state_t *input_st = input_state_get_ptr();
+   struct menu_state *menu_st     = menu_state_get_ptr();
+   file_list_t *list              = menu_st->entries.list
+      ? menu_st->entries.list->selection_buf[0] : NULL;
+   unsigned had;
+   if (!list || !list->size)
+      return false;
+   had                = list->list[0].type;
+   list->list[0].type = type;
+   input_driver_poll();
+   BIT256_CLEAR_ALL(bits);
+   input_driver_collect_system_input(input_st, config_get_ptr(), &bits);
+   list->list[0].type = had;
+   return BIT256_GET(bits, bit) != 0;
+}
+#endif
+
+/* In a playlist the menu's right stick cycles thumbnails; elsewhere it
+ * is the D-pad. */
+static void lane_menu_playlist_stick(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+   settings_t *settings           = config_get_ptr();
+   input_driver_state_t *input_st = input_state_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   struct retro_keybind saved_auto[8];
+   bool saved_right     = settings->bools.menu_disable_right_analog;
+   unsigned had         = failures;
+   unsigned i;
+
+   if (!joypad_real)
+   {
+      CHECK(false, "menu playlist stick: no joypad driver");
+      return;
+   }
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   input_st->primary_joypad = &syn_joypad;
+   syn_hat     = 0;
+   syn_buttons = 0;
+   memcpy(saved_auto, &input_autoconf_binds[0][RARCH_ANALOG_LEFT_X_PLUS],
+         sizeof(saved_auto));
+   for (i = 0; i < 4; i++)
+   {
+      input_autoconf_binds[0][RARCH_ANALOG_LEFT_X_PLUS + 2 * i].joyaxis     = AXIS_POS(i);
+      input_autoconf_binds[0][RARCH_ANALOG_LEFT_X_PLUS + 2 * i + 1].joyaxis = AXIS_NEG(i);
+   }
+   input_config_binds_changed();
+   settings->bools.menu_disable_right_analog = false;
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_loop_frames(2);
+   CHECK(menu_is_up(), "menu playlist stick: the menu did not open");
+
+   memset(syn_axes, 0, sizeof(syn_axes));
+   syn_axes[2] = 30000;
+   CHECK(menu_stick_bit(FILE_TYPE_RPL_ENTRY, RARCH_ANALOG_RIGHT_X_PLUS)
+         && !menu_stick_bit(FILE_TYPE_RPL_ENTRY, RETRO_DEVICE_ID_JOYPAD_RIGHT),
+         "menu playlist stick: in a playlist the right stick was not its own bind");
+   CHECK(menu_stick_bit(FILE_TYPE_NONE, RETRO_DEVICE_ID_JOYPAD_RIGHT)
+         && !menu_stick_bit(FILE_TYPE_NONE, RARCH_ANALOG_RIGHT_X_PLUS),
+         "menu playlist stick: outside a playlist the right stick was not the D-pad");
+
+   memset(syn_axes, 0, sizeof(syn_axes));
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   memcpy(&input_autoconf_binds[0][RARCH_ANALOG_LEFT_X_PLUS], saved_auto,
+         sizeof(saved_auto));
+   input_config_binds_changed();
+   settings->bools.menu_disable_right_analog = saved_right;
+   input_st->primary_joypad = joypad_real;
+   run_loop_frames(3);
+
+   if (failures == had)
+      printf("[pass] menu playlist stick: in a playlist the right stick cycles"
+            " thumbnails, elsewhere it is the D-pad\n");
+#else
+   printf("[skip] menu playlist stick: needs the test drivers and the menu\n");
+#endif
+}
+
 #if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
 /* one frame with the stand-in pad's buttons @down: what the core saw */
 static unsigned map_frame(uint32_t down, void (*trace_last)(unsigned*, int*))
@@ -4432,6 +5347,7 @@ static void lane_mapping_changes(void)
 
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -4641,6 +5557,7 @@ static void lane_quit_combo(void)
 
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -4949,6 +5866,7 @@ static void lane_stick_sources(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -5092,6 +6010,7 @@ static void lane_mask_and_buttons(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -5900,6 +6819,7 @@ static void lane_bind_settings(void)
    if (joypad_real)
    {
       syn_joypad               = *joypad_real;
+      syn_joypad.view          = NULL; /* its reads are the harness's */
       syn_joypad.button        = syn_button;
       syn_joypad.axis          = syn_axis;
       syn_joypad.state         = syn_state;
@@ -5946,6 +6866,298 @@ static void lane_bind_settings(void)
       printf("[pass] bind settings: a bind's setting shows the bind as it is,"
             " clears that bind and no other user's, and a captured button"
             " lands in it\n");
+#endif
+}
+
+/* Bind All for a user whose Device Index is not their own number: user
+ * 1 on slot 3. Every button lands in user 1's binds, user 3's are left
+ * alone, and a key user 3 has bound keeps its mapping bit. */
+static void lane_bind_all_device_index(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+   enum { ORDER = ARRAY_SIZE(input_config_bind_order) };
+   struct retro_keybind saved1[ORDER], saved3[ORDER];
+   unsigned k;
+   bool landed                    = true;
+   bool kept                      = true;
+   unsigned had                   = failures;
+   settings_t *settings           = config_get_ptr();
+   input_driver_state_t *input_st = input_state_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   rarch_setting_t *b1            = menu_setting_find("p1_b");
+   unsigned saved_index           = settings->uints.input_joypad_index[0];
+   unsigned saved_pad             = syn_pad_index;
+   retro_bits_512_t saved_bits    = input_st->keyboard_mapping_bits;
+
+   if (!b1 || !joypad_real)
+   {
+      CHECK(false, "bind all: no setting or joypad driver to bind with");
+      return;
+   }
+   for (k = 0; k < ORDER; k++)
+   {
+      saved1[k] = input_config_binds[0][input_config_bind_order[k]];
+      saved3[k] = input_config_binds[2][input_config_bind_order[k]];
+   }
+   RETRO_KEYBIND_SET_KEY(&input_config_binds[2][input_config_bind_order[0]],
+         RETROK_F13);
+   BIT512_SET(input_st->keyboard_mapping_bits, RETROK_F13);
+
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   input_st->primary_joypad = &syn_joypad;
+   settings->uints.input_joypad_index[0] = 2;
+   input_driver_deadzones_refresh();
+   syn_pad_index            = 2;
+   syn_buttons              = 0;
+   syn_hat                  = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_loop_frames(3);
+
+   if (menu_input_key_bind_set_mode(MENU_INPUT_BINDS_CTL_BIND_ALL, b1))
+   {
+      run_loop_frames(8);
+      for (k = 0; k < ORDER; k++)
+      {
+         unsigned i;
+         unsigned id = input_config_bind_order[k];
+         syn_buttons = 1u << k;
+         for (i = 0; i < 30 && input_config_binds[0][id].joykey != k; i++)
+            run_loop_frames(1);
+         syn_buttons = 0;
+         run_loop_frames(8);
+         if (input_config_binds[0][id].joykey != k)
+            landed = false;
+         if (input_config_binds[2][id].joykey != saved3[k].joykey)
+            kept = false;
+      }
+      CHECK(landed, "bind all: with user 1 on slot 3, a button did not land"
+            " in user 1's binds");
+      CHECK(kept, "bind all: with user 1 on slot 3, user 3's binds were"
+            " written");
+      CHECK(BIT512_GET(input_st->keyboard_mapping_bits, RETROK_F13),
+            "bind all: with user 1 on slot 3, the key bound to user 3's Up"
+            " lost its mapping bit");
+   }
+   else
+      CHECK(false, "bind all: a capture could not be started");
+   run_loop_frames(5);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_loop_frames(3);
+
+   settings->uints.input_joypad_index[0] = saved_index;
+   input_driver_deadzones_refresh();
+   syn_pad_index            = saved_pad;
+   input_st->primary_joypad = joypad_real;
+   for (k = 0; k < ORDER; k++)
+   {
+      input_config_binds[0][input_config_bind_order[k]] = saved1[k];
+      input_config_binds[2][input_config_bind_order[k]] = saved3[k];
+   }
+   input_st->keyboard_mapping_bits = saved_bits;
+   binds_written_by_a_lane();
+   run_loop_frames(2);
+
+   if (failures == had)
+      printf("[pass] bind all: with user 1 on slot 3, every button lands in"
+            " user 1's binds, user 3's are left alone and keep their key's"
+            " mapping bit\n");
+#else
+   printf("[skip] bind all: needs the test drivers and the menu\n");
+#endif
+}
+
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+/* a mouse per user: the button held on user 1's mouse and on user 3's,
+ * 0 for none */
+static unsigned bm_held[2];
+
+/* How the stand-in driver has its mice. Every shipping driver publishes
+ * them at its poll and says nothing about a mouse from its input_state;
+ * BM_ANSWERS is the shape they had before, and Android's. */
+enum bm_how
+{
+   BM_ANSWERS = 0,
+   BM_PUBLISHES_BY_PORT,        /* a mouse a port: X11, Wayland, SDL */
+   BM_PUBLISHES_BY_MOUSE_INDEX  /* raw input's: user 1 on Mouse Index 1 */
+};
+static enum bm_how bm_how_now;
+static void (*bm_real_poll)(void *data);
+
+static uint16_t bm_buttons(unsigned held)
+{
+   switch (held)
+   {
+      case RETRO_DEVICE_ID_MOUSE_LEFT:  return INPUT_POINTER_LEFT;
+      case RETRO_DEVICE_ID_MOUSE_RIGHT: return INPUT_POINTER_RIGHT;
+      default:                          break;
+   }
+   return 0;
+}
+
+static void bm_poll(void *data)
+{
+   input_pointer_frame_t f[3];
+   bool by_index = bm_how_now == BM_PUBLISHES_BY_MOUSE_INDEX;
+   if (bm_real_poll)
+      bm_real_poll(data);
+   memset(f, 0, sizeof(f));
+   f[by_index ? 1 : 0].buttons = bm_buttons(bm_held[0]);
+   f[2].buttons                = bm_buttons(bm_held[1]);
+   input_driver_publish_pointers(f, 3,
+         by_index ? INPUT_POINTERS_BY_MOUSE_INDEX : 0);
+}
+
+static int16_t bm_input_state(void *data,
+      const input_device_driver_t *joypad,
+      rarch_joypad_info_t *joypad_info,
+      const retro_keybind_set *binds,
+      unsigned port, unsigned device, unsigned idx, unsigned id)
+{
+   unsigned held = 0;
+   (void)data; (void)joypad; (void)joypad_info; (void)binds; (void)idx;
+   if (   (device & RETRO_DEVICE_MASK) != RETRO_DEVICE_MOUSE
+       || bm_how_now != BM_ANSWERS)
+      return 0;
+   if (port == 0)
+      held = bm_held[0];
+   else if (port == 2)
+      held = bm_held[1];
+   return (held && id == held) ? 1 : 0;
+}
+#endif
+
+/* A mouse bind for user 1 on slot 3 is heard from user 1's mouse: a
+ * click on user 3's is not taken for user 1's B, and one on user 1's
+ * is - whether the driver answers for its mice or publishes them. */
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+static void bind_mouse_device_index_run(enum bm_how how, const char *shape)
+{
+   static input_driver_t bm_input;
+   unsigned i;
+   unsigned had                   = failures;
+   settings_t *settings           = config_get_ptr();
+   input_driver_state_t *input_st = input_state_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   input_driver_t *saved_input    = input_st->current_driver;
+   rarch_setting_t *b1            = menu_setting_find("p1_b");
+   struct retro_keybind saved1    = input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B];
+   unsigned saved_index           = settings->uints.input_joypad_index[0];
+   unsigned saved_pad             = syn_pad_index;
+   unsigned saved_mouse           = settings->uints.input_mouse_index[0];
+
+   if (!b1 || !joypad_real || !saved_input)
+   {
+      CHECK(false, "bind mouse: no setting, joypad or input driver to bind with");
+      return;
+   }
+
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   input_st->primary_joypad = &syn_joypad;
+   bm_input                 = *saved_input;
+   bm_input.input_state     = bm_input_state;
+   bm_how_now               = how;
+   if (how != BM_ANSWERS)
+   {
+      bm_real_poll          = saved_input->poll;
+      bm_input.poll         = bm_poll;
+   }
+   if (how == BM_PUBLISHES_BY_MOUSE_INDEX)
+      settings->uints.input_mouse_index[0] = 1;
+   bm_held[0]               = 0;
+   bm_held[1]               = 0;
+   input_st->current_driver = &bm_input;
+   settings->uints.input_joypad_index[0] = 2;
+   input_driver_deadzones_refresh();
+   syn_pad_index            = 2;
+   syn_buttons              = 0;
+   syn_hat                  = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_loop_frames(3);
+
+   if (menu_input_key_bind_set_mode(MENU_INPUT_BINDS_CTL_BIND_SINGLE, b1))
+   {
+      run_loop_frames(8);
+      bm_held[1] = RETRO_DEVICE_ID_MOUSE_RIGHT;
+      run_loop_frames(10);
+      bm_held[1] = 0;
+      run_loop_frames(8);
+      CHECK(RETRO_KEYBIND_MBUTTON(&input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B])
+               != RETRO_DEVICE_ID_MOUSE_RIGHT,
+            "bind mouse: with user 1 on slot 3, a click on user 3's mouse was"
+            " taken for user 1's B");
+      bm_held[0] = RETRO_DEVICE_ID_MOUSE_LEFT;
+      for (i = 0; i < 30
+            && RETRO_KEYBIND_MBUTTON(&input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B])
+               != RETRO_DEVICE_ID_MOUSE_LEFT; i++)
+         run_loop_frames(1);
+      bm_held[0] = 0;
+      run_loop_frames(8);
+      CHECK(RETRO_KEYBIND_MBUTTON(&input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B])
+               == RETRO_DEVICE_ID_MOUSE_LEFT,
+            "bind mouse: with user 1 on slot 3, a click on user 1's mouse was"
+            " not heard for user 1's B");
+      /* a capture still waiting is ended from the pad */
+      if (menu_state_get_ptr()->flags & MENU_ST_FLAG_IS_BINDING)
+      {
+         syn_buttons = 1u << 9;
+         run_loop_frames(10);
+         syn_buttons = 0;
+         run_loop_frames(8);
+      }
+   }
+   else
+      CHECK(false, "bind mouse: a capture could not be started");
+   run_loop_frames(5);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_loop_frames(3);
+
+   input_st->current_driver = saved_input;
+   input_st->primary_joypad = joypad_real;
+   settings->uints.input_joypad_index[0] = saved_index;
+   settings->uints.input_mouse_index[0]  = saved_mouse;
+   input_driver_deadzones_refresh();
+   syn_pad_index            = saved_pad;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B] = saved1;
+   binds_written_by_a_lane();
+   if (how != BM_ANSWERS)
+   {
+      input_pointer_frame_t none;
+      memset(&none, 0, sizeof(none));
+      input_driver_publish_pointers(&none, 0, 0);
+   }
+   run_loop_frames(2);
+
+   if (failures == had)
+      printf("[pass] bind mouse (%s): with user 1 on slot 3, a click on"
+            " user 1's mouse is bound and one on user 3's is not\n", shape);
+}
+#endif
+
+static void lane_bind_mouse_device_index(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32) && defined(HAVE_MENU)
+   bind_mouse_device_index_run(BM_ANSWERS, "driver answers");
+   bind_mouse_device_index_run(BM_PUBLISHES_BY_PORT, "published by port");
+   bind_mouse_device_index_run(BM_PUBLISHES_BY_MOUSE_INDEX,
+         "published by Mouse Index");
+#else
+   printf("[skip] bind mouse: needs the test drivers and the menu\n");
 #endif
 }
 
@@ -6121,6 +7333,7 @@ static void lane_entries(void)
 
    /* the controller: start, select and L3 on its buttons 20 to 22 */
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -6422,6 +7635,7 @@ static void lane_macros(void)
          "macros: cleared, the first is not read again");
 
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -6648,6 +7862,7 @@ static void lane_macro_modes(void)
    input_entries_clear();
    CHECK(input_macro_add(1, "a 3, a+b 2, - 2, b 4"), "macro modes: the macro is not read");
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -6802,14 +8017,17 @@ static void lane_macro_modes(void)
    netplay_driver_ctl(RARCH_NETPLAY_CTL_ENABLE_SERVER, NULL);
    if (netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL))
    {
-      CHECK(!input_macro_start(1, 0) && !input_macro_playing(0),
-            "macro modes: a macro was started with netplay on");
+      run_loop_frames(10);
+      CHECK(input_macro_start(1, 0), "macro modes: with netplay on a macro does not start");
+      MM_PLAY(FRAMES);
+      mm_runs(seen, FRAMES, got, sizeof(got));
+      snprintf(why, sizeof(why), "macro modes: hosting netplay the core was given \"%s\", not \"" MM_SAID "\"", got);
+      CHECK(!strcmp(got, MM_SAID), why);
    }
    else
       printf("[skip] macro modes, netplay: could not be turned on here\n");
    netplay_driver_ctl(RARCH_NETPLAY_CTL_DISABLE, NULL);
-   CHECK(input_macro_start(1, 0), "macro modes: with netplay off again a macro does not start");
-   MM_PLAY(FRAMES);
+   run_loop_frames(10);
    }
 #endif
 #undef MM_PLAY
@@ -6826,8 +8044,7 @@ static void lane_macro_modes(void)
    if (failures == had)
       printf("[pass] macro modes: the core is given a macro as it is written when"
             " frames are stepped while paused, under run-ahead, while a replay is"
-            " recorded and when it is played back; with netplay on one is not"
-            " started\n");
+            " recorded and when it is played back, and hosting netplay\n");
 #endif
 }
 
@@ -7245,6 +8462,7 @@ static void lane_entry_capture(void)
    saved[2] = *input_autoconf_bind(0, RIGHT);
    saved[3] = *input_autoconf_bind(0, DOWN);
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -7441,6 +8659,7 @@ static void lane_entry_target_pick(void)
    saved[2] = *input_autoconf_bind(0, A);
    saved[3] = *input_autoconf_bind(0, B);
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -7742,6 +8961,7 @@ static void lane_aim_stick(void)
       return;
    }
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -7809,6 +9029,249 @@ static void lane_aim_stick(void)
             " point, and is still read as a stick\n");
 #else
    printf("[skip] aim stick: needs the test drivers\n");
+#endif
+}
+
+/* "Controller Touchpad": a pad's fingers, as its view lends them, are
+ * the port's touchscreen or mouse. */
+static input_pad_view_t touch_lent;
+
+static const input_pad_view_t *touch_view(unsigned pad)
+{
+   static input_pad_view_t none;
+   return pad == syn_pad_index ? &touch_lent : &none;
+}
+
+static void touch_finger(unsigned f, bool down, int x, int y)
+{
+   touch_lent.touch[f] = ((uint32_t)x & 0xffff) | ((uint32_t)y << 16);
+   if (down)
+      touch_lent.touch_down |= (uint8_t)(1u << f);
+   else
+      touch_lent.touch_down &= (uint8_t)~(1u << f);
+}
+
+/* a driver that copies its pads hands over the touchpad alone */
+static unsigned touch_gets;
+
+static bool touch_get(unsigned pad, input_pad_view_t *view)
+{
+   touch_gets++;
+   if (pad != syn_pad_index || !touch_lent.touchpad)
+      return false;
+   memcpy(view->touch, touch_lent.touch, sizeof(view->touch));
+   view->touch_down = touch_lent.touch_down;
+   return true;
+}
+
+static void lane_touchpad(void)
+{
+#if defined(HAVE_TEST_DRIVERS) && !defined(_WIN32)
+   input_driver_state_t *input_st = input_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   const input_device_driver_t *joypad_real = input_st->primary_joypad;
+   unsigned had = failures;
+   int px0, py0, pd0, px1, py1, pd1, pc, mx, my, ml, mr;
+   int tx0, ty0, td0, td1, tc, t16;
+#define TOUCHPAD_READ() do { \
+      run_loop_frames(1); \
+      tx0 = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 0, RETRO_DEVICE_ID_POINTER_X); \
+      ty0 = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 0, RETRO_DEVICE_ID_POINTER_Y); \
+      td0 = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 0, RETRO_DEVICE_ID_POINTER_PRESSED); \
+      td1 = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 1, RETRO_DEVICE_ID_POINTER_PRESSED); \
+      tc  = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 0, RETRO_DEVICE_ID_POINTER_COUNT); \
+      t16 = input_driver_state_wrapper(0, RETRO_DEVICE_TOUCHPAD, 16, RETRO_DEVICE_ID_POINTER_PRESSED); \
+   } while (0)
+#define TOUCH_READ() do { \
+      run_loop_frames(1); \
+      px0 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X); \
+      py0 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y); \
+      pd0 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED); \
+      px1 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_X); \
+      py1 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_Y); \
+      pd1 = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_PRESSED); \
+      pc  = input_driver_state_wrapper(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_COUNT); \
+      mx  = input_driver_state_wrapper(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X); \
+      my  = input_driver_state_wrapper(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y); \
+      ml  = input_driver_state_wrapper(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT); \
+      mr  = input_driver_state_wrapper(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_RIGHT); \
+   } while (0)
+
+   if (!joypad_real)
+   {
+      CHECK(false, "touchpad: no joypad driver");
+      return;
+   }
+   syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
+   syn_joypad.button        = syn_button;
+   syn_joypad.axis          = syn_axis;
+   syn_joypad.state         = syn_state;
+   syn_joypad.get_buttons   = syn_get_buttons;
+   syn_joypad.view          = touch_view;
+   input_st->primary_joypad = &syn_joypad;
+   syn_buttons = 0;
+   syn_hat     = 0;
+   memset(syn_axes, 0, sizeof(syn_axes));
+   memset(&touch_lent, 0, sizeof(touch_lent));
+   touch_lent.touchpad = true;
+   fast_forward(true);
+
+   /* the default: a touchscreen. One finger, then a second. */
+   settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_POINTER;
+   touch_finger(1, true, 12000, -20000);
+   TOUCH_READ();
+   CHECK(px0 == 12000 && py0 == -20000 && pd0 && pc == 1 && !pd1,
+         "touchpad: one finger is not one touch where it is");
+   touch_finger(0, true, -3000, 4000);
+   TOUCH_READ();
+   CHECK(px0 == -3000 && py0 == 4000 && pd0 && px1 == 12000 && py1 == -20000
+         && pd1 && pc == 2,
+         "touchpad: two fingers are not two touches, in the pad's order");
+   CHECK(!mx && !my && !ml && !mr, "touchpad: a touchscreen moved the mouse");
+   /* no finger: the screen's own touches, of which there are none */
+   touch_lent.touch_down = 0;
+   TOUCH_READ();
+   CHECK(!pd0 && !pc, "touchpad: no finger on the pad was a touch");
+   /* a pad without one is read as before */
+   touch_lent.touchpad = false;
+   touch_finger(0, true, 5000, 5000);
+   TOUCH_READ();
+   CHECK(!pd0 && px0 != 5000, "touchpad: a pad without a touchpad touched");
+   touch_lent.touchpad = true;
+   /* off */
+   settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_OFF;
+   TOUCH_READ();
+   CHECK(!pd0 && px0 != 5000, "touchpad: off, the pad still touched");
+
+   /* a mouse: moves once a poll, from where the finger landed */
+   settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_MOUSE;
+   touch_lent.touch_down = 0;
+   TOUCH_READ();
+   touch_finger(0, true, 1000, 1000);
+   TOUCH_READ();
+   CHECK(!mx && !my, "touchpad: a finger put down moved the mouse");
+   CHECK(!pd0, "touchpad: a mouse was a touch");
+   touch_finger(0, true, 1000 + 3200, 1000 - 640);
+   TOUCH_READ();
+   if (mx != 100 || my != -20)
+      printf("[info] touchpad: the mouse moved %d %d\n", mx, my);
+   CHECK(mx == 100 && my == -20, "touchpad: the mouse did not move as the finger did");
+   /* asked again in the same poll: the same move, not twice */
+   CHECK(input_driver_state_wrapper(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X) == 100,
+         "touchpad: a second ask in a poll moved the mouse again");
+   TOUCH_READ();
+   CHECK(!mx && !my, "touchpad: a still finger moved the mouse");
+   /* a move too small for a count is kept until it is one */
+   touch_finger(0, true, 4200 + 20, 360);
+   TOUCH_READ();
+   touch_finger(0, true, 4200 + 40, 360);
+   TOUCH_READ();
+   CHECK(mx == 1, "touchpad: small moves were lost, not added up");
+   CHECK(!ml && !mr, "touchpad: the mouse clicked without the pad pressed");
+   touch_lent.touch_down |= INPUT_PAD_TOUCH_PRESS;
+   TOUCH_READ();
+   CHECK(ml && !mr, "touchpad: pressing the pad with one finger is not a left click");
+   touch_finger(1, true, 0, 0);
+   TOUCH_READ();
+   CHECK(mr && !ml, "touchpad: pressing it with two fingers is not a right click");
+
+   /* RETRO_DEVICE_TOUCHPAD: the core's own, and then only its own */
+   settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_POINTER;
+   touch_lent.touch_down = 0;
+   touch_finger(1, true, 7000, -8000);
+   CHECK(input_driver_get_capabilities() & (1 << RETRO_DEVICE_TOUCHPAD),
+         "touchpad device: not among the capabilities");
+   TOUCH_READ();
+   CHECK(pd0 && px0 == 7000, "touchpad device: the pointer was not the pad before");
+   TOUCHPAD_READ();
+   CHECK(tx0 == 7000 && ty0 == -8000 && td0 && !td1 && tc == 1 && !t16,
+         "touchpad device: one finger is not the first one down, where it is");
+   TOUCH_READ();
+   CHECK(!pd0 && px0 != 7000,
+         "touchpad device: read by the core, it was still the pointer too");
+   touch_finger(0, true, -100, 200);
+   TOUCHPAD_READ();
+   CHECK(tx0 == -100 && ty0 == 200 && td0 && td1 && tc == 2,
+         "touchpad device: two fingers are not two, in the pad's order");
+   /* a driver that copies its pads */
+   syn_joypad.view         = NULL;
+   syn_joypad.get_touchpad = touch_get;
+   touch_gets              = 0;
+   TOUCHPAD_READ();
+   CHECK(tx0 == -100 && td1 && tc == 2,
+         "touchpad device: a driver's copied touchpad is not read");
+   CHECK(touch_gets == 1, "touchpad device: copied more than once a poll");
+   touch_lent.touchpad = false;
+   TOUCHPAD_READ();
+   CHECK(!td0 && !tc && !tx0, "touchpad device: a pad without one answered");
+   touch_lent.touchpad          = true;
+   syn_joypad.view              = touch_view;
+   syn_joypad.get_touchpad      = NULL;
+   input_st->touchpad_requested[0] = false;
+
+   /* "Halves as Buttons": a click on each half is a RetroPad button of
+    * its own, both with a finger on each; nothing without the click */
+   {
+      bool remap_was = settings->bools.input_remap_binds_enable;
+#define HALF_READ(id) input_driver_state_wrapper(0, RETRO_DEVICE_JOYPAD, 0, (id))
+      settings->bools.input_remap_binds_enable = true;
+      settings->uints.input_touchpad[0]        = INPUT_TOUCHPAD_HALVES;
+      settings->uints.input_touchpad_left[0]   = RETRO_DEVICE_ID_JOYPAD_SELECT;
+      settings->uints.input_touchpad_right[0]  = RETRO_DEVICE_ID_JOYPAD_START;
+      input_config_binds_changed();
+      touch_lent.touch_down = 0;
+      touch_finger(0, true, -9000, 0);
+      run_loop_frames(1);
+      CHECK(!HALF_READ(RETRO_DEVICE_ID_JOYPAD_SELECT) && !HALF_READ(RETRO_DEVICE_ID_JOYPAD_START),
+            "touchpad halves: a finger on the pad, not pressed in, pressed a button");
+      touch_lent.touch_down |= INPUT_PAD_TOUCH_PRESS;
+      run_loop_frames(1);
+      CHECK(HALF_READ(RETRO_DEVICE_ID_JOYPAD_SELECT) && !HALF_READ(RETRO_DEVICE_ID_JOYPAD_START),
+            "touchpad halves: the left half pressed in is not the left half's button alone");
+      touch_finger(0, true, 9000, 0);
+      run_loop_frames(1);
+      CHECK(!HALF_READ(RETRO_DEVICE_ID_JOYPAD_SELECT) && HALF_READ(RETRO_DEVICE_ID_JOYPAD_START),
+            "touchpad halves: the right half pressed in is not the right half's button alone");
+      touch_finger(1, true, -9000, 0);
+      run_loop_frames(1);
+      CHECK(HALF_READ(RETRO_DEVICE_ID_JOYPAD_SELECT) && HALF_READ(RETRO_DEVICE_ID_JOYPAD_START),
+            "touchpad halves: a finger on each half pressed in is not both buttons");
+      settings->uints.input_touchpad_left[0] = RETRO_DEVICE_ID_JOYPAD_A;
+      input_config_binds_changed();
+      run_loop_frames(1);
+      CHECK(HALF_READ(RETRO_DEVICE_ID_JOYPAD_A) && !HALF_READ(RETRO_DEVICE_ID_JOYPAD_SELECT),
+            "touchpad halves: the left half's button set to A is not A");
+      TOUCH_READ();
+      CHECK(!pd0 && !mx && !ml, "touchpad halves: the pad was also the pointer or the mouse");
+      settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_POINTER;
+      input_config_binds_changed();
+      run_loop_frames(1);
+      CHECK(!HALF_READ(RETRO_DEVICE_ID_JOYPAD_A) && !HALF_READ(RETRO_DEVICE_ID_JOYPAD_START),
+            "touchpad halves: in another mode the halves still pressed buttons");
+      settings->uints.input_touchpad_left[0]   = RETRO_DEVICE_ID_JOYPAD_SELECT;
+      settings->bools.input_remap_binds_enable = remap_was;
+#undef HALF_READ
+   }
+
+   touch_lent.touch_down = 0;
+   settings->uints.input_touchpad[0] = INPUT_TOUCHPAD_POINTER;
+   fast_forward(false);
+   run_loop_frames(3);
+   input_st->primary_joypad = joypad_real;
+#undef TOUCH_READ
+#undef TOUCHPAD_READ
+   if (failures == had)
+      printf("[pass] touchpad: as a touchscreen, each finger is a touch where it"
+            " is, the screen's own while there is none; as a mouse, a finger's"
+            " moves once a poll, small ones added up, and a press a left or"
+            " with two fingers a right click; off or without one, nothing;"
+            " as RETRO_DEVICE_TOUCHPAD, the fingers down in order, lent or"
+            " copied once a poll, and the port's mapping off once read; as"
+            " halves, a click on each half its own button, both with a finger"
+            " on each\n");
+#else
+   printf("[skip] touchpad: needs the test drivers\n");
 #endif
 }
 
@@ -7937,60 +9400,122 @@ static void lane_av_info_frame_limit(void)
             " from it\n");
 }
 
+/* A fast-forward ratio below 1x is slow motion, which hardcore does
+ * not allow. Hardcore begins in the background (the game's
+ * achievements load after the core), so a fast-forward can already be
+ * running at 0.5x when it does: the limit is lifted then, without the
+ * fast-forward being engaged again, and put back when hardcore ends. */
+static void lane_hardcore_slow_fast_forward(void)
+{
+#ifdef HAVE_CHEEVOS
+   settings_t *settings           = config_get_ptr();
+   runloop_state_t *runloop_st    = runloop_state_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+   float ratio                    = settings->floats.fastforward_ratio;
+   float fps                      = (float)video_st->av_info.timing.fps;
+   retro_time_t slow              = (retro_time_t)roundf(
+         1000000.0f / (fps * 0.5f));
+   unsigned had                   = failures;
+
+   settings->floats.fastforward_ratio = 0.5f;
+   hardcore_forced                    = 0;
+   fast_forward(true);
+   run_frames(2);
+   CHECK(runloop_st->frame_limit_minimum_time == slow,
+         "hardcore fast-forward: outside hardcore, 0.5x is not limited"
+         " to half speed");
+
+   hardcore_forced = 1;
+   run_frames(2);
+   CHECK(runloop_st->frame_limit_minimum_time == 0,
+         "hardcore fast-forward: a 0.5x fast-forward running when"
+         " hardcore began kept running at half speed");
+
+   fast_forward(false);
+   fast_forward(true);
+   CHECK(runloop_st->frame_limit_minimum_time == 0,
+         "hardcore fast-forward: 0.5x engaged under hardcore is limited");
+
+   hardcore_forced = 0;
+   run_frames(2);
+   CHECK(runloop_st->frame_limit_minimum_time == slow,
+         "hardcore fast-forward: 0.5x was not put back when hardcore"
+         " ended");
+
+   fast_forward(false);
+   hardcore_forced                    = -1;
+   settings->floats.fastforward_ratio = ratio;
+   command_event(CMD_EVENT_SET_FRAME_LIMIT, NULL);
+   run_frames(2);
+   if (failures == had)
+      printf("[pass] hardcore fast-forward: a ratio below 1x is lifted"
+            " while hardcore holds, from whenever it begins\n");
+#endif
+}
+
 static void lane_sensor_snapshot_idle(void)
 {
    input_driver_state_t *input_st = input_state_get_ptr();
    unsigned had                   = failures;
-   float gyro[3], accel[3], rest[3];
-   int seq0, seq1, seq2, seq3, seq4;
+   const float *v;
+   unsigned n0, n1, n2, n3, n4, n5, i;
 
-   input_driver_set_shader_uses_sensors(false);
    run_loop_frames(3);
-   seq0 = retro_atomic_load_acquire_int(&input_st->sensor_snap_seq);
+   n0 = input_st->sensor_snap.published;
    run_loop_frames(20);
-   seq1 = retro_atomic_load_acquire_int(&input_st->sensor_snap_seq);
-   CHECK(seq1 == seq0,
+   n1 = input_st->sensor_snap.published;
+   CHECK(n1 == n0,
          "sensor snapshot: with no shader reading sensors the poll still publishes one");
 
-   input_driver_set_shader_uses_sensors(true);
+   input_driver_shader_sensors_ref();
    run_loop_frames(10);
-   seq2 = retro_atomic_load_acquire_int(&input_st->sensor_snap_seq);
-   CHECK(seq2 >= seq1 + 2 * 10,
+   n2 = input_st->sensor_snap.published;
+   CHECK(n2 >= n1 + 10,
          "sensor snapshot: with a shader reading sensors it is not published every poll");
 
-   input_driver_set_shader_uses_sensors(false);
-   run_loop_frames(3);
-   seq3 = retro_atomic_load_acquire_int(&input_st->sensor_snap_seq);
-   run_loop_frames(20);
-   seq4 = retro_atomic_load_acquire_int(&input_st->sensor_snap_seq);
-   CHECK(seq3 == seq2 + 2 && seq4 == seq3,
-         "sensor snapshot: after the shader went, noughts were not published once and then nothing");
-   gyro[0] = accel[0] = 1.0f;
-   input_driver_read_sensor_snapshot(gyro, accel, rest);
-   CHECK(   gyro[0]  == 0.0f && gyro[1]  == 0.0f && gyro[2]  == 0.0f
-         && accel[0] == 0.0f && accel[1] == 0.0f && accel[2] == 0.0f,
-         "sensor snapshot: what is left published is not noughts");
+   /* A shader swap builds the new chain before it frees the old one. */
+   input_driver_shader_sensors_ref();
+   input_driver_shader_sensors_unref();
 
-   /* Exercise the signed boundary and the full unsigned lap without
-    * waiting for months of sensor polls. */
+   /* A frame's borrows are of one publication, the next frame's of the
+    * newest, the poll publishing in between. */
+   v = input_driver_sensor_snapshot_borrow(1000);
+   run_loop_frames(3);
+   CHECK(v == input_driver_sensor_snapshot_borrow(1000),
+         "sensor snapshot: a second borrow within a frame moved on");
+   CHECK(v != input_driver_sensor_snapshot_borrow(1001),
+         "sensor snapshot: the next frame did not take the newest");
+
+   run_loop_frames(10);
+   n3 = input_st->sensor_snap.published;
+   CHECK(n3 >= n2 + 10,
+         "sensor snapshot: freeing one of two shaders reading sensors stopped the publish");
+
+   input_driver_shader_sensors_unref();
+   run_loop_frames(3);
+   n4 = input_st->sensor_snap.published;
+   run_loop_frames(20);
+   n5 = input_st->sensor_snap.published;
+   CHECK(n4 == n3 + 1 && n5 == n4,
+         "sensor snapshot: after the shader went, noughts were not published once and then nothing");
+   v = input_driver_sensor_snapshot_borrow(2000);
+   for (i = INPUT_SENSOR_SNAP_GYRO; i < INPUT_SENSOR_SNAP_REST && v[i] == 0.0f; i++);
+   CHECK(i == INPUT_SENSOR_SNAP_REST,
+         "sensor snapshot: what is left published is not noughts");
+   CHECK(v == input_driver_sensor_snapshot_borrow(2001),
+         "sensor snapshot: with nothing new a borrow moved slot");
+
+   /* A driver's count of its chain's readers, brought to each size */
    {
-      unsigned edge;
-      for (edge = 0; edge < 2; edge++)
+      unsigned counted = 0, k;
+      static const unsigned want[4] = { 2, 3, 1, 0 };
+      for (k = 0; k < 4; k++)
       {
-         unsigned before = edge ? ~0u - 1u : (~0u >> 1) - 1u;
-         retro_atomic_store_relaxed_int(&input_st->sensor_snap_seq,
-               (int)before);
-         input_driver_set_shader_uses_sensors(true);
-         input_driver_poll();
-         CHECK((unsigned)retro_atomic_load_acquire_int(
-                  &input_st->sensor_snap_seq) == before + 2u,
-               "sensor snapshot: sequence did not wrap after one publication");
-         input_driver_set_shader_uses_sensors(false);
-         input_driver_poll();
-         input_driver_read_sensor_snapshot(gyro, accel, rest);
-         CHECK(   gyro[0] == 0.0f && gyro[1] == 0.0f && gyro[2] == 0.0f
-               && accel[0] == 0.0f && accel[1] == 0.0f && accel[2] == 0.0f,
-               "sensor snapshot: wrapped publication is not readable");
+         input_driver_shader_sensors_sync(&counted, want[k]);
+         CHECK(   counted == want[k]
+               && retro_atomic_load_acquire_int(
+                  &input_st->shader_sensor_readers) == (int)want[k],
+               "sensor snapshot: a driver's count was not brought to its chain's");
       }
    }
 
@@ -8013,6 +9538,19 @@ static void lane_hw_context_restart(void)
    video_driver_state_t *video_st = video_state_get_ptr();
    unsigned had                   = failures;
    bool before, after;
+#if defined(HAVE_OPENGL)
+   video_driver_t saved_driver;
+#ifdef HAVE_OPENGL_CORE
+   video_driver_t *hw_driver = &video_gl3;
+#else
+   video_driver_t *hw_driver = &video_gl2;
+#endif
+
+   /* Exercise the restart bookkeeping without opening a GPU context. */
+   saved_driver      = *hw_driver;
+   *hw_driver        = video_null;
+   hw_driver->ident  = saved_driver.ident;
+#endif
 
    /* what RETRO_ENVIRONMENT_SET_HW_RENDER leaves behind */
    memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
@@ -8036,14 +9574,22 @@ static void lane_hw_context_restart(void)
          "hw restart: after a driver restart the frontend no longer knows the core renders with the GPU");
    CHECK(hw_lane_destroys == 1,
          "hw restart: the core's context was not destroyed exactly once");
+   CHECK(hw_lane_resets == 1,
+         "hw restart: the core's context was not reset exactly once");
 
    /* as the lanes after this found it */
    memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
    retro_atomic_store_release_int(&video_st->hw_context_type,
          (int)RETRO_HW_CONTEXT_NONE);
+   video_driver_restore_cached(config_get_ptr());
    command_event(CMD_EVENT_REINIT, NULL);
    run_loop_frames(2);
+   CHECK(video_st->current_video == &video_null,
+         "hw restart: the forced GPU driver leaked into the next lane");
 
+#if defined(HAVE_OPENGL)
+   *hw_driver = saved_driver;
+#endif
    if (failures == had)
       printf("[pass] hw restart: across a driver restart a GPU-rendering"
             " core's request comes back, its context is destroyed once"
@@ -8190,6 +9736,7 @@ static void lane_first_press(void)
    }
    joypad_real              = input_st->primary_joypad;
    syn_joypad               = *joypad_real;
+   syn_joypad.view          = NULL; /* its reads are the harness's */
    syn_joypad.button        = syn_button;
    syn_joypad.axis          = syn_axis;
    syn_joypad.state         = syn_state;
@@ -8270,6 +9817,8 @@ static void lane_first_press(void)
       input_driver_t *input_real = input_st->current_driver;
       fp_input                   = *input_real;
       fp_input.input_state       = fp_input_state;
+      /* its keys are answered by input_state */
+      fp_input.keys_down         = NULL;
       input_st->current_driver   = &fp_input;
       syn_buttons                = 0;
       fp_keys                    = 0;
@@ -8512,11 +10061,22 @@ static void lane_input_kept(void)
    KEPT_CHECK(rec && rec->handle == handle0 && pad_connected(0),
          "kept input: a controller did not come through content loaded or closed as it was");
 
+   /* 1c. The input driver can stay, but its joypad driver cannot:
+    *     both are restarted, together. */
+   kept_joy_answer = false;
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_frames(5);
+   KEPT_CHECK(kept_frees == 1 && kept_inits == 1 && kept_joy_destroys == 1,
+         "kept input: with a joypad driver that cannot stay it was freed %u, started %u, joypads destroyed %u time(s)",
+         kept_frees, kept_inits, kept_joy_destroys);
+   kept_joy_answer = true;
+   kept_wrap_joypad(input_st);
+
    /* 2. It says it does not: freed and started again, as always. */
    kept_answer = false;
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(5);
-   KEPT_CHECK(kept_frees == 1 && kept_inits == 1 && kept_joy_destroys == 1,
+   KEPT_CHECK(kept_frees == 2 && kept_inits == 2 && kept_joy_destroys == 2,
          "kept input: a driver that does not survive was freed %u, started %u, its joypads destroyed %u time(s)",
          kept_frees, kept_inits, kept_joy_destroys);
    KEPT_CHECK(input_st->current_driver && input_st->current_data && input_st->primary_joypad,
@@ -8531,7 +10091,7 @@ static void lane_input_kept(void)
          sizeof(input_st->joypad_setting_at_init));
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(5);
-   KEPT_CHECK(kept_frees == 2 && kept_inits == 2 && kept_joy_destroys == 2,
+   KEPT_CHECK(kept_frees == 3 && kept_inits == 3 && kept_joy_destroys == 3,
          "kept input: with the joypad setting changed it was freed %u, started %u, joypads destroyed %u time(s) in all",
          kept_frees, kept_inits, kept_joy_destroys);
    KEPT_CHECK(!strcmp(input_st->joypad_setting_at_init,
@@ -8552,7 +10112,7 @@ static void lane_input_kept(void)
       strlcpy(settings->arrays.input_driver, saved,
             sizeof(settings->arrays.input_driver));
    }
-   KEPT_CHECK(kept_frees == 3 && kept_inits == 3,
+   KEPT_CHECK(kept_frees == 4 && kept_inits == 4,
          "kept input: with the input driver setting changed it was freed %u, started %u time(s) in all",
          kept_frees, kept_inits);
 
@@ -8561,7 +10121,7 @@ static void lane_input_kept(void)
    kept_wrap_joypad(input_st);
    kept_answer = true;
    driver_uninit(DRIVERS_CMD_ALL, (enum driver_lifetime_flags)0);
-   KEPT_CHECK(kept_frees == 4 && kept_joy_destroys == 4 && !input_st->kept_driver,
+   KEPT_CHECK(kept_frees == 5 && kept_joy_destroys == 5 && !input_st->kept_driver,
          "kept input: shut down, it was freed %u, joypads destroyed %u time(s) in all",
          kept_frees, kept_joy_destroys);
    drivers_init(settings, DRIVERS_CMD_ALL, (enum driver_lifetime_flags)0, false);
@@ -8575,7 +10135,7 @@ static void lane_input_kept(void)
    data = input_st->current_data;
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(5);
-   KEPT_CHECK(kept_frees == 4 && kept_inits == 4 && kept_joy_destroys == 4
+   KEPT_CHECK(kept_frees == 5 && kept_inits == 5 && kept_joy_destroys == 5
          && input_st->current_data == data && pad_connected(0),
          "kept input: kept again after the others, it was freed %u, started %u time(s) in all",
          kept_frees, kept_inits);
@@ -8586,13 +10146,13 @@ static void lane_input_kept(void)
    input_driver_restart_with_next_video_restart();
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(5);
-   KEPT_CHECK(kept_frees == 5 && kept_inits == 5,
+   KEPT_CHECK(kept_frees == 6 && kept_inits == 6,
          "kept input: asked to restart with the next restart, it was freed %u, started %u time(s) in all",
          kept_frees, kept_inits);
    kept_wrap_joypad(input_st);
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(5);
-   KEPT_CHECK(kept_frees == 5 && kept_inits == 5 && pad_connected(0),
+   KEPT_CHECK(kept_frees == 6 && kept_inits == 6 && pad_connected(0),
          "kept input: the restart after that one did not keep it (freed %u, started %u)",
          kept_frees, kept_inits);
 
@@ -8609,14 +10169,14 @@ static void lane_input_kept(void)
       driver_uninit(DRIVERS_CMD_ALL, DRIVER_LIFETIME_SESSION_SWITCH);
       drivers_init(settings, DRIVERS_CMD_ALL, (enum driver_lifetime_flags)0, false);
       run_frames(5);
-      KEPT_CHECK(kept_frees == 6 && kept_inits == 6 && kept_joy_destroys == 6,
+      KEPT_CHECK(kept_frees == 7 && kept_inits == 7 && kept_joy_destroys == 7,
             "kept input: with a port reservation changed it was freed %u, started %u, joypads destroyed %u time(s) in all",
             kept_frees, kept_inits, kept_joy_destroys);
       kept_wrap_joypad(input_st);
       driver_uninit(DRIVERS_CMD_ALL, DRIVER_LIFETIME_SESSION_SWITCH);
       drivers_init(settings, DRIVERS_CMD_ALL, (enum driver_lifetime_flags)0, false);
       run_frames(5);
-      KEPT_CHECK(kept_frees == 6 && kept_inits == 6 && pad_connected(0),
+      KEPT_CHECK(kept_frees == 7 && kept_inits == 7 && pad_connected(0),
             "kept input: with the reservation as the new driver found it, it was not kept (freed %u, started %u)",
             kept_frees, kept_inits);
       /* back as it was, by the same road */
@@ -8624,7 +10184,7 @@ static void lane_input_kept(void)
       driver_uninit(DRIVERS_CMD_ALL, DRIVER_LIFETIME_SESSION_SWITCH);
       drivers_init(settings, DRIVERS_CMD_ALL, (enum driver_lifetime_flags)0, false);
       run_frames(5);
-      KEPT_CHECK(kept_frees == 7 && kept_inits == 7,
+      KEPT_CHECK(kept_frees == 8 && kept_inits == 8,
             "kept input: with the reservation put back it was freed %u, started %u time(s) in all",
             kept_frees, kept_inits);
    }
@@ -9036,6 +10596,1390 @@ static void lane_frame_cost(void)
       printf("[pass] frame cost under %.0f us\n", FRAME_US_LIMIT);
 }
 
+/* Without audio rate control nothing holds the loop on the null
+ * drivers, so the core runs far faster than real time; play time may
+ * count what passed, not the frames made, plus the four frames it may
+ * have banked before. */
+static void lane_play_time(void)
+{
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool rate_control           = settings->bools.audio_rate_control;
+   retro_time_t frame          = runloop_content_frame_time_us(
+         (float)video_state_get_ptr()->av_info.timing.fps);
+   retro_time_t t0, t1, p0, p1;
+
+   settings->bools.audio_rate_control = false;
+   p0 = runloop_st->core_runtime_usec;
+   t0 = cpu_features_get_time_usec();
+   run_frames(600);
+   t1 = cpu_features_get_time_usec();
+   p1 = runloop_st->core_runtime_usec;
+   settings->bools.audio_rate_control = rate_control;
+
+   printf("[info] %.1f ms of play time counted over %.1f ms of loop (600 frames)\n",
+         (double)(p1 - p0) / 1000.0, (double)(t1 - t0) / 1000.0);
+   CHECK(p1 > p0, "no play time counted");
+   CHECK(p1 - p0 <= t1 - t0 + 4 * frame, "play time counted ahead of wall time");
+   if (failures == had)
+      printf("[pass] play time counted, no more than the time that passed\n");
+}
+
+/* Run-ahead's second instance is a copy of the core that a task makes,
+ * so it attaches some frames after run-ahead starts. From the frame it
+ * attaches it must be the run-ahead frames ahead of the first instance,
+ * with no input change or pause to resync it; and a core that takes no
+ * state before it has run (MUST_INITIALIZE) must keep run-ahead on.
+ * The frame it attaches on shows one frame, like any other. Each
+ * instance counts its frames in its own state. */
+#define SECOND_AHEAD 2
+
+static void lane_runahead_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead second instance: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   void    *core;
+   long   (*first)(void);
+   void   (*must_initialize)(int);
+   int      pass;
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(must_initialize = (void (*)(int))dlsym(core, "harness_core_must_initialize")))
+   {
+      CHECK(false, "run-ahead second instance: the harness core's entry points");
+      return;
+   }
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_PAUSED) && !menu_is_up(),
+         "run-ahead second instance: the loop is not running the core");
+
+   for (pass = 0; pass < 2; pass++)
+   {
+      const char *what     = pass ? "MUST_INITIALIZE core" : "plain core";
+      long      (*second)(void) = NULL;
+      long        f        = 0;
+      long        s        = 0;
+      unsigned    i        = 0;
+      uint64_t    shown    = 0;
+      unsigned    waited;
+      char        why[256];
+
+      if (pass)
+      {
+         /* the copy takes the mode at load, the running core now */
+         setenv("HARNESS_CORE_MUST_INITIALIZE", "1", 1);
+         must_initialize(1);
+      }
+      runahead_clear_variables(runloop_st);
+      /* an input change resyncs it, and one an earlier lane made is
+       * still marked */
+      runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+      settings->bools.run_ahead_enabled            = true;
+      settings->bools.run_ahead_secondary_instance = true;
+      settings->bools.run_ahead_hide_warnings      = true;
+      settings->uints.run_ahead_frames             = SECOND_AHEAD;
+
+      for (waited = 0; waited < 3000 && !runloop_st->secondary_lib_handle; waited++)
+      {
+         shown = video_state_get_ptr()->frame_count;
+         runloop_iterate();
+         task_queue_check();
+      }
+      snprintf(why, sizeof(why), "run-ahead second instance, %s: it did not attach in %u frames",
+            what, waited);
+      CHECK(runloop_st->secondary_lib_handle != NULL, why);
+      if (runloop_st->secondary_lib_handle)
+      {
+         shown = video_state_get_ptr()->frame_count - shown;
+         snprintf(why, sizeof(why), "run-ahead second instance, %s: the frame it attached on"
+               " showed %u frame(s), not 1", what, (unsigned)shown);
+         CHECK(shown == 1, why);
+         second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+               "harness_core_frame_number");
+      }
+
+      /* the frame it attached on, and the frames after it */
+      if (second)
+      {
+         for (i = 0; i < 5; i++)
+         {
+            f = first();
+            s = second();
+            if (s != f + SECOND_AHEAD)
+               break;
+            runloop_iterate();
+            task_queue_check();
+         }
+         snprintf(why, sizeof(why), "run-ahead second instance, %s: %u frame(s) after it"
+               " attached the first instance is at frame %ld and the second at %ld, not %ld",
+               what, i, f, s, f + SECOND_AHEAD);
+         CHECK(i == 5, why);
+         printf("[info] run-ahead second instance, %s: attached after %u frames,"
+               " then %ld frames ahead\n", what, waited, s - f);
+      }
+      snprintf(why, sizeof(why), "run-ahead second instance, %s: run-ahead turned itself off",
+            what);
+      CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE, why);
+
+      settings->bools.run_ahead_enabled            = saved_on;
+      settings->bools.run_ahead_secondary_instance = saved_second;
+      settings->bools.run_ahead_hide_warnings      = saved_hide;
+      settings->uints.run_ahead_frames             = saved_frames;
+      runahead_secondary_core_destroy(runloop_st);
+      if (pass)
+      {
+         must_initialize(0);
+         unsetenv("HARNESS_CORE_MUST_INITIALIZE");
+      }
+   }
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead second instance: %d frames ahead from the frame it attached\n",
+            SECOND_AHEAD);
+#endif
+}
+
+#if defined(HAVE_RUNAHEAD) && defined(HAVE_DYNAMIC) && !defined(_WIN32)
+/* The copy can run on a worker, which a busy machine holds back for
+ * any number of passes here. */
+#define RUNAHEAD_WAIT_USEC 30000000
+
+static bool any_task(retro_task_t *task, void *data)
+{
+   (void)task;
+   (void)data;
+   return true;
+}
+
+static void runahead_wait_tasks(void)
+{
+   task_finder_data_t queued;
+   retro_time_t until = cpu_features_get_time_usec() + RUNAHEAD_WAIT_USEC;
+
+   queued.func     = any_task;
+   queued.userdata = NULL;
+   while (task_queue_find(&queued) && cpu_features_get_time_usec() < until)
+   {
+      task_queue_check();
+      retro_sleep(1);
+   }
+}
+
+static void runahead_wait_attach(runloop_state_t *runloop_st, bool menu_asks)
+{
+   retro_time_t until = cpu_features_get_time_usec() + RUNAHEAD_WAIT_USEC;
+
+   while (   !runloop_st->secondary_lib_handle
+          && cpu_features_get_time_usec() < until)
+   {
+      if (menu_asks)
+         command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+      runloop_iterate();
+      task_queue_check();
+   }
+}
+#endif
+
+/* A second instance that refuses its state turns run-ahead off. It must
+ * still close with the content, and the next content must get one of
+ * its own rather than the one that refused. */
+static void lane_runahead_err_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead error: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number")))
+   {
+      CHECK(false, "run-ahead error: the harness core's entry points");
+      return;
+   }
+
+   /* the copy takes the mode at load, the running core keeps taking states */
+   setenv("HARNESS_CORE_REFUSE_STATES", "1", 1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead error: the second instance did not attach");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead error: a second instance that refuses its state left run-ahead on");
+
+   /* the content closes: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead error: the second instance outlived its content");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead error: the second instance's core copy outlived its content");
+   free(copy_path);
+
+   /* the next content starts as command_event_finish_content_deinit()
+    * leaves it */
+   unsetenv("HARNESS_CORE_REFUSE_STATES");
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead error: on the next content the second instance"
+         " is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead error: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead error: the second instance closes with its content\n");
+#endif
+}
+
+/* After run-ahead fails at its start (a core with no states), the menu
+ * can still make a second instance (CMD_EVENT_LOAD_SECOND_CORE). It
+ * must close with the content too. */
+static void lane_runahead_menu_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu second instance: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   void   (*no_states)(int);
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(no_states = (void (*)(int))dlsym(core, "harness_core_no_states")))
+   {
+      CHECK(false, "run-ahead menu second instance: the harness core's entry points");
+      return;
+   }
+
+   /* the previous content closes */
+   runloop_st->current_core.retro_unload_game();
+   no_states(1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead menu second instance: a core with no states left run-ahead on");
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu second instance: run-ahead made a second instance for a core with no states");
+
+   /* the menu's copy takes the mode at load, so a stale one refuses
+    * the next content's state */
+   setenv("HARNESS_CORE_REFUSE_STATES", "1", 1);
+   runahead_wait_attach(runloop_st, true);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead menu second instance: the menu's second instance did not attach");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+
+   /* the content closes: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu second instance: the second instance outlived its content");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead menu second instance: the second instance's core copy outlived its content");
+   free(copy_path);
+
+   /* the next content, with states */
+   unsetenv("HARNESS_CORE_REFUSE_STATES");
+   no_states(0);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead menu second instance: on the next content the second"
+         " instance is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead menu second instance: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu second instance: it closes with its content\n");
+#endif
+}
+
+/* A copy the menu started that has not attached when the content
+ * closes goes with the content too. */
+static void lane_runahead_menu_pending_copy(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu pending copy: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   const char *tmp             = getenv("TMPDIR");
+   task_finder_data_t queued;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   void   (*no_states)(int);
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     copy_path[1024];
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(no_states = (void (*)(int))dlsym(core, "harness_core_no_states")))
+   {
+      CHECK(false, "run-ahead menu pending copy: the harness core's entry points");
+      return;
+   }
+   queued.func     = any_task;
+   queued.userdata = NULL;
+   /* where the copy task writes it */
+   snprintf(copy_path, sizeof(copy_path), "%s/retroarch_temp/%s",
+         (tmp && *tmp) ? tmp : "/tmp", path_basename(core_path_g));
+
+   /* the previous content closes */
+   runloop_st->current_core.retro_unload_game();
+   no_states(1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead menu pending copy: a core with no states left run-ahead on");
+   CHECK(!path_is_valid(copy_path) && !task_queue_find(&queued),
+         "run-ahead menu pending copy: a core copy or a task was there before the menu's");
+
+   /* the menu's first pick only starts the copy */
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   CHECK(!runloop_st->secondary_lib_handle && task_queue_find(&queued),
+         "run-ahead menu pending copy: the menu did not start a copy");
+
+   /* the content closes before it attaches: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   runahead_wait_tasks();
+   CHECK(!task_queue_find(&queued),
+         "run-ahead menu pending copy: the copy task did not finish");
+   CHECK(!path_is_valid(copy_path),
+         "run-ahead menu pending copy: the core copy outlived its content");
+   /* the next content's pick starts a copy of its own */
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   CHECK(!runloop_st->secondary_lib_handle,
+         "run-ahead menu pending copy: the copy made for the closed content attached to the next");
+
+   /* the next content, with states */
+   no_states(0);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead menu pending copy: on the next content the second"
+         " instance is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead menu pending copy: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu pending copy: it is dropped with its content\n");
+#endif
+}
+
+/* A staged content switch closes the old core frames before the next
+ * one inits, and the menu can ask for a second instance in between. */
+static void lane_runahead_menu_no_core(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu no core: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   enum rarch_core_type saved_type;
+   struct retro_core_t live;
+   unsigned i;
+
+   /* the old content closes and its core goes */
+   runloop_st->current_core.retro_unload_game();
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   live = runloop_st->current_core;
+   memset(&runloop_st->current_core, 0, sizeof(runloop_st->current_core));
+
+   /* any copy task gets to finish between the two picks */
+   for (i = 0; i < 2; i++)
+   {
+      command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+      runahead_wait_tasks();
+   }
+   CHECK(!runloop_st->original_retro_unload && !runloop_st->original_retro_deinit,
+         "run-ahead menu no core: closing hooks went in with no core loaded");
+   CHECK(   !runloop_st->original_retro_unload
+         || runloop_st->original_retro_unload
+            != (function_t)runloop_st->current_core.retro_unload_game,
+         "run-ahead menu no core: the unload hook was saved as its own original");
+   CHECK(   !runloop_st->original_retro_deinit
+         || runloop_st->original_retro_deinit
+            != (function_t)runloop_st->current_core.retro_deinit,
+         "run-ahead menu no core: the deinit hook was saved as its own original");
+   CHECK(!runloop_st->secondary_lib_handle,
+         "run-ahead menu no core: a second instance attached with no core loaded");
+   if (runloop_st->secondary_lib_handle)
+      runahead_secondary_core_destroy(runloop_st);
+
+   /* what the closed content left does not speak for the next one */
+   saved_type                 = runloop_st->last_core_type;
+   runloop_st->last_core_type = CORE_TYPE_DUMMY;
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   runloop_st->last_core_type = saved_type;
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE,
+         "run-ahead menu no core: the closed content turned the next one's second instance off");
+
+   /* the next core's init */
+   runloop_st->current_core = live;
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead menu no core: the next content's second instance did not attach");
+   CHECK(   runloop_st->original_retro_unload == (function_t)live.retro_unload_game
+         && runloop_st->original_retro_deinit == (function_t)live.retro_deinit,
+         "run-ahead menu no core: the saved originals are not the core's own functions");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+
+   /* a hook that is its own original would never return */
+   if (   (function_t)runloop_st->current_core.retro_unload_game
+       != runloop_st->original_retro_unload)
+      runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu no core: the next content's second instance outlived it");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead menu no core: the next content's core copy outlived it");
+   CHECK(   runloop_st->current_core.retro_unload_game == live.retro_unload_game
+         && runloop_st->current_core.retro_deinit      == live.retro_deinit,
+         "run-ahead menu no core: the core does not close through its own functions");
+   free(copy_path);
+
+   /* a failure above stays out of the lanes after this one */
+   runahead_secondary_core_destroy(runloop_st);
+   runloop_st->original_retro_unload          = NULL;
+   runloop_st->original_retro_deinit          = NULL;
+   runloop_st->current_core.retro_unload_game = live.retro_unload_game;
+   runloop_st->current_core.retro_deinit      = live.retro_deinit;
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu no core: the hooks wait for the next core\n");
+#endif
+}
+
+/* Which instance each call from the core is the frontend's for. In
+ * instance mode (HARNESS_INSTANCE) this lane runs alone: each of the
+ * harness core's entry points logs its own string first through the
+ * log callback it was handed, and the probe in each body the core calls
+ * records the slot of the function the core called. */
+#if defined(DEBUG) && defined(HAVE_DYNAMIC) && !defined(_WIN32)
+#define HARNESS_INSTANCE_LANE 1
+#endif
+
+#ifdef HARNESS_INSTANCE_LANE
+enum instance_who
+{
+   INSTANCE_NONE = 0,
+   INSTANCE_MAIN,
+   INSTANCE_COPY,
+   INSTANCE_OTHER
+};
+
+static const char *const instance_who_name[] = { "none", "MAIN", "COPY", "other" };
+
+enum instance_phase
+{
+   INSTANCE_PHASE_ANY = 0,
+   INSTANCE_PHASE_PAUSED
+};
+
+#define HARNESS_ENTRY_NAME(name) #name,
+static const char *const instance_entry_name[HARNESS_ENTRY_COUNT] = {
+   HARNESS_CORE_ENTRIES(HARNESS_ENTRY_NAME)
+};
+#undef HARNESS_ENTRY_NAME
+
+#define INSTANCE_RECORDS     4096
+/* a bound on the background save, whose frames follow the machine's
+ * speed */
+#define INSTANCE_SAVE_FRAMES 2000
+
+struct instance_record
+{
+   const char *body;
+   const void *detail;
+   const struct retro_core_t *given;
+   bool on_main;
+   int phase;
+   retro_atomic_int_t written;
+};
+
+static struct instance_record instance_records[INSTANCE_RECORDS];
+static retro_atomic_int_t instance_records_next;
+static retro_atomic_int_t instance_records_full;
+/* the lane step the records are made in, for a row that needs one */
+static retro_atomic_int_t instance_phase;
+#ifdef HAVE_THREADS
+static uintptr_t instance_main_thread;
+/* notified on each record, for a lane waiting on another thread's */
+static retro_eventcount_t instance_records_ec;
+static bool instance_records_ec_ok;
+#endif
+
+/* Each image's entry strings, read while it is loaded. */
+static const char *instance_fmt[INSTANCE_OTHER][HARNESS_ENTRY_COUNT];
+
+struct instance_row
+{
+   const char *name;
+   int entry;                 /* HARNESS_ENTRY_*, or -1 for a body */
+   const char *body;
+   enum instance_who image;   /* entry rows */
+   enum instance_who given;   /* body rows */
+   bool off_main;
+   int phase;                 /* INSTANCE_PHASE_ANY: any step */
+};
+
+#define INSTANCE_MAIN_ENTRY(e) \
+   { #e, HARNESS_ENTRY_##e, NULL, INSTANCE_MAIN, INSTANCE_MAIN, false }
+#define INSTANCE_COPY_ENTRY(e) \
+   { #e " (copy)", HARNESS_ENTRY_##e, NULL, INSTANCE_COPY, INSTANCE_COPY, \
+      false }
+#define INSTANCE_MAIN_BODY(b) \
+   { b, -1, b, INSTANCE_NONE, INSTANCE_MAIN, false }
+#define INSTANCE_COPY_BODY(b) \
+   { b " (copy)", -1, b, INSTANCE_NONE, INSTANCE_COPY, false }
+
+static const struct instance_row instance_rows[] = {
+   INSTANCE_MAIN_ENTRY(set_environment),
+   INSTANCE_MAIN_ENTRY(init),
+   INSTANCE_MAIN_ENTRY(load_game),
+   INSTANCE_MAIN_ENTRY(set_video_refresh),
+   INSTANCE_MAIN_ENTRY(set_audio_sample),
+   INSTANCE_MAIN_ENTRY(set_audio_sample_batch),
+   INSTANCE_MAIN_ENTRY(set_input_poll),
+   INSTANCE_MAIN_ENTRY(set_input_state),
+   INSTANCE_MAIN_ENTRY(get_system_info),
+   INSTANCE_MAIN_ENTRY(get_system_av_info),
+   INSTANCE_MAIN_ENTRY(run),
+   INSTANCE_MAIN_ENTRY(serialize_size),
+   INSTANCE_MAIN_ENTRY(serialize),
+#ifdef HAVE_THREADS
+   /* the background save's task thread */
+   { "serialize off main", HARNESS_ENTRY_serialize, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+#endif
+   INSTANCE_MAIN_ENTRY(unserialize),
+   INSTANCE_MAIN_ENTRY(reset),
+   INSTANCE_MAIN_ENTRY(set_controller_port_device),
+   INSTANCE_MAIN_ENTRY(get_memory_data),
+   INSTANCE_MAIN_ENTRY(get_memory_size),
+   INSTANCE_MAIN_ENTRY(cheat_reset),
+   INSTANCE_MAIN_ENTRY(cheat_set),
+   INSTANCE_MAIN_ENTRY(frame_time),
+   INSTANCE_MAIN_ENTRY(audio_buffer_status),
+   INSTANCE_MAIN_ENTRY(options_update_display),
+   INSTANCE_MAIN_ENTRY(keyboard),
+   INSTANCE_MAIN_ENTRY(disk_get_num_images),
+   INSTANCE_MAIN_ENTRY(disk_get_image_index),
+   INSTANCE_MAIN_BODY("video"),
+   { "video (paused)", -1, "video", INSTANCE_NONE, INSTANCE_MAIN, false,
+      INSTANCE_PHASE_PAUSED },
+   INSTANCE_MAIN_BODY("audio_sample"),
+   INSTANCE_MAIN_BODY("audio_batch"),
+   INSTANCE_MAIN_BODY("input_poll"),
+   INSTANCE_MAIN_BODY("input_state"),
+   INSTANCE_MAIN_BODY("env"),
+   INSTANCE_MAIN_BODY("log"),
+   INSTANCE_MAIN_BODY("rumble"),
+   INSTANCE_MAIN_BODY("sensor_set"),
+   INSTANCE_MAIN_BODY("sensor_get"),
+   INSTANCE_MAIN_BODY("led"),
+   INSTANCE_MAIN_BODY("perf_register"),
+#ifdef HAVE_THREADS
+   /* called only on the audio thread */
+   { "audio_callback", HARNESS_ENTRY_audio_callback, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+   INSTANCE_MAIN_ENTRY(audio_set_state),
+   /* from a thread the core started */
+   { "log_thread off main", HARNESS_ENTRY_log_thread, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+#endif
+   INSTANCE_MAIN_ENTRY(unload_game),
+   INSTANCE_MAIN_ENTRY(deinit),
+   INSTANCE_MAIN_ENTRY(destructor),
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   INSTANCE_COPY_ENTRY(set_environment),
+   INSTANCE_COPY_ENTRY(init),
+   INSTANCE_COPY_ENTRY(load_game),
+   INSTANCE_COPY_ENTRY(set_video_refresh),
+   INSTANCE_COPY_ENTRY(set_audio_sample),
+   INSTANCE_COPY_ENTRY(set_audio_sample_batch),
+   INSTANCE_COPY_ENTRY(set_input_poll),
+   INSTANCE_COPY_ENTRY(set_input_state),
+   INSTANCE_COPY_ENTRY(set_controller_port_device),
+   INSTANCE_COPY_ENTRY(unserialize),
+   INSTANCE_COPY_ENTRY(run),
+   INSTANCE_COPY_ENTRY(keyboard),
+   INSTANCE_COPY_ENTRY(unload_game),
+   INSTANCE_COPY_ENTRY(deinit),
+   INSTANCE_COPY_ENTRY(destructor),
+#ifdef HAVE_THREADS
+   /* the copy's own thread: the copy's whatever thread calls */
+   { "log_thread off main (copy)", HARNESS_ENTRY_log_thread, NULL,
+      INSTANCE_COPY, INSTANCE_COPY, true },
+#endif
+   /* none for input: the copy's run gets run-ahead's null poll and the
+    * last input */
+   INSTANCE_COPY_BODY("video"),
+   INSTANCE_COPY_BODY("audio_sample"),
+   INSTANCE_COPY_BODY("audio_batch"),
+   INSTANCE_COPY_BODY("env"),
+   INSTANCE_COPY_BODY("log"),
+   INSTANCE_COPY_BODY("rumble"),
+   INSTANCE_COPY_BODY("sensor_set"),
+   INSTANCE_COPY_BODY("sensor_get"),
+   INSTANCE_COPY_BODY("led"),
+   INSTANCE_COPY_BODY("perf_register")
+#endif
+};
+
+/* Called on any thread. A record equal to one made before is dropped:
+ * the checks read only what differs, and every frame would add its
+ * own. */
+static void instance_probe(const char *body, const void *detail,
+      const struct retro_core_t *given)
+{
+   struct instance_record *rec;
+   int phase = retro_atomic_load_acquire_int(&instance_phase);
+   int n     = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   bool on_main;
+#ifdef HAVE_THREADS
+   on_main = sthread_get_current_thread_id() == instance_main_thread;
+#else
+   on_main = true;
+#endif
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+   for (i = 0; i < n; i++)
+   {
+      rec = &instance_records[i];
+      if (     retro_atomic_load_acquire_int(&rec->written)
+            && rec->body    == body
+            && rec->detail  == detail
+            && rec->given   == given
+            && rec->on_main == on_main
+            && rec->phase   == phase)
+         return;
+   }
+   i = retro_atomic_fetch_add_int(&instance_records_next, 1);
+   if (i >= INSTANCE_RECORDS)
+   {
+      retro_atomic_store_release_int(&instance_records_full, 1);
+      return;
+   }
+   rec          = &instance_records[i];
+   rec->body    = body;
+   rec->detail  = detail;
+   rec->given   = given;
+   rec->on_main = on_main;
+   rec->phase   = phase;
+   retro_atomic_store_release_int(&rec->written, 1);
+#ifdef HAVE_THREADS
+   if (instance_records_ec_ok)
+      retro_eventcount_notify(&instance_records_ec);
+#endif
+}
+
+static enum instance_who instance_who_of(const struct retro_core_t *inst)
+{
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   if (!inst)
+      return INSTANCE_NONE;
+   if (inst == &runloop_st->current_core)
+      return INSTANCE_MAIN;
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   if (inst == &runloop_st->secondary_core)
+      return INSTANCE_COPY;
+#endif
+   return INSTANCE_OTHER;
+}
+
+static bool instance_read_image(enum instance_who who, void *handle)
+{
+   const char *const *fmt = (const char *const*)dlsym(handle,
+         "harness_core_entry_fmt");
+   if (!fmt)
+      return false;
+   memcpy(instance_fmt[who], fmt, sizeof(instance_fmt[who]));
+   return true;
+}
+
+/* Prints each distinct violation once. */
+static void instance_violation(const char *name, enum instance_who image,
+      bool on_main, enum instance_who given)
+{
+   static char shown[32][96];
+   static unsigned shown_count;
+   char line[96];
+   unsigned i;
+   snprintf(line, sizeof(line), "instance row %s%s%s: given %s",
+         name, image == INSTANCE_COPY ? " (copy)" : "",
+         on_main ? "" : " off main", instance_who_name[given]);
+   for (i = 0; i < shown_count; i++)
+      if (!strcmp(shown[i], line))
+         return;
+   if (shown_count < 32)
+      strlcpy(shown[shown_count++], line, sizeof(shown[0]));
+   fprintf(stderr, "FAIL: %s\n", line);
+   failures++;
+}
+
+static void instance_check_records(void)
+{
+   bool seen[ARRAY_SIZE(instance_rows)] = {0};
+   int n = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   unsigned r;
+
+   if (retro_atomic_load_acquire_int(&instance_records_full))
+   {
+      fprintf(stderr, "FAIL: records full\n");
+      failures++;
+   }
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+
+   for (i = 0; i < n; i++)
+   {
+      struct instance_record *rec = &instance_records[i];
+      enum instance_who image     = INSTANCE_NONE;
+      enum instance_who given;
+      int entry                   = -1;
+
+      if (!retro_atomic_load_acquire_int(&rec->written))
+         continue;
+      given = instance_who_of(rec->given);
+
+      if (!strcmp(rec->body, "log"))
+      {
+         enum instance_who who;
+         int e;
+         for (who = INSTANCE_MAIN; who < INSTANCE_OTHER && entry < 0; who++)
+            for (e = 0; e < HARNESS_ENTRY_COUNT; e++)
+               if (instance_fmt[who][e] && rec->detail == instance_fmt[who][e])
+               {
+                  image = who;
+                  entry = e;
+                  break;
+               }
+      }
+
+      /* an image logs through its own slot's callback, from any thread */
+      if (entry >= 0 && given != image)
+         instance_violation(instance_entry_name[entry], image, rec->on_main,
+               given);
+
+      for (r = 0; r < ARRAY_SIZE(instance_rows); r++)
+      {
+         const struct instance_row *row = &instance_rows[r];
+         if (     seen[r]
+               || rec->on_main == row->off_main
+               || (row->phase && rec->phase != row->phase))
+            continue;
+         if (row->entry >= 0)
+            seen[r] = entry == row->entry && image == row->image
+               && given == row->given;
+         else
+            seen[r] = !strcmp(rec->body, row->body) && given == row->given;
+      }
+   }
+
+   for (r = 0; r < ARRAY_SIZE(instance_rows); r++)
+      if (!seen[r])
+      {
+         fprintf(stderr, "FAIL: not seen: %s\n", instance_rows[r].name);
+         failures++;
+      }
+}
+
+/* Stand-ins for a GPU core's context callbacks. */
+static unsigned instance_hw_resets, instance_hw_destroys;
+static struct retro_hw_render_interface instance_hw_iface;
+
+static void instance_hw_context_reset(void)
+{
+   instance_hw_resets++;
+}
+
+static void instance_hw_context_destroy(void)
+{
+   instance_hw_destroys++;
+}
+
+#if defined(HAVE_OPENGL)
+/* A context driver that kept its contexts says so as the driver starts. */
+static void *instance_hw_init_kept(const video_info_t *video)
+{
+   video_driver_cache_context_ack_set();
+   return video_null.init(video);
+}
+#endif
+
+/* lane_hw_context_restart's driver restart under a GPU core, then one
+ * that keeps the context while another interface is in front, so the
+ * core is destroyed and reset after all. */
+static void instance_hw_context_restarts(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+#if defined(HAVE_OPENGL)
+   video_driver_t saved_driver;
+#ifdef HAVE_OPENGL_CORE
+   video_driver_t *hw_driver = &video_gl3;
+#else
+   video_driver_t *hw_driver = &video_gl2;
+#endif
+
+   saved_driver      = *hw_driver;
+   *hw_driver        = video_null;
+   hw_driver->ident  = saved_driver.ident;
+#endif
+
+   memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
+   video_st->hw_render.context_type    = RETRO_HW_CONTEXT_OPENGL;
+   video_st->hw_render.context_reset   = instance_hw_context_reset;
+   video_st->hw_render.context_destroy = instance_hw_context_destroy;
+   retro_atomic_store_release_int(&video_st->hw_context_type,
+         (int)RETRO_HW_CONTEXT_OPENGL);
+   instance_hw_resets = instance_hw_destroys = 0;
+
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+   CHECK(instance_hw_destroys == 1 && instance_hw_resets == 1,
+         "core instances: a driver restart did not destroy and reset the core's context once");
+
+#if defined(HAVE_OPENGL)
+   video_st->hw_render.cache_context = true;
+   video_driver_hw_render_interface_note(&instance_hw_iface);
+   hw_driver->init = instance_hw_init_kept;
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+   CHECK(instance_hw_destroys == 2 && instance_hw_resets == 2,
+         "core instances: a kept context under another interface was not destroyed and reset once");
+#endif
+
+   /* as the steps after this found it */
+   memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
+   retro_atomic_store_release_int(&video_st->hw_context_type,
+         (int)RETRO_HW_CONTEXT_NONE);
+   video_driver_restore_cached(config_get_ptr());
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+#if defined(HAVE_OPENGL)
+   *hw_driver = saved_driver;
+#endif
+}
+
+#ifdef HAVE_THREADS
+/* a watchdog on the wait below, which ends on the record's event */
+#define INSTANCE_WAIT_USEC 10000000
+
+static bool instance_entry_recorded(int entry)
+{
+   int n = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+   for (i = 0; i < n; i++)
+   {
+      struct instance_record *rec = &instance_records[i];
+      if (     retro_atomic_load_acquire_int(&rec->written)
+            && !strcmp(rec->body, "log")
+            && rec->detail == instance_fmt[INSTANCE_MAIN][entry])
+         return true;
+   }
+   return false;
+}
+
+/* Waits for a record of the main image's @entry, made on any thread. */
+static bool instance_wait_entry(int entry)
+{
+   retro_time_t deadline;
+   if (!instance_records_ec_ok)
+      return instance_entry_recorded(entry);
+   deadline = cpu_features_get_time_usec() + INSTANCE_WAIT_USEC;
+   for (;;)
+   {
+      int key = retro_eventcount_prepare_wait(&instance_records_ec);
+      retro_time_t left;
+      if (instance_entry_recorded(entry))
+      {
+         retro_eventcount_cancel_wait(&instance_records_ec);
+         return true;
+      }
+      left = deadline - cpu_features_get_time_usec();
+      if (left <= 0)
+      {
+         retro_eventcount_cancel_wait(&instance_records_ec);
+         return false;
+      }
+      retro_eventcount_commit_wait_timeout(&instance_records_ec, key, left);
+   }
+}
+#endif
+#endif
+
+/* Before any other thread starts: the probe is a plain static. */
+static void instance_mode_start(void)
+{
+#ifdef HARNESS_INSTANCE_LANE
+#ifdef HAVE_THREADS
+   instance_main_thread   = sthread_get_current_thread_id();
+   instance_records_ec_ok = retro_eventcount_init(&instance_records_ec);
+#endif
+   core_instance_set_probe(instance_probe);
+#endif
+#ifndef _WIN32
+   setenv("HARNESS_CORE_INSTANCE", "1", 1);
+#ifdef HAVE_THREADS
+   setenv("HARNESS_CORE_LOG_THREAD", "1", 1);
+#endif
+#endif
+}
+
+static void lane_core_instances(void)
+{
+#if !defined(DEBUG)
+   printf("[skip] core instances: needs DEBUG\n");
+#elif !defined(HARNESS_INSTANCE_LANE)
+   printf("[skip] core instances: needs dynamic cores and dlopen\n");
+#else
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   settings_t *settings        = config_get_ptr();
+   unsigned had = failures;
+   unsigned i;
+   bool read;
+   bool updated;
+   void *core;
+   void *state;
+   char *info_dir;
+   struct retro_system_info sysinfo;
+   retro_ctx_serialize_info_t serial_info;
+   retro_ctx_controller_info_t pad;
+   retro_ctx_memory_info_t mem;
+   retro_ctx_cheat_info_t cheat;
+#ifdef HAVE_RUNAHEAD
+   bool     saved_on      = settings->bools.run_ahead_enabled;
+   bool     saved_second  = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide    = settings->bools.run_ahead_hide_warnings;
+   bool     saved_preempt = settings->bools.preemptive_frames_enable;
+   unsigned saved_frames  = settings->uints.run_ahead_frames;
+#endif
+#ifdef HAVE_REWIND
+   bool     saved_rewind  = settings->bools.rewind_enable;
+   char     rewind_msg[128];
+   unsigned rewind_time   = 0;
+#endif
+#ifdef HAVE_THREADS
+   audio_driver_t saved_audio = audio_null;
+   void (*audio_callback)(void);
+#endif
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   struct retro_perf_counter *main_ctr;
+   struct retro_perf_counter *copy_ctr;
+   struct retro_perf_counter *late_ctr;
+   void (*perf_register_late)(void);
+#endif
+
+   /* read now: the image goes with the unload */
+   core = dlopen(core_path_g, RTLD_NOW | RTLD_NOLOAD);
+   read = core && instance_read_image(INSTANCE_MAIN, core);
+   if (core)
+      dlclose(core);
+   if (!read)
+   {
+      CHECK(false, "core instances: the core's entry strings were not found");
+      return;
+   }
+
+   run_frames(5);
+
+   /* a paused frame sends the last one again */
+   command_event(CMD_EVENT_PAUSE, NULL);
+   retro_atomic_store_release_int(&instance_phase, INSTANCE_PHASE_PAUSED);
+   run_loop_frames(3);
+   retro_atomic_store_release_int(&instance_phase, INSTANCE_PHASE_ANY);
+   command_event(CMD_EVENT_UNPAUSE, NULL);
+
+   /* the frontend's own call, outside any entry */
+   runloop_environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated);
+
+   serial_info.size       = core_serialize_size();
+   state                  = malloc(serial_info.size);
+   serial_info.data       = state;
+   serial_info.data_const = state;
+   CHECK(state && core_serialize(&serial_info),
+         "core instances: core_serialize failed");
+   CHECK(state && core_unserialize(&serial_info),
+         "core instances: core_unserialize failed");
+   free(state);
+
+   core_reset();
+   pad.port   = 0;
+   pad.device = RETRO_DEVICE_JOYPAD;
+   core_set_controller_port_device(&pad);
+   mem.id     = RETRO_MEMORY_SAVE_RAM;
+   core_get_memory(&mem);
+   core_reset_cheat();
+   cheat.index   = 0;
+   cheat.enabled = true;
+   cheat.code    = "0";
+   core_set_cheat(&cheat);
+
+   /* the probe opens the running core only when its cache misses */
+   runloop_core_probe_cache_free();
+   info_dir = (char*)malloc(sizeof(settings->paths.path_libretro_info));
+   if (info_dir)
+      strlcpy(info_dir, settings->paths.path_libretro_info,
+            sizeof(settings->paths.path_libretro_info));
+   settings->paths.path_libretro_info[0] = '\0';
+   CHECK(libretro_get_system_info(core_path_g, &sysinfo, NULL),
+         "core instances: libretro_get_system_info failed");
+   if (info_dir)
+      strlcpy(settings->paths.path_libretro_info, info_dir,
+            sizeof(settings->paths.path_libretro_info));
+   free(info_dir);
+
+#ifdef HAVE_RUNAHEAD
+   /* run-ahead in one instance, then the preemptive frames */
+   runahead_clear_variables(runloop_st);
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = false;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = 2;
+   run_loop_frames(10);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "core instances: run-ahead turned itself off");
+   settings->bools.run_ahead_enabled            = false;
+
+   settings->bools.preemptive_frames_enable     = true;
+   command_event(CMD_EVENT_PREEMPT_UPDATE, NULL);
+   CHECK(runloop_st->preempt_data != NULL,
+         "core instances: the preemptive frames did not start");
+   run_loop_frames(10);
+   settings->bools.preemptive_frames_enable     = saved_preempt;
+   command_event(CMD_EVENT_PREEMPT_UPDATE, NULL);
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+#endif
+
+#ifdef HAVE_REWIND
+   settings->bools.rewind_enable = true;
+   command_event(CMD_EVENT_REWIND_INIT, NULL);
+   run_loop_frames(10);
+   CHECK(runloop_st->rewind_st.state != NULL,
+         "core instances: rewind did not start");
+   /* one step back, as the hotkey takes it */
+   CHECK(state_manager_check_rewind(&runloop_st->rewind_st,
+            &runloop_st->current_core, true,
+            settings->uints.rewind_granularity, false,
+            rewind_msg, sizeof(rewind_msg), &rewind_time),
+         "core instances: the rewind step did not rewind");
+   run_loop_frames(1);
+   settings->bools.rewind_enable = saved_rewind;
+   command_event(CMD_EVENT_REWIND_DEINIT, NULL);
+#endif
+
+   retroarch_ctl(RARCH_CTL_CORE_OPTION_UPDATE_DISPLAY, NULL);
+
+   input_keyboard_event(true, RETROK_a, 'a', 0, RETRO_DEVICE_KEYBOARD);
+   input_keyboard_event(false, RETROK_a, 0, 0, RETRO_DEVICE_KEYBOARD);
+
+   disk_control_get_num_images(&runloop_st->system.disk_control);
+   disk_control_get_image_index(&runloop_st->system.disk_control);
+
+   instance_hw_context_restarts();
+
+#ifdef HAVE_THREADS
+   /* The callback runs on the threaded wrapper's thread, which needs a
+    * device: the null driver gets the counting one. */
+   core           = dlopen(core_path_g, RTLD_NOW | RTLD_NOLOAD);
+   audio_callback = core
+      ? (void (*)(void))dlsym(core, "harness_core_audio_callback") : NULL;
+   if (core)
+      dlclose(core);
+   CHECK(audio_callback != NULL,
+         "core instances: the core's audio callback switch was not found");
+   if (audio_callback)
+   {
+      audio_callback();
+      run_frames(1); /* registers it */
+      audio_null.init               = avd_init;
+      audio_null.write              = avd_write;
+      audio_null.stop               = avd_true;
+      audio_null.start              = avd_start;
+      audio_null.alive              = avd_true;
+      audio_null.set_nonblock_state = avd_nonblock;
+      audio_null.free               = avd_free;
+      audio_null.use_float          = avd_float;
+      command_event(CMD_EVENT_AUDIO_REINIT, NULL);
+      command_event(CMD_EVENT_AUDIO_STOP, NULL);
+      command_event(CMD_EVENT_AUDIO_START, NULL);
+      run_frames(5);
+      CHECK(instance_wait_entry(HARNESS_ENTRY_audio_callback),
+            "core instances: the core's audio callback was not called");
+      /* down first: the wrapper's thread frees through the device */
+      driver_uninit(DRIVER_AUDIO_MASK, DRIVER_LIFETIME_RESET);
+      audio_null = saved_audio;
+      command_event(CMD_EVENT_AUDIO_REINIT, NULL);
+   }
+#endif
+
+   /* serialized on a task thread; no content, so the state is named
+    * here */
+   snprintf(runloop_st->name.savestate, sizeof(runloop_st->name.savestate),
+         "%s/instance.state", harness_dir_g);
+   set_save_state_in_background(true);
+   CHECK(command_event(CMD_EVENT_SAVE_STATE, NULL),
+         "core instances: the background save did not start");
+   for (i = 0; i < INSTANCE_SAVE_FRAMES && content_save_state_in_progress(NULL); i++)
+      run_loop_frames(1);
+   set_save_state_in_background(false);
+   runloop_st->name.savestate[0] = '\0';
+   CHECK(!content_save_state_in_progress(NULL),
+         "core instances: the background save did not finish");
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   main_ctr = (struct retro_perf_counter*)dlsym(runloop_st->lib_handle,
+         "harness_perf_counter");
+   CHECK(retro_get_perf_count_libretro() == 1
+         && retro_get_perf_counter_libretro()[0] == main_ctr,
+         "core instances: the main image's perf counter is not listed");
+
+   /* run-ahead's second instance, from its attach to its destroy */
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = 2;
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle
+         && instance_read_image(INSTANCE_COPY,
+            runloop_st->secondary_lib_handle),
+         "core instances: run-ahead's second instance did not attach");
+   copy_ctr = runloop_st->secondary_lib_handle
+      ? (struct retro_perf_counter*)dlsym(runloop_st->secondary_lib_handle,
+            "harness_perf_counter")
+      : NULL;
+   CHECK(retro_get_perf_count_libretro() == 2
+         && retro_get_perf_counter_libretro()[0] == main_ctr
+         && retro_get_perf_counter_libretro()[1] == copy_ctr,
+         "core instances: the copy's perf counter is not listed");
+   /* registered after the copy's: the release has one to keep past it */
+   late_ctr           = (struct retro_perf_counter*)dlsym(
+         runloop_st->lib_handle, "harness_perf_counter_late");
+   perf_register_late = (void (*)(void))dlsym(runloop_st->lib_handle,
+         "harness_core_perf_register_late");
+   if (perf_register_late)
+      perf_register_late();
+   CHECK(late_ctr && perf_register_late
+         && retro_get_perf_count_libretro() == 3
+         && retro_get_perf_counter_libretro()[0] == main_ctr
+         && retro_get_perf_counter_libretro()[1] == copy_ctr
+         && retro_get_perf_counter_libretro()[2] == late_ctr,
+         "core instances: the main image's later perf counter is not listed");
+   if (runloop_st->secondary_lib_handle)
+   {
+      void *copy = runloop_st->secondary_lib_handle;
+      bool *main_camera_given;
+      bool *copy_camera_given;
+      bool *main_location_given;
+      bool *copy_location_given;
+      retro_camera_lifetime_status_t main_camera_initialized;
+      retro_location_lifetime_status_t main_location_initialized;
+
+      CHECK(   (main_camera_given = (bool*)dlsym(runloop_st->lib_handle,
+                  "harness_camera_given"))
+            && (copy_camera_given = (bool*)dlsym(copy,
+                  "harness_camera_given"))
+            && *main_camera_given && !*copy_camera_given,
+            "core instances: the copy was given the camera");
+      CHECK(   (main_camera_initialized = (retro_camera_lifetime_status_t)
+                  dlsym(runloop_st->lib_handle, "harness_camera_initialized"))
+            && camera_state_get_ptr()->cb.initialized
+                  == main_camera_initialized,
+            "core instances: the copy took the camera callbacks");
+      CHECK(   (main_location_given = (bool*)dlsym(runloop_st->lib_handle,
+                  "harness_location_given"))
+            && (copy_location_given = (bool*)dlsym(copy,
+                  "harness_location_given"))
+            && *main_location_given && !*copy_location_given,
+            "core instances: the copy was given location");
+      CHECK(   (main_location_initialized = (retro_location_lifetime_status_t)
+                  dlsym(runloop_st->lib_handle, "harness_location_initialized"))
+            && runloop_st->system.location_cb.initialized
+                  == main_location_initialized,
+            "core instances: the copy took the location callbacks");
+   }
+   run_loop_frames(10);
+   input_keyboard_event(true, RETROK_a, 'a', 0, RETRO_DEVICE_KEYBOARD);
+   input_keyboard_event(false, RETROK_a, 0, 0, RETRO_DEVICE_KEYBOARD);
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+#ifdef HAVE_MENU
+   menu_state_get_ptr()->flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+#endif
+   runahead_secondary_core_destroy(runloop_st);
+#ifdef HAVE_MENU
+   CHECK(menu_state_get_ptr()->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH,
+         "core instances: the menu was not told its perf counter entries"
+         " moved");
+#endif
+   CHECK(   retro_get_perf_counter_libretro()[0] == main_ctr
+         && retro_get_perf_counter_libretro()[1] != copy_ctr,
+         "core instances: the closed copy's perf counter is still listed");
+   CHECK(   retro_get_perf_count_libretro() == 2
+         && retro_get_perf_counter_libretro()[1] == late_ctr,
+         "core instances: the counter registered after the copy's was not"
+         " kept");
+   CHECK(!retro_get_perf_counter_libretro()[2],
+         "core instances: the entry the release left is not NULL");
+#endif
+
+   /* the core closes a frame or more later, as a staged load does */
+   command_event(CMD_EVENT_UNLOAD_CORE, NULL);
+   for (i = 0; i < 60 && runloop_st->lib_handle; i++)
+      run_loop_frames(1);
+   CHECK(!runloop_st->lib_handle, "core instances: the core was not closed");
+
+   instance_check_records();
+   if (failures == had)
+      printf("[pass] core instances: every call from each image, on any"
+            " thread, came through its own instance's callbacks\n");
+#endif
+}
+
 int main(int argc, char *argv[])
 {
    char cfg_path[512];
@@ -9049,7 +11993,14 @@ int main(int argc, char *argv[])
    static const char *const load_poll_name[3] = { "early", "normal", "late" };
    const char *load_poll_env = getenv("HARNESS_LOAD_POLL");
    unsigned    load_poll     = POLL_TYPE_LATE;
+   /* HARNESS_INSTANCE: the core-instance lane alone */
+   bool        instance_mode = getenv("HARNESS_INSTANCE") != NULL;
    (void)argc;
+
+   if (instance_mode)
+      instance_mode_start();
+
+   setvbuf(stdout, NULL, _IOLBF, 0);
 
    if (load_poll_env)
    {
@@ -9101,7 +12052,8 @@ int main(int argc, char *argv[])
       fprintf(cfg, "menu_pause_libretro = \"true\"\n");
       fprintf(cfg, "config_save_on_exit = \"false\"\n");
       fprintf(cfg, "threaded_data_runloop_enable = \"%s\"\n",
-            getenv("HARNESS_THREADED_TASKS") ? "true" : "false");
+            (getenv("HARNESS_THREADED_TASKS") || instance_mode)
+            ? "true" : "false");
       fprintf(cfg, "input_poll_type_behavior = \"%u\"\n", load_poll);
       fclose(cfg);
    }
@@ -9205,15 +12157,21 @@ int main(int argc, char *argv[])
    /* Loaded with another poll mode than the default, only the lane
     * that depends on it runs: the rest was measured in the default
     * run. */
-   if (load_poll_env)
+   if (instance_mode)
+      lane_core_instances();
+   else if (load_poll_env)
       lane_input_poll_sites(load_poll_name[load_poll]);
    else
    {
       lane_frame_path_heap();
       lane_frame_cost();
+      lane_play_time();
       lane_input_cost();
       lane_input_poll_modes();
       lane_device_registry();
+      lane_shared_ports();
+      lane_plays_as_reconnect();
+      lane_superseded_connect_toast();
       lane_input_poll_sites(load_poll_name[load_poll]);
       lane_output_store();
       /* before the core-view lane, whose netplay check leaves the
@@ -9231,6 +12189,8 @@ int main(int argc, char *argv[])
       lane_menu_pause();
       lane_gun_buttons_kept_mice();
       lane_hotkey_facts();
+      lane_enabler_tap();
+      lane_enabler_tap_polled();
       lane_ai_presses();
       lane_menu_repeat_rates();
       lane_pointer_store();
@@ -9239,6 +12199,7 @@ int main(int argc, char *argv[])
       lane_quit_combo();
       lane_restart_hold();
       lane_sticks_read_once();
+      lane_menu_playlist_stick();
       lane_deadzone_numbers();
       lane_dpad_sticks_once();
       lane_stick_sources();
@@ -9260,7 +12221,15 @@ int main(int argc, char *argv[])
       lane_entry_capture();
       lane_entry_target_pick();
       lane_bind_settings();
+      lane_bind_all_device_index();
+      lane_bind_mouse_device_index();
       lane_aim_stick();
+      lane_touchpad();
+      lane_runahead_second_instance();
+      lane_runahead_err_second_instance();
+      lane_runahead_menu_second_instance();
+      lane_runahead_menu_pending_copy();
+      lane_runahead_menu_no_core();
       lane_core_view();
       lane_key_events();
       lane_osk_chinese();
@@ -9269,13 +12238,18 @@ int main(int argc, char *argv[])
       lane_joypad_reinit();
       lane_av_info_keeps_audio();
       lane_av_info_frame_limit();
+      lane_hardcore_slow_fast_forward();
    }
 
-   lane_sensor_snapshot_idle();
-   lane_hw_context_restart();
+   /* the instance lane has unloaded the core */
+   if (!instance_mode)
+   {
+      lane_sensor_snapshot_idle();
+      lane_hw_context_restart();
 
-   /* last: it closes the content the other lanes run on */
-   lane_remap_close();
+      /* last: it closes the content the other lanes run on */
+      lane_remap_close();
+   }
 
    if (failures)
    {

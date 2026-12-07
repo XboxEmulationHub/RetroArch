@@ -22,7 +22,8 @@ TARGET := save_state_io_test
 # protocol is identical either way and the locks only serialise it.
 #
 # HAVE_COMPRESSION stays undefined, so the plain intfstream path is
-# the one under test; the rzip path wraps the same handler loop.
+# the one under test; the rzip path wraps the same handler loop.  RZIP=1
+# below is the build with it.
 REPO_ROOT         := ../../..
 LIBRETRO_COMM_DIR := $(REPO_ROOT)/libretro-common
 
@@ -38,6 +39,7 @@ SOURCES := save_state_io_test.c \
            $(LIBRETRO_COMM_DIR)/lists/string_list.c \
            $(LIBRETRO_COMM_DIR)/queues/task_queue.c \
            $(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
+           $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
            $(LIBRETRO_COMM_DIR)/streams/file_stream.c \
            $(LIBRETRO_COMM_DIR)/string/rstrtod.c \
            $(LIBRETRO_COMM_DIR)/streams/interface_stream.c \
@@ -45,6 +47,20 @@ SOURCES := save_state_io_test.c \
            $(LIBRETRO_COMM_DIR)/string/stdstring.c \
            $(LIBRETRO_COMM_DIR)/time/rtime.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
+
+# RZIP=1 builds the same oracle with HAVE_COMPRESSION, as the frontend
+# ships: states go through rzip, and the lanes that need it (a backup
+# of a compressed slot) run. Its objects go under their own directory.
+ifeq ($(RZIP),1)
+TARGET        := save_state_io_test_rzip
+SAMPLE_OBJDIR := obj_rzip
+SOURCES += $(LIBRETRO_COMM_DIR)/streams/rzip_stream.c \
+           $(LIBRETRO_COMM_DIR)/streams/trans_stream.c \
+           $(LIBRETRO_COMM_DIR)/streams/trans_stream_pipe.c \
+           $(LIBRETRO_COMM_DIR)/streams/trans_stream_deflate.c \
+           $(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c
+CFLAGS  += -DHAVE_COMPRESSION
+endif
 
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
            -DHAVE_THREADS \
@@ -58,9 +74,7 @@ CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
 # kernel hands back the same region on the next request.
 # --wrap=calloc so a lane can fail the allocations a finishing task
 # would make, to show the notified caller is told regardless.
-# --wrap=task_queue_park so a lane can count the load handler's parks.
-LDFLAGS += -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=task_queue_park \
-           -lpthread -lm
+LDFLAGS += -Wl,--wrap=malloc -Wl,--wrap=calloc -lpthread -lm
 
 # Extra flags for the caller; CFLAGS= on the command line would replace
 # everything set above instead of adding to it.

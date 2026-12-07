@@ -71,7 +71,7 @@ void cocoa_main_thread_sync(void (*func)(void *userdata), void *userdata);
 static uint32_t cocoa_vk_gfx_ctx_get_flags(void *data)
 {
    uint32_t flags = 0;
-#if defined(HAVE_SLANG) && defined(HAVE_SPIRV_CROSS)
+#if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
    BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_SLANG);
 #endif
    return flags;
@@ -93,8 +93,6 @@ static void cocoa_vk_gfx_ctx_destroy_mainthread(void *userdata)
    cocoa_vk_ctx_data_t *cocoa_ctx = (cocoa_vk_ctx_data_t*)userdata;
 
    vulkan_context_destroy(&cocoa_ctx->vk, cocoa_ctx->vk.vk_surface != VK_NULL_HANDLE);
-   if (cocoa_ctx->vk.context.queue_lock)
-      slock_free(cocoa_ctx->vk.context.queue_lock);
    memset(&cocoa_ctx->vk, 0, sizeof(cocoa_ctx->vk));
 }
 

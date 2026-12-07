@@ -36,6 +36,8 @@
  *                defined, are refused.
  *  longer seq    a sequence longer than any before it decodes without
  *                writing past the superblock list.
+ *  short seq     what a sequence shorter than the state leaves out
+ *                decodes as zeros, not as what the buffer held.
  *  record after  recording a checkpoint on a handle whose superblock
  *                list a short sequence sized does not write past it.
  *  no layout     a replay whose header gives no block size is refused.
@@ -46,6 +48,14 @@
  *                checkpoint cleanly or writes one that decodes.
  *  oom load      decoding a recorded checkpoint with the Nth allocation
  *                failing, likewise, refuses it or decodes it whole.
+ *  steady        after the first checkpoints, recording and decoding
+ *                one allocates nothing state-sized, raw or statestream,
+ *                plain or zstd, and each decodes to the bytes written.
+ *  new_blocks    a checkpoint made of blocks the replay has not seen is
+ *                recorded and read back without an allocation per
+ *                block: the index keeps them in slabs.
+ *  slots         the index hands a collected object's slot to the next
+ *                one, and no two objects share one.
  *
  * The block and superblock sizes are small so a state spans many
  * superblocks.  Run under ASan + UBSan, an out-of-bounds access, a
@@ -69,6 +79,8 @@
 #include "../../../input/bsv/bsvmovie.h"
 #include "../../../input/bsv/uint32s_index.h"
 #include "../../../libretro-db/rmsgpack.h"
+#include <encodings/rzstd.h>
+#include <array/rbuf.h>
 
 /* Production values from input/bsv/bsvmovie.c. */
 #define BSV_IFRAME_START_TOKEN          0x00
@@ -109,8 +121,8 @@ input_driver_state_t *input_state_get_ptr(void) { return &input_st; }
 /* the replay is over: the frontend's call for it, on the state above */
 void bsv_movie_set_end(void) { input_st.bsv_movie_state.flags |= BSV_FLAG_MOVIE_END; }
 bool content_load_state_in_progress(void *data) { (void)data; return false; }
-void input_keyboard_event(bool down, unsigned code, uint32_t character,
-      uint16_t mod, unsigned device) { (void)down; (void)code; (void)character; (void)mod; (void)device; }
+void input_keyboard_event_core(bool down, unsigned code, uint32_t character,
+      uint16_t mod, bool replayed) { (void)down; (void)code; (void)character; (void)mod; (void)replayed; }
 const char *msg_hash_to_str(enum msg_hash_enums msg) { (void)msg; return "msg"; }
 void runloop_msg_queue_push(const char *msg, size_t len,
       unsigned prio, unsigned duration, bool flush, char *title,
@@ -146,6 +158,15 @@ void *__real_malloc(size_t size);
 void *__real_calloc(size_t n, size_t size);
 void *__real_realloc(void *ptr, size_t size);
 
+/* While non-zero, allocations of at least this many bytes are counted */
+static size_t   big_alloc = 0;
+static unsigned n_big_allocs = 0;
+/* While set, every allocation is counted */
+static bool     count_allocs = false;
+static unsigned n_allocs = 0;
+/* statestream encoding buffers: half again the state */
+static unsigned n_encode_bufs = 0;
+
 static bool alloc_fails(void)
 {
    if (fail_countdown < 0)
@@ -160,14 +181,25 @@ static bool alloc_fails(void)
 
 void *__wrap_malloc(size_t size)
 {
+   n_allocs += count_allocs;
+   if (big_alloc && size >= big_alloc)
+      n_big_allocs++;
+   if (big_alloc && size == STATE_SIZE + STATE_SIZE / 2)
+      n_encode_bufs++;
    return alloc_fails() ? NULL : __real_malloc(size);
 }
 void *__wrap_calloc(size_t n, size_t size)
 {
+   n_allocs += count_allocs;
+   if (big_alloc && n * size >= big_alloc)
+      n_big_allocs++;
    return alloc_fails() ? NULL : __real_calloc(n, size);
 }
 void *__wrap_realloc(void *ptr, size_t size)
 {
+   n_allocs += count_allocs;
+   if (big_alloc && size >= big_alloc)
+      n_big_allocs++;
    return alloc_fails() ? NULL : __real_realloc(ptr, size);
 }
 
@@ -193,6 +225,19 @@ static void movie_free(bsv_movie_t *m)
    free(m->superblock_seq);
    free(m->cur_save);
    free(m->last_save);
+   free(m->ckpt_scratch[0]);
+   free(m->ckpt_scratch[1]);
+   free(m->ckpt_scratch[2]);
+   if (m->mem_stream[0])
+   {
+      intfstream_close(m->mem_stream[0]);
+      free(m->mem_stream[0]);
+   }
+   if (m->mem_stream[1])
+   {
+      intfstream_close(m->mem_stream[1]);
+      free(m->mem_stream[1]);
+   }
    free(m);
 }
 
@@ -337,6 +382,27 @@ static void lane_longer_seq(void)
    puts("[ok] longer seq");
 }
 
+static void lane_short_seq(void)
+{
+   bsv_movie_t *r = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   size_t n, i, covered = 2 * BLOCK_BYTES * SUPERBLOCK_LEN;
+   bool zeros = true;
+
+   r->cur_save      = (uint8_t*)malloc(STATE_SIZE);
+   r->cur_save_cap  = STATE_SIZE;
+   r->cur_save_size = STATE_SIZE;
+   memset(r->cur_save, 0xA5, STATE_SIZE);
+   n = make_payload(payload, false, 0, 0, 0, 2);
+   n = wrap_checkpoint(ckpt, payload, (uint32_t)n);
+   CHECK(load(r, ckpt, n), "short seq: loads");
+   for (i = covered; i < STATE_SIZE; i++)
+      zeros = zeros && !r->cur_save[i];
+   CHECK(zeros, "short seq: the rest of the state is zeros");
+
+   movie_free(r);
+   puts("[ok] short seq");
+}
+
 static void lane_record_after(void)
 {
    bsv_movie_t *m = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
@@ -408,6 +474,7 @@ static void lane_wrong_type(void)
       size_t n = make_wrong_type(payload, pos);
       fill_state(1);
       r->cur_save      = (uint8_t*)calloc(1, STATE_SIZE);
+      r->cur_save_cap  = STATE_SIZE;
       r->cur_save_size = STATE_SIZE;
       n = wrap_checkpoint(ckpt, payload, (uint32_t)n);
       CHECK(!load(r, ckpt, n), "wrong type at position %u is refused", pos);
@@ -493,6 +560,268 @@ static void lane_oom_load(void)
    printf("[ok] oom load (%ld allocations, %u refused)\n", nth, refused);
 }
 
+/* Checkpoints keep their buffers: a replay records or plays one every
+ * few seconds, mid-game, so after the first ones the replay allocates
+ * nothing state-sized of its own - not the statestream encoding, not
+ * the compressed copy, not the decode (a raw state inflates straight
+ * into cur_save). What zstd allocates inside a call is its own: it is
+ * measured on the same state through rzstd directly and allowed for.
+ * Each encoding with and without zstd, and each state decodes to the
+ * bytes written. */
+static unsigned codec_big_allocs(void)
+{
+   static uint8_t z[STATE_SIZE * 2], back[STATE_SIZE];
+   size_t zn = 0, bn = 0;
+   n_big_allocs = 0;
+   big_alloc    = STATE_SIZE / 2;
+   rzstd_encode(z, sizeof(z), core_state, STATE_SIZE, 3, &zn);
+   rzstd_decode(back, sizeof(back), z, zn, &bn);
+   big_alloc    = 0;
+   return n_big_allocs;
+}
+
+static void lane_steady(void)
+{
+   static const uint8_t comps[2] = { REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+                                     REPLAY_CHECKPOINT2_COMPRESSION_ZSTD };
+   static const uint8_t encs[2]  = { REPLAY_CHECKPOINT2_ENCODING_RAW,
+                                     REPLAY_CHECKPOINT2_ENCODING_STATESTREAM };
+   static uint8_t want[STATE_SIZE];
+   unsigned c, e;
+   for (c = 0; c < 2; c++)
+      for (e = 0; e < 2; e++)
+      {
+         bsv_movie_t *w = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+         bsv_movie_t *r = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+         unsigned seed, extra = 0;
+         for (seed = 1; seed <= 8; seed++)
+         {
+            int64_t  n;
+            bool     ok;
+            unsigned codec = 0, sizable = 0;
+            fill_state(seed);
+            if (comps[c] == REPLAY_CHECKPOINT2_COMPRESSION_ZSTD
+                  && encs[e] == REPLAY_CHECKPOINT2_ENCODING_RAW)
+               codec = codec_big_allocs();
+            n_big_allocs = 0;
+            n_encode_bufs = 0;
+            big_alloc    = STATE_SIZE / 2;
+            movie_set_stream(w, stream_buf, STREAM_CAP);
+            n = bsv_movie_write_checkpoint(w, comps[c], encs[e]);
+            movie_set_stream(r, stream_buf, n > 0 ? (size_t)n : 0);
+            ok = n > 12 && bsv_movie_load_checkpoint(r, comps[c], encs[e],
+                  REPLAY_CPBEHAVIOR_DESERIALIZE);
+            big_alloc    = 0;
+            /* through the core: a raw uncompressed state is lent to
+             * it, not held in cur_save */
+            memcpy(want, core_state, STATE_SIZE);
+            memset(core_state, 0xEE, STATE_SIZE);
+            if (ok)
+               bsv_movie_read_next_events(r,
+                     REPLAY_CPBEHAVIOR_DESERIALIZE, false);
+            CHECK(ok && !memcmp(want, core_state, STATE_SIZE),
+                  "steady %u/%u: checkpoint %u decodes", c, e, seed);
+            /* A raw state: whatever is state-sized beyond the codec's
+             * own is the replay's. A statestream one: its encoding
+             * buffer, half again the state, is the replay's (the
+             * statestream reader allocates as it goes, its own). */
+            sizable = (encs[e] == REPLAY_CHECKPOINT2_ENCODING_RAW)
+                  ? (n_big_allocs > codec ? n_big_allocs - codec : 0)
+                  : n_encode_bufs;
+            /* the first two take the buffers, last_save among them */
+            if (seed > 2)
+               extra += sizable;
+         }
+         CHECK(!extra, "steady %u/%u: %u state-sized allocations of the "
+               "replay's own after the first checkpoints", c, e, extra);
+         movie_free(w);
+         movie_free(r);
+      }
+   printf("[ok] steady (raw and statestream, plain and zstd: nothing "
+         "state-sized allocated after the first checkpoints)\n");
+}
+
+/* A statestream checkpoint of a state the indices already hold
+ * allocates nothing: the encoder's buffers and its output stream are
+ * the movie's, kept from the checkpoint before.  With every object
+ * hashing alike the index itself allocates as it looks up, so the
+ * lane is left out of that build. */
+#ifndef uint32s_hash_bytes
+static void lane_encoder_allocs(void)
+{
+   bsv_movie_t *w = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   unsigned i, steady = 0;
+   fill_state(3);
+   for (i = 0; i < 6; i++)
+   {
+      int64_t n;
+      movie_set_stream(w, stream_buf, STREAM_CAP);
+      n_allocs     = 0;
+      count_allocs = true;
+      n = bsv_movie_write_checkpoint(w,
+            REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+            REPLAY_CHECKPOINT2_ENCODING_STATESTREAM);
+      count_allocs = false;
+      CHECK(n > 12, "encoder_allocs: checkpoint %u written", i);
+      /* the first two take the buffers */
+      if (i >= 2)
+         steady += n_allocs;
+   }
+   CHECK(!steady, "encoder_allocs: %u allocations over four checkpoints "
+         "of a known state", steady);
+   movie_free(w);
+   printf("[ok] encoder_allocs (a known state's checkpoint allocates "
+         "nothing)\n");
+}
+
+/* Nor does reading one back: the decoder's stream is the movie's, the
+ * checkpoint's numbers are read where they lie, and only blocks and
+ * superblocks the replay has not seen are allocated (the index keeps
+ * them). */
+static void lane_decoder_allocs(void)
+{
+   bsv_movie_t *w = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   bsv_movie_t *r = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   unsigned i, steady = 0;
+   fill_state(5);
+   for (i = 0; i < 6; i++)
+   {
+      int64_t n;
+      bool ok;
+      movie_set_stream(w, stream_buf, STREAM_CAP);
+      n = bsv_movie_write_checkpoint(w,
+            REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+            REPLAY_CHECKPOINT2_ENCODING_STATESTREAM);
+      movie_set_stream(r, stream_buf, n > 0 ? (size_t)n : 0);
+      n_allocs     = 0;
+      count_allocs = true;
+      ok = n > 12 && bsv_movie_load_checkpoint(r,
+            REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+            REPLAY_CHECKPOINT2_ENCODING_STATESTREAM,
+            REPLAY_CPBEHAVIOR_DESERIALIZE);
+      count_allocs = false;
+      CHECK(ok && r->cur_save && !memcmp(r->cur_save, core_state, STATE_SIZE),
+            "decoder_allocs: checkpoint %u decodes", i);
+      /* the first two take the buffers */
+      if (i >= 2)
+         steady += n_allocs;
+   }
+   CHECK(!steady, "decoder_allocs: %u allocations over four checkpoints "
+         "of a known state", steady);
+   movie_free(w);
+   movie_free(r);
+   printf("[ok] decoder_allocs (a known state's checkpoint reads back "
+         "with no allocation)\n");
+}
+
+/* A state of blocks no checkpoint before it held. */
+static void fill_new_state(unsigned seed)
+{
+   size_t i;
+   uint32_t x = 0x9e3779b9u * (seed + 1);
+   for (i = 0; i < STATE_SIZE; i++)
+   {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+      core_state[i] = (uint8_t)x;
+   }
+}
+
+static void lane_new_blocks(void)
+{
+   bsv_movie_t *w = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   bsv_movie_t *r = movie_new(BLOCK_BYTES, SUPERBLOCK_LEN);
+   unsigned i, enc = 0, dec = 0;
+   unsigned blocks = 6 * (STATE_SIZE / BLOCK_BYTES);
+   for (i = 0; i < 8; i++)
+   {
+      int64_t n;
+      bool ok;
+      fill_new_state(i);
+      movie_set_stream(w, stream_buf, STREAM_CAP);
+      n_allocs     = 0;
+      count_allocs = true;
+      n = bsv_movie_write_checkpoint(w,
+            REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+            REPLAY_CHECKPOINT2_ENCODING_STATESTREAM);
+      count_allocs = false;
+      if (i >= 2)
+         enc += n_allocs;
+      movie_set_stream(r, stream_buf, n > 0 ? (size_t)n : 0);
+      n_allocs     = 0;
+      count_allocs = true;
+      ok = n > 12 && bsv_movie_load_checkpoint(r,
+            REPLAY_CHECKPOINT2_COMPRESSION_NONE,
+            REPLAY_CHECKPOINT2_ENCODING_STATESTREAM,
+            REPLAY_CPBEHAVIOR_DESERIALIZE);
+      count_allocs = false;
+      if (i >= 2)
+         dec += n_allocs;
+      CHECK(ok && r->cur_save && !memcmp(r->cur_save, core_state, STATE_SIZE),
+            "new_blocks: checkpoint %u decodes", i);
+   }
+   /* the lists and the slabs grow now and then; a block is not one */
+   CHECK(enc * 8 < blocks, "new_blocks: %u allocations recording %u new "
+         "blocks", enc, blocks);
+   CHECK(dec * 8 < blocks, "new_blocks: %u allocations reading %u new "
+         "blocks", dec, blocks);
+   movie_free(w);
+   movie_free(r);
+   printf("[ok] new_blocks (%u new blocks: %u allocations recorded, %u "
+         "read back)\n", blocks, enc, dec);
+}
+
+#endif
+
+static void lane_slots(void)
+{
+   static const size_t sizes[2] = { 1, 5 };
+   unsigned s;
+   for (s = 0; s < 2; s++)
+   {
+      uint32s_index_t *idx = uint32s_index_new(sizes[s], 0, 0);
+      uint32_t obj[5] = {0}, first = 0;
+      size_t slabs = 0;
+      unsigned round, i;
+      bool intact = true;
+      for (round = 0; round < 4; round++)
+      {
+         for (i = 0; i < 9000; i++)
+         {
+            uint32s_insert_result_t res;
+            obj[0] = 1 + i + round * 100000;
+            res    = uint32s_index_insert(idx, obj, round + 1);
+            if (!i)
+               first = res.index;
+            intact = intact && res.is_new && res.index == first + i;
+         }
+         /* each object still holds what went into it */
+         for (i = 0; i < 9000; i++)
+         {
+            uint32_t *got = uint32s_index_get(idx, first + i);
+            obj[0] = 1 + i + round * 100000;
+            intact = intact && got
+               && !memcmp(got, obj, sizes[s] * sizeof(uint32_t));
+         }
+         if (!round)
+            slabs = RBUF_LEN(idx->slabs);
+         uint32s_index_remove_after(idx, 0);
+      }
+      memset(obj, 0, sizeof(obj));
+      CHECK(intact, "slots %u: an object lost its contents", s);
+      CHECK(slabs > 1 && RBUF_LEN(idx->slabs) == slabs,
+            "slots %u: %u slabs after the first round, %u after the last",
+            s, (unsigned)slabs, (unsigned)RBUF_LEN(idx->slabs));
+      CHECK(uint32s_index_count(idx) == 1 && uint32s_index_get(idx, 0)
+            && !memcmp(uint32s_index_get(idx, 0), obj,
+               sizes[s] * sizeof(uint32_t)), "slots %u: the zero object", s);
+      /* an insert takes only the slot it was lent */
+      CHECK(!uint32s_index_insert_exact(idx, 1, obj, 1),
+            "slots %u: took an object that is not its slot", s);
+      uint32s_index_free(idx);
+   }
+   puts("[ok] slots");
+}
+
 /* With an argument, runs only the lane of that name. */
 int main(int argc, char **argv)
 {
@@ -504,6 +833,8 @@ int main(int argc, char **argv)
       lane_undefined();
    if (!only || !strcmp(only, "longer"))
       lane_longer_seq();
+   if (!only || !strcmp(only, "shortseq"))
+      lane_short_seq();
    if (!only || !strcmp(only, "record"))
       lane_record_after();
    if (!only || !strcmp(only, "layout"))
@@ -514,6 +845,18 @@ int main(int argc, char **argv)
       lane_oom();
    if (!only || !strcmp(only, "oomload"))
       lane_oom_load();
+   if (!only || !strcmp(only, "steady"))
+      lane_steady();
+#ifndef uint32s_hash_bytes
+   if (!only || !strcmp(only, "encoder_allocs"))
+      lane_encoder_allocs();
+   if (!only || !strcmp(only, "decoder_allocs"))
+      lane_decoder_allocs();
+   if (!only || !strcmp(only, "new_blocks"))
+      lane_new_blocks();
+#endif
+   if (!only || !strcmp(only, "slots"))
+      lane_slots();
    if (n_fail)
    {
       fprintf(stderr, "bsv_statestream_test: %u check(s) failed\n", n_fail);

@@ -30,6 +30,10 @@
 #include <formats/image.h>
 
 #include "d3d_common.h"
+#ifdef HAVE_THREADS
+#include "cpu_menu_memory.h"
+#endif
+#include "menu_bloom.h"
 #include "../../verbosity.h"
 
 /* Views on the PC: Xbox 360 cores have none */
@@ -110,6 +114,10 @@ typedef struct d3d9_views
    bool                  active;
    bool                  direct_seen;
    bool                  preset_seen;
+   /* The frame drawn is a hardware core's texture: the preset chains'
+    * frames are render targets each view is copied into */
+   bool                  hw_frame;
+   bool                  hw_seen;
 } d3d9_views_t;
 #endif
 
@@ -169,6 +177,9 @@ typedef struct d3d9_video
     * with a different `rgb32` value.  Defaults to false; the first
     * call will see a NULL tex and create one regardless. */
    bool menu_tex_rgb32;
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_t menu_mem;
+#endif
    /* With Direct3D 9Ex Presentation on, the device's Ex interface
     * (held by the device, so not released here), and where frames
     * wait for the display beside Present: 1 after it, -1 before it
@@ -186,6 +197,32 @@ typedef struct d3d9_video
    d3d9_sw_fb_t sw_fb;
 #ifdef D3D9_VIEWS
    d3d9_views_t views;
+   struct
+   {
+      d3d9_views_target_t tex[2];
+      LPDIRECT3DSURFACE9 target;
+      LPDIRECT3DSURFACE9 depth;
+      LPDIRECT3DSTATEBLOCK9 state;
+      void *ps;
+      D3DVIEWPORT9 viewport;
+      menu_bloom_pass_t plan[MENU_BLOOM_PASSES];
+      int ps_reg;
+      unsigned dims;
+      unsigned passes;
+      bool failed;
+   } bloom;
+   /* The menu's backdrop blur, drawn with the glow's shader: the rect
+    * stretched to half into tex[MENU_BLUR_COPY], in the target's
+    * format, and blurred between tex[0] and tex[1] */
+   struct
+   {
+      d3d9_views_target_t tex[3];
+      D3DFORMAT copy_format;
+      DWORD filter;
+      unsigned dims;
+      bool checked;
+      bool failed;
+   } blur;
 #endif
 #ifdef D3D9_HW_RENDER
    /* A core rendering with this device: libretro_d3d9.h */
@@ -311,7 +348,7 @@ static INLINE HRESULT d3d9_present(d3d9_video_t *d3d)
       HRESULT hr;
       const d3d9_dev_ex_vtbl_t *vt =
             (const d3d9_dev_ex_vtbl_t*)d3d->dev_ex->lpVtbl;
-      retro_time_t at = cpu_features_get_time_usec();
+      retro_perf_tick_t at = cpu_features_get_perf_counter();
       if (d3d->wait_for_vblank < 0)
       {
          vt->WaitForVBlank(d3d->dev_ex, 0);
@@ -325,7 +362,8 @@ static INLINE HRESULT d3d9_present(d3d9_video_t *d3d)
             vt->WaitForVBlank(d3d->dev_ex, 0);
       }
       d3d->present_wait  = d3d->video_info.vsync
-         ? cpu_features_get_time_usec() - at : 0;
+         ? cpu_features_perf_to_usec(cpu_features_get_perf_counter() - at)
+         : 0;
       d3d->present_shown = d3d->video_info.vsync
          && d3d->wait_for_vblank > 0;
       return hr;

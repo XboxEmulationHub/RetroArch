@@ -54,16 +54,24 @@
 #include "../../../menu/menu_defines.h"
 #include "../../../menu/menu_setting.h"
 #include "../../../menu/menu_cbs.h"
+#include "../../../menu/menu_displaylist.h"
 #include "../../../menu/menu_driver.h"
 #include "../../../msg_hash_lbl_str.h"
 #include "../../../msg_hash.h"
 #include "../../../gfx/video_driver.h"
+#ifdef HAVE_GFX_WIDGETS
+#include <retro_atomic.h>
+#include "../../../gfx/gfx_widgets.h"
+#endif
 #include "../../../input/input_driver.h"
 #include "../../../frontend/frontend_driver.h"
 
 static unsigned failures = 0;
 static unsigned inits;
 static void *(*null_init)(const video_info_t *video);
+/* Off: the driver has no HDR path, so its init never asks for the
+ * main window's HDR values */
+static bool harness_hdr_path = true;
 
 #define CHECK(cond, ...) \
    do { \
@@ -81,6 +89,8 @@ static void *harness_init(const video_info_t *video)
    void *ret = null_init(video);
    inits++;
    video_driver_modify_disp_flags(VIDEO_FLAG_HDR_SUPPORT, 0);
+   if (harness_hdr_path)
+      video_driver_hdr_main();
    return ret;
 }
 
@@ -491,6 +501,745 @@ static void lane_hdr_restart_scope(void)
    CHECK(audio_inits == before_audio, "disabling HDR must retain audio");
 }
 
+static unsigned hdr_paper_pokes;
+static unsigned hdr_menu_pokes;
+static float hdr_paper_poked;
+static float hdr_menu_poked;
+static video_poke_interface_t hdr_poke;
+
+static void hdr_record_paper(void *data, float nits)
+{
+   (void)data;
+   hdr_paper_pokes++;
+   hdr_paper_poked = nits;
+}
+
+static void hdr_record_menu(void *data, float nits)
+{
+   (void)data;
+   hdr_menu_pokes++;
+   hdr_menu_poked = nits;
+}
+
+/* The driver's poke, recording the brightness it is given; returns the
+ * one to put back */
+static const video_poke_interface_t *hdr_poke_install(void)
+{
+   video_driver_state_t *video_st      = video_state_get_ptr();
+   const video_poke_interface_t *saved = video_st->poke;
+
+   hdr_poke                          = *saved;
+   hdr_poke.set_hdr_paper_white_nits = hdr_record_paper;
+   hdr_poke.set_hdr_menu_nits        = hdr_record_menu;
+   video_st->poke                    = &hdr_poke;
+   hdr_paper_pokes                   = 0;
+   hdr_menu_pokes                    = 0;
+   return saved;
+}
+
+/* The restart video_driver_hdr_main_update() asks for; the video inits
+ * it took */
+static unsigned hdr_restart(void)
+{
+   int flags       = DRIVER_VIDEO_AND_INPUT_MASK;
+   unsigned before = inits;
+
+   command_event(CMD_EVENT_REINIT, &flags);
+   video_state_get_ptr()->poke = &hdr_poke;
+   return inits - before;
+}
+
+/* Sets a Video > HDR row through its handler, as a press does; the
+ * video inits it took */
+static unsigned hdr_row(enum msg_hash_enums idx, float value)
+{
+   rarch_setting_t *s = menu_setting_find_enum(idx);
+   unsigned before    = inits;
+
+   CHECK(s != NULL, "fixture: HDR row %d is not a setting", (int)idx);
+   if (!s)
+      return 0;
+   if (s->type == ST_FLOAT)
+      *s->value.target.fraction = value;
+   else
+      *s->value.target.unsigned_integer = (unsigned)value;
+   menu_setting_generic(s, 0, false);
+   video_state_get_ptr()->poke = &hdr_poke;
+   return inits - before;
+}
+
+/* The settings and the poke an HDR lane started with */
+static settings_t hdr_kept;
+static const video_poke_interface_t *hdr_kept_poke;
+
+static void hdr_lane_begin(void)
+{
+   hdr_kept      = *config_get_ptr();
+   hdr_kept_poke = hdr_poke_install();
+}
+
+/* Puts back what an HDR lane changed, no display list, and gives the
+ * driver the values put back */
+static void hdr_lane_end(void)
+{
+   settings_t *settings = config_get_ptr();
+
+   settings->uints.video_hdr_mode              =
+      hdr_kept.uints.video_hdr_mode;
+   settings->floats.video_hdr_paper_white_nits =
+      hdr_kept.floats.video_hdr_paper_white_nits;
+   settings->floats.video_hdr_menu_nits        =
+      hdr_kept.floats.video_hdr_menu_nits;
+#ifdef HAVE_VIDEO_WINDOWS
+   memcpy(settings->uints.video_hdr_display_mode,
+         hdr_kept.uints.video_hdr_display_mode,
+         sizeof(settings->uints.video_hdr_display_mode));
+   memcpy(settings->floats.video_hdr_display_paper_white_nits,
+         hdr_kept.floats.video_hdr_display_paper_white_nits,
+         sizeof(settings->floats.video_hdr_display_paper_white_nits));
+   memcpy(settings->floats.video_hdr_display_menu_nits,
+         hdr_kept.floats.video_hdr_display_menu_nits,
+         sizeof(settings->floats.video_hdr_display_menu_nits));
+   memcpy(settings->arrays.video_hdr_display_name,
+         hdr_kept.arrays.video_hdr_display_name,
+         sizeof(settings->arrays.video_hdr_display_name));
+   memcpy(settings->arrays.video_hdr_main_display,
+         hdr_kept.arrays.video_hdr_main_display,
+         sizeof(settings->arrays.video_hdr_main_display));
+   video_driver_publish_window_displays(NULL, 0);
+#endif
+   if (video_driver_hdr_main_update())
+      hdr_restart();
+   video_state_get_ptr()->poke = hdr_kept_poke;
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+static void hdr_display(video_window_display_t *d, unsigned ordinal,
+      const char *name)
+{
+   memset(d, 0, sizeof(*d));
+   d->ordinal = ordinal;
+   d->valid   = true;
+   d->on      = true;
+   d->monitor = true;
+   strlcpy(d->name, name, sizeof(d->name));
+}
+
+/* The main window moved to @own and the platform said so */
+static void hdr_own(video_window_display_t *displays, unsigned count,
+      unsigned own)
+{
+   unsigned i;
+   for (i = 0; i < count; i++)
+      displays[i].own = (i == own);
+   video_driver_publish_window_displays(displays, count);
+}
+#endif
+
+/* A staged load starts the next core with the outgoing session's
+ * drivers up. The pixel format that core asks for is for its own
+ * session, so the scRGB gate follows the mode asked, not the one the
+ * outgoing content's frames held; what that session takes is still
+ * what GET_HDR_METADATA offers while it runs */
+static void lane_hdr_source_next_core(void)
+{
+#ifdef HAVE_VULKAN
+   static const unsigned modes[2] = { 1, 0 };
+   video_driver_state_t *video_st  = video_state_get_ptr();
+   runloop_state_t *runloop_st     = runloop_state_get_ptr();
+   settings_t *settings            = config_get_ptr();
+   enum rarch_core_type type       = runloop_st->current_core_type;
+   enum retro_pixel_format pix_fmt = video_st->pix_fmt;
+   enum retro_pixel_format fmt;
+   struct retro_hdr_metadata hdr;
+   char ident[sizeof(settings->arrays.video_driver)];
+   unsigned i;
+
+   hdr_lane_begin();
+   /* scRGB held by HDR frames; the null driver cannot take FP16 ones */
+   settings->uints.video_hdr_mode = 2;
+   hdr_restart();
+   video_st->pix_fmt = RETRO_PIXEL_FORMAT_HDR10_2101010;
+   hdr_restart();
+   CHECK(video_st->hdr_main_held && video_driver_hdr_main()->mode == 2,
+         "an init with HDR10 frames must hold scRGB");
+   /* What the null driver would report had it made an scRGB swapchain */
+   strlcpy(ident, settings->arrays.video_driver, sizeof(ident));
+   strlcpy(settings->arrays.video_driver, "vulkan",
+         sizeof(settings->arrays.video_driver));
+   video_driver_set_hdr_output_mode(2);
+   settings->uints.video_hdr_mode = 1;
+   CHECK(!video_driver_hdr_main_update(),
+         "a held mode must not ask for a restart");
+   memset(&hdr, 0, sizeof(hdr));
+   hdr.version = 1;
+   hdr.size    = sizeof(hdr);
+   CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr)
+         && (hdr.source_formats & RETRO_HDR_SOURCE_FORMAT_SCRGB_RGBA16F),
+         "the running scRGB session must offer scRGB, got 0x%x",
+         hdr.source_formats);
+
+   runloop_st->content_switching = true;
+   command_event(CMD_EVENT_CORE_DEINIT, NULL);
+   CHECK(command_event(CMD_EVENT_CORE_INIT, &type),
+         "fixture: the core did not start again");
+   CHECK(video_st->data != NULL,
+         "fixture: a staged load keeps the drivers up");
+   for (i = 0; i < 2; i++)
+   {
+      settings->uints.video_hdr_mode = modes[i];
+      fmt = RETRO_PIXEL_FORMAT_SCRGB_RGBA16F;
+      CHECK(!runloop_environment_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT,
+               &fmt),
+            "the next core's scRGB frames must be refused with mode %u"
+            " asked", modes[i]);
+   }
+   runloop_st->content_switching = false;
+   strlcpy(settings->arrays.video_driver, ident,
+         sizeof(settings->arrays.video_driver));
+   video_driver_set_hdr_output_mode(0);
+   video_st->pix_fmt = pix_fmt;
+   hdr_restart();
+   hdr_lane_end();
+#endif
+}
+
+/* Brightness goes to the driver at once, a display's own over
+ * Video > HDR's, and restarts nothing */
+static void lane_hdr_brightness_pokes(void)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   settings_t *settings = config_get_ptr();
+   video_window_display_t displays[2];
+   int slot;
+#endif
+
+   hdr_lane_begin();
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, 300.0f) == 0,
+         "HDR brightness must not restart video");
+   CHECK(hdr_paper_pokes == 1 && hdr_paper_poked == 300.0f,
+         "HDR brightness must reach the driver once: %u pokes, %.1f",
+         hdr_paper_pokes, hdr_paper_poked);
+   CHECK(hdr_row(MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS, 250.0f) == 0,
+         "menu brightness must not restart video");
+   CHECK(hdr_menu_pokes == 1 && hdr_menu_poked == 250.0f,
+         "menu brightness must reach the driver once: %u pokes, %.1f",
+         hdr_menu_pokes, hdr_menu_poked);
+   /* gl, gl3 and Metal have no poke: they read the frame's values */
+   video_state_get_ptr()->poke = hdr_kept_poke;
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, 280.0f) == 0
+         && video_driver_hdr_main()->paper_white_nits == 280.0f,
+         "HDR brightness must reach a driver without the poke");
+   CHECK(!video_driver_hdr_main_update()
+         && hdr_paper_pokes == 1 && hdr_menu_pokes == 1,
+         "brightness the driver has must not be sent again");
+#ifdef HAVE_VIDEO_WINDOWS
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   hdr_own(displays, 2, 0);
+   slot = video_driver_hdr_display_slot(settings, "Built-in Screen",
+         displays, 2, true);
+   CHECK(slot >= 0, "fixture: no HDR slot for Built-in Screen");
+   if (slot >= 0)
+   {
+      settings->floats.video_hdr_display_paper_white_nits[slot] = 450.0f;
+      CHECK(!video_driver_hdr_main_update(),
+            "a display's own brightness must not restart video");
+      CHECK(hdr_paper_pokes == 2 && hdr_paper_poked == 450.0f,
+            "a display's own brightness must reach the driver: %u pokes, %.1f",
+            hdr_paper_pokes, hdr_paper_poked);
+      CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, 320.0f) == 0
+            && hdr_paper_pokes == 2,
+            "Video > HDR brightness must not reach a display with its own");
+   }
+#endif
+   hdr_lane_end();
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* The main window's display has its own mode: one restart to take it,
+ * none once taken, and one when the window moves to a display whose
+ * mode differs */
+static void lane_hdr_main_own_mode(void)
+{
+   settings_t *settings = config_get_ptr();
+   video_window_display_t displays[2];
+   int slot;
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 0;
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   hdr_own(displays, 2, 0);
+   slot = video_driver_hdr_display_slot(settings, "Built-in Screen",
+         displays, 2, true);
+   CHECK(slot >= 0, "fixture: no HDR slot for Built-in Screen");
+   if (slot < 0)
+   {
+      hdr_lane_end();
+      return;
+   }
+   settings->uints.video_hdr_display_mode[slot] = VIDEO_HDR_DISPLAY_MODE_SCRGB;
+   CHECK(video_driver_hdr_main_update(),
+         "a display's own mode must ask for a restart");
+   CHECK(hdr_restart() == 1, "the restart must init video once");
+   CHECK(!video_driver_hdr_main_update(),
+         "a mode the driver has must not ask again");
+   CHECK(video_driver_hdr_main()->mode == 2,
+         "the driver must be given the display's scRGB, got %u",
+         video_driver_hdr_main()->mode);
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 1) == 0,
+         "Video > HDR's mode must not restart a display with its own");
+
+   hdr_own(displays, 2, 1);
+   CHECK(video_driver_hdr_main_update(),
+         "a move to a display of another mode must ask for a restart");
+   CHECK(hdr_restart() == 1, "the restart must init video once");
+   CHECK(video_driver_hdr_main()->mode == 1,
+         "DP-2 must be given Video > HDR's HDR10, got %u",
+         video_driver_hdr_main()->mode);
+   hdr_own(displays, 2, 1);
+   CHECK(!video_driver_hdr_main_update(),
+         "the same list again must not ask for a restart");
+
+   settings->uints.video_hdr_display_mode[slot] =
+      VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+   hdr_own(displays, 2, 0);
+   CHECK(!video_driver_hdr_main_update(),
+         "a move between displays of one mode must not ask for a restart");
+   hdr_lane_end();
+}
+
+/* While a core sends HDR frames the mode holds and brightness still
+ * applies; the change is taken once the hold ends */
+static void lane_hdr_hold(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   enum retro_pixel_format pix_fmt = video_st->pix_fmt;
+   video_window_display_t displays[2];
+   unsigned mode, before;
+   int slot;
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   hdr_own(displays, 2, 0);
+   video_st->pix_fmt = RETRO_PIXEL_FORMAT_HDR10_2101010;
+   hdr_restart();
+   CHECK(video_st->hdr_main_held,
+         "an init with HDR10 frames must hold the mode");
+   mode = video_driver_hdr_main()->mode;
+   slot = video_driver_hdr_display_slot(settings, "Built-in Screen",
+         displays, 2, true);
+   CHECK(slot >= 0, "fixture: no HDR slot for Built-in Screen");
+   if (slot >= 0)
+   {
+      before = inits;
+      settings->uints.video_hdr_display_mode[slot] =
+         VIDEO_HDR_DISPLAY_MODE_OFF;
+      CHECK(!video_driver_hdr_main_update() && inits == before,
+            "a held mode must not ask for a restart");
+      CHECK(video_driver_hdr_main()->mode == mode,
+            "a held mode must not change, %u became %u",
+            mode, video_driver_hdr_main()->mode);
+      settings->floats.video_hdr_display_paper_white_nits[slot] = 500.0f;
+      video_driver_hdr_main_update();
+      CHECK(hdr_paper_pokes == 1 && hdr_paper_poked == 500.0f,
+            "brightness must reach the driver while the mode holds:"
+            " %u pokes, %.1f", hdr_paper_pokes, hdr_paper_poked);
+
+      video_st->pix_fmt       = RETRO_PIXEL_FORMAT_0RGB1555;
+      video_st->hdr_main_held = false;
+      CHECK(video_driver_hdr_main_update(),
+            "the held change must ask for a restart once the hold ends");
+      hdr_restart();
+      CHECK(video_driver_hdr_main()->mode == 0,
+            "the restart must take the display's Off, got %u",
+            video_driver_hdr_main()->mode);
+      settings->arrays.video_hdr_display_name[slot][0]          = '\0';
+      settings->uints.video_hdr_display_mode[slot]              =
+         VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+      settings->floats.video_hdr_display_paper_white_nits[slot] = 0.0f;
+   }
+   video_st->pix_fmt = pix_fmt;
+   hdr_lane_end();
+}
+
+/* Under HDR, a move between displays the platform calls HDR and SDR
+ * restarts once; a move it cannot tell about restarts nothing */
+static void lane_hdr_display_capability(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   enum retro_pixel_format pix_fmt = video_st->pix_fmt;
+   video_window_display_t displays[4];
+   unsigned before;
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+   hdr_display(&displays[0], 1, "P");
+   hdr_display(&displays[1], 2, "Q");
+   hdr_display(&displays[2], 3, "R");
+   hdr_display(&displays[3], 4, "U");
+   displays[0].hdr_known = true;
+   displays[1].hdr_known = true;
+   displays[1].hdr       = true;
+   displays[2].hdr_known = true;
+   hdr_own(displays, 4, 0);
+   hdr_restart();
+   CHECK(!video_driver_hdr_main_update(),
+         "an SDR display at init must not ask for a restart");
+
+   hdr_own(displays, 4, 1);
+   CHECK(video_driver_hdr_main_update(),
+         "a move from SDR to HDR must ask for a restart");
+   CHECK(hdr_restart() == 1, "the restart must init video once");
+   CHECK(!video_driver_hdr_main_update(),
+         "no second restart after the move to HDR");
+   hdr_own(displays, 4, 0);
+   CHECK(video_driver_hdr_main_update(),
+         "a move from HDR to SDR must ask for a restart");
+   hdr_restart();
+   CHECK(!video_driver_hdr_main_update(),
+         "no second restart after the move to SDR");
+   hdr_own(displays, 4, 2);
+   CHECK(!video_driver_hdr_main_update(),
+         "a move between SDR displays must not ask for a restart");
+   hdr_own(displays, 4, 3);
+   CHECK(!video_driver_hdr_main_update(),
+         "a move to a display not known must not ask for a restart");
+   hdr_own(displays, 4, 0);
+   CHECK(!video_driver_hdr_main_update(),
+         "a move back to SDR from one not known must not ask either");
+
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 0) == 1,
+         "HDR mode Off must restart once");
+   hdr_own(displays, 4, 1);
+   CHECK(!video_driver_hdr_main_update(),
+         "with HDR off a move to HDR must not ask for a restart");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 1) == 1,
+         "HDR mode HDR10 must restart once");
+
+   video_st->pix_fmt = RETRO_PIXEL_FORMAT_HDR10_2101010;
+   hdr_restart();
+   before = inits;
+   hdr_own(displays, 4, 0);
+   CHECK(!video_driver_hdr_main_update() && inits == before,
+         "a held mode must not restart for a move to SDR");
+   video_st->pix_fmt       = RETRO_PIXEL_FORMAT_0RGB1555;
+   video_st->hdr_main_held = false;
+   CHECK(video_driver_hdr_main_update(),
+         "the held move must ask for a restart once the hold ends");
+   hdr_restart();
+   video_st->pix_fmt = pix_fmt;
+   hdr_lane_end();
+}
+
+/* Where the list tells, it decides over what the driver found */
+static void lane_hdr_list_over_latch(void)
+{
+   settings_t *settings = config_get_ptr();
+   video_window_display_t displays[1];
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+   hdr_display(&displays[0], 1, "P");
+   displays[0].hdr_known = true;
+   hdr_own(displays, 1, 0);
+   hdr_restart();
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "an SDR display the driver found HDR must not ask for a restart");
+   hdr_restart();
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "nor after a restart");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "nor when what the driver found flips");
+   hdr_lane_end();
+}
+
+/* A step of a display page's HDR Mode, on the main window's display,
+ * restarts video once */
+static void lane_hdr_display_page_mode(void)
+{
+   video_window_display_t displays[2];
+   rarch_setting_t *s = menu_setting_find_enum(
+         MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE);
+   unsigned before;
+
+   hdr_lane_begin();
+   CHECK(s != NULL, "fixture: a display page's HDR Mode is not a setting");
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   hdr_own(displays, 2, 0);
+   hdr_restart();
+   menu_setting_video_hdr_display_open("Built-in Screen");
+   if (s)
+   {
+      before = inits;
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      CHECK(inits - before == 1,
+            "the main window's display's HDR Mode must init video once,"
+            " got %u", inits - before);
+      CHECK(video_driver_hdr_main()->mode == 1,
+            "the driver must be given the display's HDR10, got %u",
+            video_driver_hdr_main()->mode);
+   }
+   menu_setting_video_hdr_display_open(NULL);
+   hdr_lane_end();
+}
+#endif
+
+/* Where the list says nothing, what the driver found on the display
+ * decides; the first finding after an init is taken as is */
+static void lane_hdr_latch_capability(void)
+{
+   settings_t *settings = config_get_ptr();
+
+   hdr_lane_begin();
+#ifdef HAVE_VIDEO_WINDOWS
+   video_driver_publish_window_displays(NULL, 0);
+#endif
+   settings->uints.video_hdr_mode = 1;
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   hdr_restart();
+   CHECK(video_driver_hdr_display() == VIDEO_HDR_DISPLAY_UNKNOWN,
+         "a driver init must forget what the last driver found");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "the first finding must not ask for a restart");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(video_driver_hdr_main_update(),
+         "SDR found HDR must ask for a restart");
+   CHECK(hdr_restart() == 1, "the restart must init video once");
+   CHECK(!video_driver_hdr_main_update(),
+         "no second restart after the display was found HDR");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "the first finding after a restart must not ask for another");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(video_driver_hdr_main_update(),
+         "SDR found HDR after a restart must ask for a restart");
+   hdr_restart();
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 0) == 1,
+         "HDR mode Off must restart once");
+   hdr_lane_end();
+}
+
+/* Every content close starts the next core, the dummy one or the new
+ * content's, through CMD_EVENT_CORE_INIT: that init ends the hold the
+ * closed core's HDR frames had, and the mode wanted meanwhile is taken */
+static void lane_hdr_hold_core_init(void)
+{
+   video_driver_state_t *video_st  = video_state_get_ptr();
+   settings_t *settings            = config_get_ptr();
+   enum rarch_core_type type       =
+      runloop_state_get_ptr()->current_core_type;
+   unsigned before;
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+   hdr_restart();
+   video_st->pix_fmt = RETRO_PIXEL_FORMAT_HDR10_2101010;
+   hdr_restart();
+   CHECK(video_st->hdr_main_held,
+         "an init with HDR10 frames must hold the mode");
+   settings->uints.video_hdr_mode = 0;
+   CHECK(!video_driver_hdr_main_update(),
+         "a held mode must not ask for a restart");
+
+   command_event(CMD_EVENT_CORE_DEINIT, NULL);
+   CHECK(command_event(CMD_EVENT_CORE_INIT, &type),
+         "fixture: the core did not start again");
+   CHECK(!video_st->hdr_main_held,
+         "the next core's init must end the hold");
+   /* The drivers the core's deinit took down, brought up as a load
+    * does */
+   before = inits;
+   CHECK(retroarch_main_init_drivers(false, false) && inits == before + 1,
+         "fixture: video did not come up again");
+   CHECK(video_driver_hdr_main()->mode == 0,
+         "the drivers brought up must take Video > HDR's Off, got %u",
+         video_driver_hdr_main()->mode);
+   hdr_lane_end();
+}
+
+/* A driver whose init never asks for the HDR values has no HDR path:
+ * nothing restarts it, brightness is still kept, and the mode wanted
+ * meanwhile is taken by the next init that asks */
+static void lane_hdr_no_hdr_path(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+#ifdef HAVE_VIDEO_WINDOWS
+   video_window_display_t displays[2];
+   int slot;
+#endif
+   unsigned before;
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+#ifdef HAVE_VIDEO_WINDOWS
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   displays[0].hdr_known = true;
+   displays[1].hdr_known = true;
+   displays[1].hdr       = true;
+   hdr_own(displays, 2, 0);
+#endif
+   harness_hdr_path = false;
+   hdr_restart();
+   before = inits;
+
+#ifdef HAVE_VIDEO_WINDOWS
+   slot = video_driver_hdr_display_slot(settings, "Built-in Screen",
+         displays, 2, true);
+   CHECK(slot >= 0, "fixture: no HDR slot for Built-in Screen");
+   if (slot >= 0)
+   {
+      settings->uints.video_hdr_display_mode[slot] =
+         VIDEO_HDR_DISPLAY_MODE_SCRGB;
+      CHECK(!video_driver_hdr_main_update(),
+            "without an HDR path a display's own mode must not ask"
+            " for a restart");
+      settings->uints.video_hdr_display_mode[slot] =
+         VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+   }
+   slot = video_driver_hdr_display_slot(settings, "DP-2",
+         displays, 2, true);
+   CHECK(slot >= 0, "fixture: no HDR slot for DP-2");
+   if (slot >= 0)
+      settings->uints.video_hdr_display_mode[slot] =
+         VIDEO_HDR_DISPLAY_MODE_OFF;
+   hdr_own(displays, 2, 1);
+   CHECK(!video_driver_hdr_main_update(),
+         "without an HDR path a move to a display of another mode must"
+         " not ask for a restart");
+   hdr_own(displays, 2, 0);
+   CHECK(!video_driver_hdr_main_update(),
+         "nor the move back");
+   displays[0].hdr = true;
+   hdr_own(displays, 2, 0);
+   CHECK(!video_driver_hdr_main_update(),
+         "without an HDR path a display turning HDR must not ask for"
+         " a restart");
+   displays[0].hdr = false;
+   hdr_own(displays, 2, 0);
+   video_driver_publish_window_displays(NULL, 0);
+#endif
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   video_driver_hdr_main_update();
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(!video_driver_hdr_main_update(),
+         "without an HDR path SDR found HDR must not ask for a restart");
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_UNKNOWN);
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 0) == 0,
+         "without an HDR path Video > HDR's mode must not restart");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, 333.0f) == 0
+         && hdr_paper_pokes == 1 && hdr_paper_poked == 333.0f
+         && video_st->hdr_main.paper_white_nits == 333.0f,
+         "without an HDR path brightness must still be kept: %u pokes,"
+         " %.1f poked, %.1f kept", hdr_paper_pokes, hdr_paper_poked,
+         video_st->hdr_main.paper_white_nits);
+   CHECK(inits == before,
+         "a driver without an HDR path must not be restarted, got %u",
+         inits - before);
+
+   harness_hdr_path = true;
+   CHECK(hdr_restart() == 1, "the restart must init video once");
+   CHECK(video_driver_hdr_main()->mode == 0,
+         "a driver that asks must be given the mode wanted meanwhile,"
+         " got %u", video_driver_hdr_main()->mode);
+   CHECK(!video_driver_hdr_main_update(),
+         "a mode the driver has must not ask again");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 1) == 1,
+         "with an HDR path Video > HDR's mode must restart once");
+   hdr_lane_end();
+}
+
+/* A mode the main window's swapchain would be made in again, as HDR10
+ * and scRGB are on a surface that lists scRGB only, is taken without a
+ * restart, from Video > HDR or a display's page; another restarts once,
+ * and so does any change once an init has forgotten what was made */
+static void lane_hdr_mode_kept(void)
+{
+   settings_t *settings = config_get_ptr();
+#ifdef HAVE_VIDEO_WINDOWS
+   video_window_display_t displays[2];
+   rarch_setting_t *s = menu_setting_find_enum(
+         MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE);
+   unsigned before;
+#endif
+
+   hdr_lane_begin();
+   settings->uints.video_hdr_mode = 1;
+   hdr_restart();
+   /* An scRGB swapchain on a surface that lists scRGB only */
+   video_driver_set_hdr_main_serves(0x6);
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 2) == 0,
+         "scRGB, which the swapchain is in, must not restart video");
+   CHECK(video_driver_hdr_main()->mode == 2,
+         "the driver must be given scRGB, got %u",
+         video_driver_hdr_main()->mode);
+   CHECK(!video_driver_hdr_main_update(),
+         "a mode taken must not ask again");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 1) == 0,
+         "HDR10, made in the same scRGB, must not restart video");
+   CHECK(video_driver_hdr_main()->mode == 1,
+         "the driver must be given HDR10, got %u",
+         video_driver_hdr_main()->mode);
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 0) == 1,
+         "Off, made in SDR, must restart video once");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 1) == 1,
+         "after an init that said nothing a mode must restart video once");
+
+#ifdef HAVE_VIDEO_WINDOWS
+   CHECK(s != NULL, "fixture: a display page's HDR Mode is not a setting");
+   hdr_display(&displays[0], 1, "Built-in Screen");
+   hdr_display(&displays[1], 2, "DP-2");
+   hdr_own(displays, 2, 0);
+   video_driver_set_hdr_main_serves(0x6);
+   menu_setting_video_hdr_display_open("Built-in Screen");
+   CHECK(hdr_row(MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, 2) == 0,
+         "scRGB, which a display's Default follows, must not restart"
+         " video");
+   if (s)
+   {
+      before = inits;
+      /* From Default: HDR10, scRGB, HDR10, Default again */
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      CHECK(inits == before && video_driver_hdr_main()->mode == 1,
+            "a display's HDR10, made in the same scRGB, must not"
+            " restart video: %u inits, mode %u", inits - before,
+            video_driver_hdr_main()->mode);
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      CHECK(inits == before && video_driver_hdr_main()->mode == 2,
+            "a display's scRGB, which the swapchain is in, must not"
+            " restart video: %u inits, mode %u", inits - before,
+            video_driver_hdr_main()->mode);
+      menu_action_handle_setting(s, 0, MENU_ACTION_LEFT, false);
+      menu_action_handle_setting(s, 0, MENU_ACTION_LEFT, false);
+      CHECK(inits == before && video_driver_hdr_main()->mode == 2,
+            "a display's Default, Video > HDR's scRGB, must not restart"
+            " video: %u inits, mode %u", inits - before,
+            video_driver_hdr_main()->mode);
+      /* HDR10, scRGB, Off */
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      menu_action_handle_setting(s, 0, MENU_ACTION_RIGHT, false);
+      CHECK(inits - before == 1 && video_driver_hdr_main()->mode == 0,
+            "a display's Off must restart video once: %u inits, mode %u",
+            inits - before, video_driver_hdr_main()->mode);
+   }
+   menu_setting_video_hdr_display_open(NULL);
+#endif
+   hdr_lane_end();
+}
+
 static void lane_input_restart_scope(void)
 {
    rarch_setting_t *s = menu_setting_find_enum(
@@ -766,6 +1515,395 @@ static void lane_minimum_audio_latency(void)
    video_st->poke = saved_poke;
 }
 
+static bool disc_ejected;
+static bool disc_fail_eject;
+static bool disc_fail_select;
+static bool disc_long_label;
+static bool disc_no_path;
+static unsigned disc_index;
+static unsigned disc_eject_calls;
+static unsigned disc_select_calls;
+
+static bool RETRO_CALLCONV disc_set_eject(bool eject)
+{
+   disc_eject_calls++;
+   if (disc_fail_eject)
+      return false;
+   disc_ejected = eject;
+   return true;
+}
+
+static bool RETRO_CALLCONV disc_get_eject(void) { return disc_ejected; }
+static unsigned RETRO_CALLCONV disc_get_index(void) { return disc_index; }
+static unsigned RETRO_CALLCONV disc_get_count(void) { return 3; }
+
+static bool RETRO_CALLCONV disc_set_index(unsigned index)
+{
+   disc_select_calls++;
+   if (disc_fail_select || !disc_ejected || index >= 3)
+      return false;
+   disc_index = index;
+   return true;
+}
+
+static bool RETRO_CALLCONV disc_get_label(unsigned index, char *s, size_t len)
+{
+   if (disc_long_label)
+   {
+      /* Longer than every buffer it is written into */
+      size_t i;
+      for (i = 0; i + 1 < len && i < 300; i++)
+         s[i] = 'L';
+      s[i] = '\0';
+      return true;
+   }
+   if (index != 2)
+      return false;
+   strlcpy(s, "VR-Disc", len);
+   return true;
+}
+
+static bool RETRO_CALLCONV disc_get_path(unsigned index, char *s, size_t len)
+{
+   if (disc_no_path)
+      return false;
+   snprintf(s, len, "disc%u.chd", index + 1);
+   return true;
+}
+
+static bool disc_dropdown_is(const char *a, const char *b, const char *c)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_displaylist_info_t info;
+   menu_entries_clear(buf);
+   menu_displaylist_info_init(&info);
+   info.list = buf;
+   if (!menu_displaylist_ctl(DISPLAYLIST_DROPDOWN_LIST_DISK_INDEX, &info,
+            config_get_ptr()) || buf->size != 3)
+      return false;
+   return string_is_equal(buf->list[0].path, a)
+       && string_is_equal(buf->list[1].path, b)
+       && string_is_equal(buf->list[2].path, c);
+}
+
+static bool disc_row_value_is_bounded(void)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_displaylist_info_t info;
+   size_t i;
+   menu_entries_clear(buf);
+   menu_displaylist_info_init(&info);
+   info.list = buf;
+   if (!menu_displaylist_ctl(DISPLAYLIST_OPTIONS_DISK, &info,
+            config_get_ptr()))
+      return false;
+   for (i = 0; i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, "core_disk_index"))
+      {
+         static menu_entry_t entry;
+         MENU_ENTRY_INITIALIZE(entry);
+         entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+         menu_entry_get(&entry, 0, i, NULL, true);
+         return strncmp(entry.value, "2: LLL", 6) == 0
+             && strlen(entry.value) < sizeof(entry.value);
+      }
+   return false;
+}
+
+static bool disc_preference(const char *label)
+{
+   return string_is_equal(label, "menu_auto_insert_disk")
+       || string_is_equal(label, "menu_insert_disk_resume");
+}
+
+static bool disc_options_has(const char *label)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_displaylist_info_t info;
+   size_t i;
+   menu_entries_clear(buf);
+   menu_displaylist_info_init(&info);
+   info.list = buf;
+   if (!menu_displaylist_ctl(DISPLAYLIST_OPTIONS_DISK, &info,
+            config_get_ptr()))
+      return false;
+   for (i = 0; i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, label))
+         return true;
+   return false;
+}
+
+static void lane_disc_insert(const char *dir)
+{
+   runloop_state_t *loop = runloop_state_get_ptr();
+   disk_control_interface_t saved = loop->system.disk_control;
+   disk_control_interface_t *disk = &loop->system.disk_control;
+   rarch_setting_t *automatic = menu_setting_find("menu_auto_insert_disk");
+   menu_file_list_cbs_t cbs;
+   unsigned index = 1;
+   bool quiet = false;
+   char path[640];
+   config_file_t *conf;
+   bool persisted = true;
+
+   CHECK(automatic && automatic->type == ST_BOOL,
+         "automatic disc insertion must have a boolean setting");
+   if (!automatic || automatic->type != ST_BOOL)
+      return;
+   CHECK(*automatic->value.target.boolean,
+         "automatic disc insertion must default to enabled");
+   memset(disk, 0, sizeof(*disk));
+   disk->cb.set_eject_state = disc_set_eject;
+   disk->cb.get_eject_state = disc_get_eject;
+   disk->cb.get_image_index = disc_get_index;
+   disk->cb.set_image_index = disc_set_index;
+   disk->cb.get_num_images = disc_get_count;
+   disk->cb.get_image_label = disc_get_label;
+   disk->cb.get_image_path = disc_get_path;
+
+   {
+      struct menu_state *menu_st = menu_state_get_ptr();
+      settings_t *settings = config_get_ptr();
+      bool advanced = settings->bools.menu_show_advanced_settings;
+      file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      menu_displaylist_info_t info;
+      size_t i;
+      unsigned preferences = 0;
+      bool labelled = false;
+      disc_index = 2;
+      menu_entries_clear(buf);
+      menu_displaylist_info_init(&info);
+      info.list = buf;
+      CHECK(menu_displaylist_ctl(DISPLAYLIST_OPTIONS_DISK, &info,
+               settings), "Disc Control list must build");
+      for (i = 0; i < buf->size; i++)
+      {
+         if (disc_preference(buf->list[i].label))
+            preferences++;
+         if (string_is_equal(buf->list[i].label, "core_disk_index"))
+         {
+            static menu_entry_t entry;
+            MENU_ENTRY_INITIALIZE(entry);
+            entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+            menu_entry_get(&entry, 0, i, NULL, true);
+            labelled = string_is_equal(entry.value, "3: VR-Disc");
+         }
+      }
+      CHECK(!preferences, "Disc Control must not list the disc preferences");
+      CHECK(labelled, "the current disc must show its number before its label");
+
+      settings->bools.menu_show_advanced_settings = true;
+      menu_entries_clear(buf);
+      menu_displaylist_info_init(&info);
+      info.list = buf;
+      CHECK(menu_displaylist_ctl(DISPLAYLIST_USER_INTERFACE_SETTINGS_LIST,
+               &info, settings), "User Interface list must build");
+      for (i = 0; i < buf->size; i++)
+         if (disc_preference(buf->list[i].label))
+         {
+            static menu_entry_t entry;
+            MENU_ENTRY_INITIALIZE(entry);
+            entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+            menu_entry_get(&entry, 0, i, NULL, true);
+            CHECK(*entry.value, "disc preferences must display their values");
+            preferences++;
+         }
+      settings->bools.menu_show_advanced_settings = advanced;
+      CHECK(preferences == 2,
+            "User Interface must list both disc preferences with advanced settings");
+   }
+
+   disc_ejected = false;
+   disc_index = 0;
+   CHECK(command_event(CMD_EVENT_DISK_INDEX, &index),
+         "automatic selection must succeed with a closed tray");
+   CHECK(disc_ejected && disc_index == 1 && disc_eject_calls == 1
+         && disc_select_calls == 1 && loop->pending_disk_control_insert,
+         "automatic selection must eject, select, and schedule insertion");
+   CHECK(disc_options_has("disk_insert_pending")
+         && !disc_options_has("disk_tray_insert"),
+         "a scheduled insertion must replace the insert entry");
+   CHECK(command_event(CMD_EVENT_DISK_EJECT_TOGGLE, &quiet),
+         "explicit insertion must succeed");
+   CHECK(!disc_ejected && !loop->pending_disk_control_insert,
+         "an explicit tray action must cancel automatic insertion");
+   CHECK(disc_options_has("disk_tray_eject"),
+         "an inserted disc must offer the eject entry");
+
+   disc_ejected = true;
+   index = 2;
+   CHECK(command_event(CMD_EVENT_DISK_INDEX, &index),
+         "automatic selection must succeed with an open tray");
+   CHECK(disc_index == 2 && disc_ejected
+         && !loop->pending_disk_control_insert,
+         "a disc selected with the tray open must be inserted manually");
+   CHECK(disc_options_has("disk_tray_insert")
+         && !disc_options_has("disk_insert_pending"),
+         "an open tray must keep the insert entry");
+
+   disc_ejected = false;
+   disc_index = 0;
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_right(&cbs, "", "", 0,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_right && cbs.action_right(
+            MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0
+         && disc_index == 1 && loop->pending_disk_control_insert,
+         "right on Disc Index must select the next disc and schedule insertion");
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_left(&cbs, "", "", 0,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_left && cbs.action_left(
+            MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0
+         && disc_index == 0 && loop->pending_disk_control_insert,
+         "left on Disc Index must keep the scheduled insertion");
+   CHECK(command_event(CMD_EVENT_DISK_EJECT_TOGGLE, &quiet) && !disc_ejected,
+         "explicit insertion must close the tray");
+
+   *automatic->value.target.boolean = false;
+   snprintf(path, sizeof(path), "%s/disc.cfg", dir);
+   CHECK(config_save_file(path), "disc preference must save");
+   conf = config_file_new(path);
+   CHECK(conf && config_get_bool(conf, "menu_auto_insert_disk", &persisted)
+         && !persisted, "manual disc mode must persist in configuration");
+   if (conf)
+      config_file_free(conf);
+
+   index = 1;
+   disc_eject_calls = disc_select_calls = 0;
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+         MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0,
+         "a refused manual selection must keep the menu open");
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_right(&cbs, "", "", 0,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_right && cbs.action_right(
+            MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0,
+         "a refused right press must be handled");
+   CHECK(disc_index == 0 && !disc_ejected && !disc_eject_calls
+         && !disc_select_calls && !loop->pending_disk_control_insert,
+         "manual mode must not touch an inserted disc");
+
+   disc_ejected = true;
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+         MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0
+         && disc_index == 1 && disc_ejected
+         && !loop->pending_disk_control_insert,
+         "manual selection must leave the tray open without a pending insert");
+
+   *automatic->value.target.boolean = true;
+   disc_ejected = false;
+   disc_fail_eject = true;
+   disc_eject_calls = disc_select_calls = 0;
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_CYCLE_TRAY_STATUS, 0, "", 0);
+   CHECK(cbs.action_ok && cbs.action_ok("", "", 0, 0, 0) == 0,
+         "a failed tray action must keep the menu open");
+   index = 0;
+   CHECK(!command_event(CMD_EVENT_DISK_INDEX, &index),
+         "a failed eject must fail the selection");
+   CHECK(!disc_select_calls && !loop->pending_disk_control_insert,
+         "a failed eject must not select or schedule insertion");
+   disc_fail_eject = false;
+
+   disc_fail_select = true;
+   memset(&cbs, 0, sizeof(cbs));
+   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+         MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
+   CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0,
+         "a failed dropdown selection must keep the menu open");
+   CHECK(disc_index == 1 && disc_ejected && loop->pending_disk_control_insert,
+         "a failed selection from a closed tray must reinsert the disc still in");
+   loop->pending_disk_control_insert = 0;
+   CHECK(!command_event(CMD_EVENT_DISK_INDEX, &index),
+         "a failed selection must reach the caller");
+   CHECK(disc_index == 1 && disc_ejected && !loop->pending_disk_control_insert,
+         "a failed selection from an open tray must not schedule insertion");
+   disc_fail_select = false;
+
+   disc_eject_calls = disc_select_calls = 0;
+   index = 1;
+   CHECK(command_event(CMD_EVENT_DISK_INDEX, &index),
+         "choosing the same disc must be a successful no-op");
+   CHECK(!disc_eject_calls && !disc_select_calls
+         && !loop->pending_disk_control_insert,
+         "choosing the same disc must not eject or insert it");
+   disc_ejected = false;
+   CHECK(disk_control_set_index_next(disk, false)
+         && disc_index == 2 && loop->pending_disk_control_insert,
+         "a next-disc hotkey must schedule insertion");
+   CHECK(disk_control_set_index_prev(disk, false)
+         && disc_index == 1 && loop->pending_disk_control_insert,
+         "another disc hotkey must retain automatic insertion");
+   loop->pending_disk_control_insert = 0;
+
+   /* Labels are written by the core straight into the entry, the row
+    * value and the notification, each cut to its own buffer */
+   CHECK(disc_dropdown_is("1", "2", "3: VR-Disc"),
+         "the disc list must label only the discs the core names");
+   disc_long_label = true;
+   CHECK(disc_row_value_is_bounded(),
+         "a long label must be cut to the Disc Index row value");
+#ifdef HAVE_GFX_WIDGETS
+   {
+      dispgfx_widget_t *widgets = dispwidget_get_ptr();
+      bool active               = widgets->active;
+      int tail = retro_atomic_load_relaxed_int(&widgets->msg_queue_tail);
+      disc_ejected     = false;
+      disc_fail_select = true;
+      widgets->active  = true;
+      index            = 0;
+      CHECK(!command_event(CMD_EVENT_DISK_INDEX, &index),
+            "a failed selection must reach the caller");
+      widgets->active  = active;
+      disc_fail_select = false;
+      if (retro_atomic_load_relaxed_int(&widgets->msg_queue_tail) == tail + 1)
+      {
+         disp_widget_msg_t *m = widgets->msg_queue[
+               (unsigned)tail & (MSG_QUEUE_PENDING_MAX - 1)];
+         CHECK(m && m->msg && m->msg_len == strlen(m->msg),
+               "a labelled disc notification must report its own length");
+         retro_atomic_store_release_int(&widgets->msg_queue_tail, tail);
+         if (m)
+         {
+            free(m->msg);
+            free(m);
+         }
+      }
+      else
+         CHECK(false, "a failed selection must be notified");
+      loop->pending_disk_control_insert = 0;
+   }
+#endif
+   disc_long_label = false;
+
+   /* The disc index record takes the path from the core in place */
+   disk->record_enabled = true;
+   disc_ejected = true;
+   index = 2;
+   CHECK(command_event(CMD_EVENT_DISK_INDEX, &index)
+         && disk->index_record.image_index == 2
+         && string_is_equal(disk->index_record.image_path, "disc3.chd")
+         && disk->index_record.modified,
+         "a selection must record its index and path");
+   disc_no_path = true;
+   index = 0;
+   CHECK(command_event(CMD_EVENT_DISK_INDEX, &index)
+         && disk->index_record.image_index == 0
+         && !*disk->index_record.image_path,
+         "a disc without a path must clear the record");
+   disc_no_path = false;
+   loop->system.disk_control = saved;
+}
+
 /* The frontend keeps more than the config beside it. */
 static void scratch_remove(const char *dir)
 {
@@ -866,9 +2004,25 @@ int main(int argc, char *argv[])
 #endif
 
    lane_hdr_restart_scope();
+   lane_hdr_brightness_pokes();
+#ifdef HAVE_VIDEO_WINDOWS
+   lane_hdr_main_own_mode();
+   lane_hdr_hold();
+   lane_hdr_display_capability();
+   lane_hdr_list_over_latch();
+   lane_hdr_display_page_mode();
+#endif
+   lane_hdr_latch_capability();
+   lane_hdr_no_hdr_path();
+   lane_hdr_mode_kept();
    lane_input_restart_scope();
    lane_font_fallback();
    lane_minimum_audio_latency();
+   lane_disc_insert(dir);
+   /* Last: each starts the core again, which changes the core metadata
+    * other lanes compare */
+   lane_hdr_hold_core_init();
+   lane_hdr_source_next_core();
 
    scratch_remove(dir);
 

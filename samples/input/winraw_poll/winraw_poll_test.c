@@ -1,5 +1,4 @@
-/* winraw: the keyboard and mouse read in bulk by the poll (the
- * default; RETROARCH_RAWINPUT_POLL=0 turns it off).
+/* winraw: the keyboard and mouse read in bulk by the poll.
  *
  * The real driver, cross-built with mingw-w64 and run under Wine on a
  * virtual display. The window that has the focus is made and pumped
@@ -9,10 +8,7 @@
  *
  * Checked here:
  *
- * - with the switch off the driver is as it was: its window is made by
- *   init, on init's thread, and nothing is read in bulk;
- * - with it on, init makes no window; the first poll does, on the
- *   polling thread;
+ * - init makes no window; the first poll does, on the polling thread;
  * - keys injected with SendInput() while nothing pumps are all there
  *   after one poll: in the key table, and as key events delivered on
  *   the polling thread, in order, with the modifier held at the time;
@@ -28,15 +24,21 @@
  * - a wait on the queue for any input ends at once with a report
  *   waiting, and a wait that leaves raw input out does not, which is
  *   the wait the paused loop makes on this thread;
- * - a pump that asks for the messages below WM_INPUT and above it, as
- *   the frontend's does on this thread, leaves the reports in the
- *   queue, and the next poll reads them all in one;
+ * - the frontend's pump (ui_win32.c's, as it ships) asks for every
+ *   message, with no range: a window pumped only with ranges was shown
+ *   as not responding within seconds of a key held in another
+ *   application. It takes the first report as a message and the
+ *   callback reads the rest in bulk; their keys come out of the poll,
+ *   which then has nothing to read;
  * - a controller's report in a bulk read is passed to the controller
  *   driver;
  * - which modifier keys are held is read from the key table, and only
  *   the lock keys' toggles from the published value;
- * - background input is refused, unless registered as a sink with the
- *   main window focused;
+ * - touches handed on by the main window and a screen's own window are
+ *   published at the poll, earliest first, each in its window's client
+ *   coordinates and with the window it went down in, down until lifted
+ *   or until its window loses it, with a frame beside them when no raw
+ *   mouse is listed; a second down for one held starts it again;
  * - free takes the window down, and twenty restarts each do the same;
  * - with everything on one thread, as without threaded video, the
  *   same holds.
@@ -48,8 +50,23 @@
 #include <stdlib.h>
 
 #include <retro_atomic.h>
+#include <windows.h>
+
+/* Every peek, and those that left messages out with a range: Windows
+ * showed a window pumped only with ranges as not responding. */
+static unsigned long test_peeks, test_ranged_peeks;
+static BOOL WINAPI test_peek_message(LPMSG msg, HWND wnd, UINT first,
+      UINT last, UINT remove)
+{
+   test_peeks++;
+   if (first || last)
+      test_ranged_peeks++;
+   return PeekMessageA(msg, wnd, first, last, remove);
+}
+#define PeekMessageA test_peek_message
 
 #include "input/drivers/winraw_input.c"
+#include "gfx/common/win32_foreground.h"
 
 /* The frontend, as far as the driver links against it. */
 uint8_t g_win32_flags;
@@ -146,14 +163,106 @@ bool video_driver_translate_coord_viewport(struct video_viewport *vp,
    return false;
 }
 /* The driver hands its mice and touches to the frontend at its poll. */
+input_pointer_frame_t *input_driver_pointers_lend(void)
+{
+   static input_pointer_frame_t lent[MAX_USERS];
+   return lent;
+}
+
+/* the frames of the last poll: the frontend reads the touches only
+ * beside one */
+static unsigned              pub_frame_n;
+static unsigned              pub_frame_flags;
+static input_pointer_frame_t pub_frame0;
 void input_driver_publish_pointers(const input_pointer_frame_t *frames,
       unsigned count, unsigned flags)
-{ (void)frames; (void)count; (void)flags; }
+{
+   pub_frame_flags = flags;
+   pub_frame_n     = count;
+   if (count)
+      pub_frame0 = frames[0];
+}
+void input_driver_publish_window_pointers(const input_pointer_frame_t *frames,
+      const input_video_window_t *windows, unsigned count, unsigned flags)
+{
+   (void)windows;
+   input_driver_publish_pointers(frames, count, flags);
+}
+uint32_t *input_driver_touches_lend(void)
+{
+   static uint32_t lent[32];
+   return lent;
+}
+input_video_window_t *input_driver_pointer_windows_lend(void)
+{
+   static input_video_window_t lent[MAX_USERS];
+   return lent;
+}
+input_video_window_t *input_driver_touch_windows_lend(void)
+{
+   static input_video_window_t lent[32];
+   return lent;
+}
+
+/* the touches of the last poll */
+static unsigned             pub_touch_n;
+static uint32_t             pub_touch_pos[32];
+static input_video_window_t pub_touch_win[32];
+static unsigned             pub_touch_down;
 void input_driver_publish_touches(const uint32_t *pos, unsigned count,
       unsigned present, unsigned down)
-{ (void)pos; (void)count; (void)present; (void)down; }
+{
+   (void)present;
+   pub_touch_n    = count;
+   pub_touch_down = down;
+   memcpy(pub_touch_pos, pos, count * sizeof(*pos));
+   memset(pub_touch_win, 0, sizeof(pub_touch_win));
+}
+void input_driver_publish_window_touches(const uint32_t *pos,
+      const input_video_window_t *windows, unsigned count,
+      unsigned present, unsigned down)
+{
+   (void)present;
+   pub_touch_n    = count;
+   pub_touch_down = down;
+   memcpy(pub_touch_pos, pos, count * sizeof(*pos));
+   memcpy(pub_touch_win, windows, count * sizeof(*windows));
+}
 unsigned input_driver_pointer_read_as(unsigned i) { (void)i; return 0; }
-uintptr_t video_driver_window_get(void) { return 0; }
+/* the main window, as the video driver has it */
+static HWND stub_video_window;
+uintptr_t video_driver_window_get(void) { return (uintptr_t)stub_video_window; }
+/* as a video driver without a focus callback has it: the keys must not
+ * go by it */
+bool video_driver_has_focus(void) { return true; }
+/* an open screen's own window in front */
+static bool stub_screen_focus;
+bool win32_video_window_open(HWND hwnd) { (void)hwnd; return stub_screen_focus; }
+/* a screen's own window, window 1, by its client area on the desktop:
+ * none until the touch checks set it */
+static RECT     stub_screen_area;
+static unsigned stub_screen_gen;
+unsigned win32_video_window_under(POINT screen, unsigned *generation,
+      POINT *client)
+{
+   *generation = 0;
+   if (!PtInRect(&stub_screen_area, screen))
+      return 0;
+   *generation = stub_screen_gen;
+   client->x   = screen.x - stub_screen_area.left;
+   client->y   = screen.y - stub_screen_area.top;
+   return 1;
+}
+bool win32_video_window_point(unsigned window, unsigned generation,
+      POINT screen, POINT *client)
+{
+   if (window != 1 || generation != stub_screen_gen)
+      return false;
+   client->x = screen.x - stub_screen_area.left;
+   client->y = screen.y - stub_screen_area.top;
+   return true;
+}
+bool input_config_get_video_windows_enable(void) { return stub_screen_focus; }
 void win32_clip_window(bool grab) { (void)grab; }
 void win32_hotplug_arm(void) { }
 bool win32_hotplug_due(void) { return false; }
@@ -185,10 +294,6 @@ enum retro_key input_keymaps_translate_keysym_to_rk(unsigned sym)
 static uint16_t published_mods;
 uint16_t win32_get_keyboard_mods(void) { return published_mods; }
 
-/* whether the controller driver can stay across a video restart */
-static bool joypad_can_stay;
-bool winraw_joypad_survives_video(void) { return joypad_can_stay; }
-
 /* the controller driver's entry for reports read in bulk */
 static unsigned hid_taken;
 static DWORD    hid_taken_size;
@@ -212,12 +317,26 @@ static winraw_input_t *wr;
  * where the driver is started from ---------------------------------- */
 static HANDLE vt_ready, vt_quit;
 static HWND   vt_window;
+/* a screen's own window, hidden */
+static HWND   vt_screen;
 static DWORD  vt_tid;
 static void  *vt_init_result;
 static retro_atomic_int_t vt_do_init;
 
+static win32_foreground_t foreground;
+HWND win32_foreground_window(void) { return win32_foreground_get(&foreground); }
+
 static LRESULT CALLBACK plain_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
-{ return DefWindowProcA(w, m, wp, lp); }
+{
+   win32_foreground_message(&foreground, m);
+   /* touches, offered to the driver as win32_wnd_proc_route() does in
+    * the main window and a screen's own window */
+   if (     (m == WM_POINTERDOWN || m == WM_POINTERUP
+         ||  m == WM_POINTERUPDATE || m == WM_POINTERCAPTURECHANGED)
+         && winraw_handle_message(m, wp, lp))
+      return 0;
+   return DefWindowProcA(w, m, wp, lp);
+}
 
 static DWORD WINAPI video_thread(LPVOID arg)
 {
@@ -231,6 +350,8 @@ static DWORD WINAPI video_thread(LPVOID arg)
    wc.hInstance     = GetModuleHandleA(NULL);
    wc.lpszClassName = "winraw-poll-test";
    RegisterClassA(&wc);
+   vt_screen = CreateWindowExA(0, wc.lpszClassName, "s",
+         WS_POPUP, 300, 10, 160, 120, NULL, NULL, wc.hInstance, NULL);
    vt_window = CreateWindowExA(0, wc.lpszClassName, "t",
          WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 200, 100,
          NULL, NULL, wc.hInstance, NULL);
@@ -253,6 +374,8 @@ static DWORD WINAPI video_thread(LPVOID arg)
    }
    if (vt_window)
       DestroyWindow(vt_window);
+   if (vt_screen)
+      DestroyWindow(vt_screen);
    return 0;
 }
 
@@ -278,27 +401,19 @@ static void key(WORD scan, bool down)
    SendInput(1, &in, sizeof(in));
 }
 
-/* ui_application_win32_process_events() on a thread whose raw input
- * the poll reads: everything but WM_INPUT. */
-static void pump_leaving_raw_input(void)
+/* The frontend's pump, ui_application_win32_next_message() as it ships
+ * (lifted from ui/drivers/ui_win32.c by the Makefile), dispatching as
+ * the frontend does without the main window's accelerators. */
+static void ui_application_win32_dispatch(MSG *msg)
 {
-   MSG msg;
-   for (;;)
-   {
-      bool any = false;
-      if (PeekMessageA(&msg, 0, 0, WM_INPUT - 1, PM_REMOVE))
-      {
-         DispatchMessageA(&msg);
-         any = true;
-      }
-      if (PeekMessageA(&msg, 0, WM_INPUT + 1, 0xFFFFFFFF, PM_REMOVE))
-      {
-         DispatchMessageA(&msg);
-         any = true;
-      }
-      if (!any)
-         break;
-   }
+   TranslateMessage(msg);
+   DispatchMessageA(msg);
+}
+#include "ui_next_message.c"
+
+static void frontend_pump(void)
+{
+   while (ui_application_win32_next_message()) { }
 }
 
 static unsigned wm_input_waiting(void)
@@ -325,37 +440,10 @@ int main(void)
    if (!vt_window)
       printf("   note no display for a window: injected input is not checked\n");
 
-   /* ---- the switch off: as it was -------------------------------- */
-   _putenv("RETROARCH_RAWINPUT_POLL=0");
    wr = (winraw_input_t*)init_on_video_thread();
-   CHECK(wr != NULL, "init with the switch off");
+   CHECK(wr != NULL, "init");
    if (!wr)
       return 1;
-   CHECK(!wr->poll_drain, "reading in bulk with the switch off");
-   CHECK(wr->window && GetWindowThreadProcessId(wr->window, NULL) == vt_tid,
-         "with the switch off the window is not made by init, on init's thread");
-   CHECK(winraw_drain_tid == 0, "a bulk-read thread is set with the switch off");
-   joypad_can_stay = true;
-   CHECK(!input_winraw.survives_video(wr),
-         "not read by the poll, the driver says it survives a video restart");
-   winraw_poll(wr);
-   CHECK(wr->drain_reads == 0, "a bulk read was made with the switch off");
-   raw_window = wr->window;
-   /* destroyed by its own thread, as the frontend does */
-   SetWindowLongPtr(raw_window, GWLP_USERDATA, 0);
-   PostMessageA(raw_window, WM_CLOSE, 0, 0);
-   wr->window = NULL;
-   winraw_free(wr);
-   printf("   ok   =0: the window is made by init on init's thread, nothing read in bulk\n");
-
-   /* ---- the switch on -------------------------------------------- */
-   /* unset: on is the default */
-   _putenv("RETROARCH_RAWINPUT_POLL=");
-   wr = (winraw_input_t*)init_on_video_thread();
-   CHECK(wr != NULL, "init with nothing set");
-   if (!wr)
-      return 1;
-   CHECK(wr->poll_drain && !wr->sink, "not reading in bulk by default");
    CHECK(!wr->window, "init made the window");
    winraw_poll(wr);
    raw_window = wr->window;
@@ -365,19 +453,13 @@ int main(void)
          "the window belongs to thread %lu; the poll's is %lu, init's %lu",
          (unsigned long)GetWindowThreadProcessId(raw_window, NULL),
          (unsigned long)main_tid, (unsigned long)vt_tid);
-   printf("   ok   by default: init makes no window; the first poll does, on the polling thread\n");
+   printf("   ok   init makes no window; the first poll does, on the polling thread\n");
 
    /* ---- left running across a video driver restart ---------------- */
-   /* Read by the poll, with a joypad driver that can stay too: yes.
-    * With one that cannot: no. */
-   joypad_can_stay = true;
+   /* Read by the poll: yes. The joypad driver answers for itself. */
    CHECK(input_winraw.survives_video && input_winraw.survives_video(wr),
          "read by the poll, the driver does not say it survives a video restart");
-   joypad_can_stay = false;
-   CHECK(!input_winraw.survives_video(wr),
-         "the driver says it survives with a joypad driver that does not");
-   joypad_can_stay = true;
-   printf("   ok   survives a video driver restart: yes read by the poll, no if the joypad driver cannot\n");
+   printf("   ok   survives a video driver restart: yes read by the poll\n");
 
    /* ---- injected keys, read in bulk by one poll ------------------ */
    if (vt_window)
@@ -557,7 +639,6 @@ int main(void)
             unsigned long reads0;
             CHECK(winraw_poll_owns_thread(), "the polling thread is not known as the one that is polled");
             wr->drained = wr->by_message = 0;
-            reads0      = wr->drain_reads;
             key(0x10, true);
             key(0x10, false);
             key(0x11, true);
@@ -568,25 +649,31 @@ int main(void)
              * dispatches those */
             PostMessageA(raw_window, WM_APP, 0, 0);
             Sleep(150);
-            pump_leaving_raw_input();
+            test_peeks = test_ranged_peeks = 0;
+            frontend_pump();
+            CHECK(test_peeks && !test_ranged_peeks,
+                  "the pump left messages out with a range in %lu of %lu peeks,"
+                  " which had Windows show the window as not responding",
+                  test_ranged_peeks, test_peeks);
             {
                MSG probe;
                CHECK(!PeekMessageA(&probe, raw_window, WM_APP, WM_APP, PM_NOREMOVE),
                      "the pump left an ordinary message behind");
             }
-            CHECK(wr->by_message == 0 && wr->drained == 0 && !wr->kb_keys[0x12],
-                  "the pump took raw input: %lu as messages, %lu in bulk",
-                  wr->by_message, wr->drained);
+            CHECK(wm_input_waiting() == 0, "the pump left raw input in the queue");
+            CHECK(wr->by_message == 1 && wr->drained == 5 && seen_n == 0,
+                  "the pump took %lu as messages, %lu in bulk, %u key events out early",
+                  wr->by_message, wr->drained, seen_n);
+            reads0 = wr->drain_reads;
             winraw_poll(wr);
-            CHECK(wr->drained == 6 && wr->by_message == 0
-                  && wr->drain_reads - reads0 == 1,
-                  "after that pump the poll read %lu reports in %lu reads; wanted 6 in 1",
-                  wr->drained, wr->drain_reads - reads0);
+            CHECK(wr->drain_reads == reads0,
+                  "the poll after the pump found %lu reports to read",
+                  wr->drain_reads - reads0);
             CHECK(seen_n == 6 && seen[0].code == 0x10 && seen[2].code == 0x11
                   && seen[4].code == 0x12 && !seen[5].down,
                   "the six did not come out of the poll in order (%u events)", seen_n);
             seen_n = 0;
-            printf("   ok   the frontend's pump on this thread: ordinary messages dispatched, six reports left for one bulk read\n");
+            printf("   ok   the frontend's pump on this thread: every message, no range; one report as a message, five in bulk, keys out of the poll\n");
          }
       }
       else
@@ -629,22 +716,6 @@ int main(void)
       printf("   ok   modifiers: held keys from the key table, toggles from the published value\n");
    }
 
-   /* ---- background input ----------------------------------------- */
-   {
-      CHECK(!winraw_in_background(wr, RIM_INPUT), "foreground input refused");
-      CHECK(winraw_in_background(wr, RIM_INPUTSINK), "background input taken");
-      wr->sink     = true;
-      retro_atomic_store_release_int(&winraw_focus_flag, 0);
-      CHECK(winraw_in_background(wr, RIM_INPUTSINK),
-            "a sink took input with the main window unfocused");
-      retro_atomic_store_release_int(&winraw_focus_flag, 1);
-      CHECK(!winraw_in_background(wr, RIM_INPUTSINK),
-            "a sink refused input with the main window focused");
-      wr->sink     = false;
-      retro_atomic_store_release_int(&winraw_focus_flag, 0);
-      printf("   ok   background input: refused, unless a sink with the main window focused\n");
-   }
-
    /* ---- focus, read once a poll ---------------------------------- */
    {
       static const uint16_t key  = RETROK_a;
@@ -668,6 +739,232 @@ int main(void)
       CHECK(down == 0, "the poll after the focus went still had it");
       memset(wr->kb_keys, 0, SC_LAST);
       printf("   ok   focus: read once a poll, and the frame goes by it\n");
+   }
+
+   /* ---- focus left unfocused by a restart ------------------------ */
+   /* A video driver restart can leave the focus flag unfocused with
+    * the main window in front, and no message comes to put it right:
+    * the window is asked when the flag says unfocused. */
+   if (vt_window && GetForegroundWindow() == vt_window)
+   {
+      static const uint16_t key  = RETROK_a;
+      static const uint8_t  bind = RARCH_FIRST_META_KEY;
+      uint32_t down              = 0;
+
+      retro_atomic_store_release_int(&winraw_focus_flag, 0);
+      stub_video_window = vt_window;
+      winraw_poll(wr);
+      wr->kb_keys[rarch_keysym_lut[RETROK_a]] = 1;
+      winraw_keys_down(wr, 0, &key, &bind, 1, &down);
+      CHECK(down == 1, "the main window in front, a stale unfocused flag kept the key");
+      CHECK(!retro_atomic_load_acquire_int(&winraw_focus_flag),
+            "the poll wrote the flag the window procedure owns");
+      /* a main window that is not in front stays unfocused */
+      stub_video_window = raw_window;
+      winraw_poll(wr);
+      down = 0;
+      winraw_keys_down(wr, 0, &key, &bind, 1, &down);
+      CHECK(down == 0, "a main window not in front was taken as focused");
+      stub_video_window = NULL;
+      memset(wr->kb_keys, 0, SC_LAST);
+      printf("   ok   focus: a stale unfocused flag with the main window in front\n");
+   }
+   else
+      printf("   note no foreground window: the stale focus lane is not checked\n");
+
+   /* ---- a screen's own window in front --------------------------- */
+   /* The main window has lost the focus to it: game keys and hotkeys
+    * keep coming, the mouse stays the main window's */
+   {
+      static const uint16_t keys[2]  = { RETROK_a, RETROK_a };
+      static const uint8_t  binds[2] = { 0, RARCH_FIRST_META_KEY };
+      uint32_t down                  = 0;
+
+      retro_atomic_store_release_int(&winraw_focus_flag, 0);
+      stub_video_window = raw_window;
+      stub_screen_focus = true;
+      winraw_poll(wr);
+      wr->kb_keys[rarch_keysym_lut[RETROK_a]] = 1;
+      winraw_keys_down(wr, 0, keys, binds, 2, &down);
+      CHECK(down == 3, "a screen's own window in front: keys %#x, not 0x3", down);
+      CHECK(!wr->focus, "a screen's own window in front took the mouse");
+      /* and none of RetroArch's windows in front */
+      stub_screen_focus = false;
+      winraw_poll(wr);
+      wr->kb_keys[rarch_keysym_lut[RETROK_a]] = 1;
+      down = 0;
+      winraw_keys_down(wr, 0, keys, binds, 2, &down);
+      CHECK(down == 0, "no window of RetroArch's in front: keys %#x", down);
+      stub_video_window = NULL;
+      memset(wr->kb_keys, 0, SC_LAST);
+      printf("   ok   focus: keys with a screen's own window in front\n");
+   }
+
+   /* ---- touches -------------------------------------------------- */
+   /* Handed on by the main window's procedure and a screen's own
+    * window's, on the video thread: each touch is published at the
+    * poll in the window it went down in, in that window's client
+    * coordinates, down, earliest first, until it is lifted. */
+   if (vt_window && vt_screen)
+   {
+      POINT main_pt   = { 30, 40 };
+      POINT screen_pt = { 12, 20 };
+      POINT moved, far_pt;
+      RECT  area;
+
+      GetClientRect(vt_screen, &area);
+      MapWindowPoints(vt_screen, NULL, (POINT*)&area, 2);
+      stub_screen_area  = area;
+      stub_screen_gen   = 7;
+      stub_video_window = vt_window;
+      ClientToScreen(vt_window, &main_pt);
+      ClientToScreen(vt_screen, &screen_pt);
+
+      SendMessageA(vt_window, WM_POINTERDOWN, MAKEWPARAM(5, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 1 && pub_touch_pos[0] == VIDEO_POS_PACK(30, 40)
+            && pub_touch_win[0].window == 0 && pub_touch_down == 1,
+            "a touch in the main window: %u published, the first at %d,%d"
+            " in window %u", pub_touch_n, VIDEO_POS_X(pub_touch_pos[0]),
+            VIDEO_POS_Y(pub_touch_pos[0]), pub_touch_win[0].window);
+
+      SendMessageA(vt_screen, WM_POINTERDOWN, MAKEWPARAM(6, 0),
+            MAKELPARAM(screen_pt.x, screen_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 2 && pub_touch_down == 3
+            && pub_touch_pos[0] == VIDEO_POS_PACK(30, 40)
+            && pub_touch_pos[1] == VIDEO_POS_PACK(12, 20)
+            && pub_touch_win[1].window == 1
+            && pub_touch_win[1].generation == 7,
+            "a second touch, in a screen's own window: %u published, the"
+            " second at %d,%d in window %u (generation %u)", pub_touch_n,
+            VIDEO_POS_X(pub_touch_pos[1]), VIDEO_POS_Y(pub_touch_pos[1]),
+            pub_touch_win[1].window, pub_touch_win[1].generation);
+
+      moved.x = screen_pt.x + 3;
+      moved.y = screen_pt.y + 5;
+      SendMessageA(vt_screen, WM_POINTERUPDATE, MAKEWPARAM(6, 0),
+            MAKELPARAM(moved.x, moved.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 2 && pub_touch_pos[1] == VIDEO_POS_PACK(15, 25)
+            && pub_touch_win[1].window == 1,
+            "the screen window's touch moved: at %d,%d in window %u",
+            VIDEO_POS_X(pub_touch_pos[1]), VIDEO_POS_Y(pub_touch_pos[1]),
+            pub_touch_win[1].window);
+
+      /* its window remade: it stays where it was */
+      stub_screen_gen = 8;
+      far_pt.x        = moved.x + 10;
+      far_pt.y        = moved.y + 10;
+      SendMessageA(vt_screen, WM_POINTERUPDATE, MAKEWPARAM(6, 0),
+            MAKELPARAM(far_pt.x, far_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 2 && pub_touch_pos[1] == VIDEO_POS_PACK(15, 25)
+            && pub_touch_win[1].generation == 7,
+            "a touch whose window was remade moved to %d,%d",
+            VIDEO_POS_X(pub_touch_pos[1]), VIDEO_POS_Y(pub_touch_pos[1]));
+      stub_screen_gen = 7;
+
+      SendMessageA(vt_window, WM_POINTERUP, MAKEWPARAM(5, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 1 && pub_touch_win[0].window == 1
+            && pub_touch_pos[0] == VIDEO_POS_PACK(15, 25),
+            "the main window's touch lifted: %u left, in window %u",
+            pub_touch_n, pub_touch_win[0].window);
+
+      /* a new touch takes the slot freed, ahead of the one still down,
+       * and is still published after it */
+      SendMessageA(vt_window, WM_POINTERDOWN, MAKEWPARAM(7, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 2 && pub_touch_down == 3
+            && pub_touch_pos[0] == VIDEO_POS_PACK(15, 25)
+            && pub_touch_win[0].window == 1
+            && pub_touch_pos[1] == VIDEO_POS_PACK(30, 40)
+            && pub_touch_win[1].window == 0,
+            "earliest first: %u published, the first at %d,%d in window %u",
+            pub_touch_n, VIDEO_POS_X(pub_touch_pos[0]),
+            VIDEO_POS_Y(pub_touch_pos[0]), pub_touch_win[0].window);
+      SendMessageA(vt_window, WM_POINTERUP, MAKEWPARAM(7, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+
+      SendMessageA(vt_screen, WM_POINTERUP, MAKEWPARAM(6, 0),
+            MAKELPARAM(moved.x, moved.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 0, "all lifted: %u left", pub_touch_n);
+
+      /* its window gone from under a resting finger: no lift comes,
+       * only the capture taken away */
+      SendMessageA(vt_screen, WM_POINTERDOWN, MAKEWPARAM(9, 0),
+            MAKELPARAM(screen_pt.x, screen_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 1 && pub_touch_win[0].window == 1,
+            "a touch in a screen's own window: %u published", pub_touch_n);
+      SendMessageA(vt_screen, WM_POINTERCAPTURECHANGED, MAKEWPARAM(9, 0), 0);
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 0, "a touch whose window lost it: %u left",
+            pub_touch_n);
+      SendMessageA(vt_screen, WM_POINTERUP, MAKEWPARAM(9, 0),
+            MAKELPARAM(screen_pt.x, screen_pt.y));
+
+      /* a second down for an id still held, no lift between: a new touch */
+      SendMessageA(vt_screen, WM_POINTERDOWN, MAKEWPARAM(10, 0),
+            MAKELPARAM(screen_pt.x, screen_pt.y));
+      SendMessageA(vt_window, WM_POINTERDOWN, MAKEWPARAM(10, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 1 && pub_touch_win[0].window == 0
+            && pub_touch_pos[0] == VIDEO_POS_PACK(30, 40),
+            "a second down for a touch held: %u published, the first at"
+            " %d,%d in window %u", pub_touch_n, VIDEO_POS_X(pub_touch_pos[0]),
+            VIDEO_POS_Y(pub_touch_pos[0]), pub_touch_win[0].window);
+      SendMessageA(vt_window, WM_POINTERUP, MAKEWPARAM(10, 0),
+            MAKELPARAM(main_pt.x, main_pt.y));
+      winraw_poll(wr);
+      CHECK(pub_touch_n == 0, "lifted again: %u left", pub_touch_n);
+
+      /* the mice listed, a frame each */
+      if (wr->mouse_cnt)
+         CHECK(pub_frame_n == (wr->mouse_cnt < MAX_USERS
+                  ? wr->mouse_cnt : MAX_USERS)
+               && !(pub_frame_flags & INPUT_POINTERS_TOUCH_SLOTS),
+               "%u frames for %u mice (flags %#x)", pub_frame_n,
+               wr->mouse_cnt, pub_frame_flags);
+      /* no raw mouse: a touch is still read */
+      {
+         unsigned mice = wr->mouse_cnt;
+         wr->mouse_cnt = 0;
+         SendMessageA(vt_window, WM_POINTERDOWN, MAKEWPARAM(8, 0),
+               MAKELPARAM(main_pt.x, main_pt.y));
+         winraw_poll(wr);
+         CHECK(pub_frame_n == 1 && !pub_frame0.buttons && !pub_frame0.rel
+               && pub_touch_n == 1
+               && pub_touch_pos[0] == VIDEO_POS_PACK(30, 40),
+               "no raw mouse: %u frames (buttons %u), %u touches",
+               pub_frame_n, (unsigned)pub_frame0.buttons, pub_touch_n);
+         /* the frame stands for no pointer and aims no lightgun: with
+          * no touch down, those read 0 rather than the window's corner */
+         CHECK((pub_frame_flags & (INPUT_POINTERS_TOUCH_SLOTS
+                     | INPUT_POINTERS_GUN_AT_TOUCH))
+               == (INPUT_POINTERS_TOUCH_SLOTS | INPUT_POINTERS_GUN_AT_TOUCH),
+               "no raw mouse: the frame's flags %#x", pub_frame_flags);
+         SendMessageA(vt_window, WM_POINTERUP, MAKEWPARAM(8, 0),
+               MAKELPARAM(main_pt.x, main_pt.y));
+         winraw_poll(wr);
+         wr->mouse_cnt = mice;
+      }
+
+      memset(&stub_screen_area, 0, sizeof(stub_screen_area));
+      stub_video_window = NULL;
+      printf("   ok   touches: in the main window and a screen's own, moved, lifted, earliest first, window lost, down again, with no raw mouse\n");
+   }
+   else
+   {
+      /* the keys above went to a window: one to touch is made beside it */
+      CHECK(!vt_window, "a main window and no screen's own window to touch");
+      printf("   note no window to touch: touches are not checked\n");
    }
 
    /* ---- free ----------------------------------------------------- */
@@ -730,7 +1027,7 @@ int main(void)
       {
          SetForegroundWindow(top);
          SetFocus(top);
-         pump_leaving_raw_input();
+         frontend_pump();
          winraw_poll(wr);
          CHECK(wr->window && GetWindowThreadProcessId(wr->window, NULL) == main_tid,
                "the window is not this thread's");
@@ -739,16 +1036,21 @@ int main(void)
          key(0x1E, false);
          PostMessageA(top, WM_APP, 0, 0);
          Sleep(150);
-         pump_leaving_raw_input();
-         CHECK(wr->by_message == 0 && wr->drained == 0,
-               "the pump took raw input on the one thread");
+         test_peeks = test_ranged_peeks = 0;
+         frontend_pump();
+         CHECK(test_peeks && !test_ranged_peeks,
+               "with the main window on the polling thread the pump left messages"
+               " out with a range in %lu of %lu peeks", test_ranged_peeks, test_peeks);
+         CHECK(wr->by_message == 1 && wr->drained == 1 && seen_n == 0,
+               "on the one thread the pump took %lu as messages, %lu in bulk",
+               wr->by_message, wr->drained);
          winraw_poll(wr);
-         CHECK(wr->drained == 2 && wr->by_message == 0 && seen_n == 2
+         CHECK(wr->drained == 1 && wr->by_message == 1 && seen_n == 2
                && seen[0].down && seen[0].code == 0x1E && !seen[1].down,
                "on the one thread: %lu read in bulk, %lu as messages, %u events",
                wr->drained, wr->by_message, seen_n);
          seen_n = 0;
-         printf("   ok   video not threaded: window, pump and poll on one thread, reports read in bulk\n");
+         printf("   ok   video not threaded: window, pump and poll on one thread, the pump takes every message\n");
       }
       if (wr)
          winraw_free(wr);

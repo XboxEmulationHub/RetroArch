@@ -60,13 +60,36 @@ static void check(const char *what, bool ok)
 static command_t *later_cmd;
 static void      *later_dest;
 
+/* how many times PING ran */
+static unsigned pings = 0;
 static bool act_ping(command_t *cmd, const char *arg)
-{ (void)arg; cmd->replier(cmd, "PONG\n", 5); return true; }
+{ (void)arg; pings++; cmd->replier(cmd, "PONG\n", 5); return true; }
 /* a path with an accent, then a character cut short, as a log line
  * truncated mid-character ends */
 #define MOJI_TEXT "caf\xC3\xA9 \xE6\x97\n"
 static bool act_moji(command_t *cmd, const char *arg)
 { (void)arg; cmd->replier(cmd, MOJI_TEXT, sizeof(MOJI_TEXT) - 1); return true; }
+/* "MOJIAT <at>": ASCII with one byte that is not UTF-8 at @at, or, as
+ * "v<at>", a two-byte character there that is, then ASCII to the end */
+#define MOJIAT_LEN 100
+static bool act_mojiat(command_t *cmd, const char *arg)
+{
+   char   text[MOJIAT_LEN + 2];
+   bool   valid = arg && *arg == 'v';
+   size_t at    = (size_t)strtoul(arg ? arg + valid : "0", NULL, 10);
+   size_t i;
+   for (i = 0; i < MOJIAT_LEN; i++)
+      text[i] = 'a' + (char)(i % 26);
+   if (valid)
+   {
+      text[at]     = '\xC3';
+      text[at + 1] = '\xA9';
+   }
+   else
+      text[at] = '\xFF';
+   cmd->replier(cmd, text, MOJIAT_LEN);
+   return true;
+}
 /* a status with a comma in the name, and a read, as the real commands
  * answer */
 #define STAT_TEXT "GET_STATUS PLAYING nes,Mario, Luigi & Co.nes\n"
@@ -108,6 +131,10 @@ static bool act_later(command_t *cmd, const char *arg)
  * set the schema offers as an enum. */
 static const struct cmd_param test_params_wipe[] = {
    { "what", "What to wipe.", CMD_PARAM_STRING, true, NULL, NULL, NULL },
+   { NULL }
+};
+static const struct cmd_param test_params_mojiat[] = {
+   { "at", "Where.", CMD_PARAM_STRING, true, NULL, NULL, NULL },
    { NULL }
 };
 static const struct cmd_param test_params_join[] = {
@@ -198,6 +225,14 @@ static bool act_until(command_t *cmd, const char *arg)
    cmd->replier(cmd, UNTIL_TEXT, sizeof(UNTIL_TEXT) - 1);
    return true;
 }
+/* a wait on how far apart two bytes are, which may be below zero */
+#define APART_TEXT "MET 0\nVALUE -3\n"
+static bool act_apart(command_t *cmd, const char *arg)
+{
+   (void)arg;
+   cmd->replier(cmd, APART_TEXT, sizeof(APART_TEXT) - 1);
+   return true;
+}
 
 /* answers through its destination before it returns, as RUN_UNTIL does
  * when the byte already holds what was asked */
@@ -281,6 +316,61 @@ static bool act_readt(command_t *cmd, const char *arg)
    cmd->replier(cmd, READT_TEXT, sizeof(READT_TEXT) - 1);
    return true;
 }
+/* a read of several ranges, the second cut short */
+#define READM_TEXT "READM 1000 AA 0F\nREADM 101e 1E 1F\nTRUNCATED 2\n" \
+                   "READM 1010 10\n"
+static bool act_readm(command_t *cmd, const char *arg)
+{
+   (void)arg;
+   cmd->replier(cmd, READM_TEXT, sizeof(READM_TEXT) - 1);
+   return true;
+}
+
+/* a read written where the interface lends room, after a first part
+ * replied the ordinary way, as READ_CORE_MEMORY writes its lines */
+static bool lend_given;
+static bool act_lend(command_t *cmd, const char *arg)
+{
+   static const char rest[] = " AA BB\n";
+   char *room;
+   (void)arg;
+   cmd->replier(cmd, "READL 1000", 10);
+   room       = cmd->reply_room ? cmd->reply_room(cmd, 64) : NULL;
+   lend_given = room != NULL;
+   if (!room)
+      return false;
+   memcpy(room, rest, sizeof(rest) - 1);
+   cmd->replier(cmd, room, sizeof(rest) - 1);
+   return true;
+}
+
+/* the menu: its title opens the reply, and a closed one says so */
+#define MENUS_TEXT "MENU Main Menu\nPATH Main Menu > Settings\n" \
+                   "0\tQuick Menu\t...\n1\tLoad Content\t\n" \
+                   "SELECTED 1\nCOUNT 60\nMORE 50\n"
+#define MENUC_TEXT "CLOSED\n"
+/* what waits on the user, as text anywhere in the reply */
+#define MENUD_TEXT "MENU User\nKEYBOARD Username: any\t1 text\n" \
+                   "MESSAGE Press again to quit\n0\tUsername\t\n" \
+                   "SELECTED 0\nCOUNT 1\n"
+static bool act_menud(command_t *cmd, const char *arg)
+{
+   (void)arg;
+   cmd->replier(cmd, MENUD_TEXT, sizeof(MENUD_TEXT) - 1);
+   return true;
+}
+static bool act_menus(command_t *cmd, const char *arg)
+{
+   (void)arg;
+   cmd->replier(cmd, MENUS_TEXT, sizeof(MENUS_TEXT) - 1);
+   return true;
+}
+static bool act_menuc(command_t *cmd, const char *arg)
+{
+   (void)arg;
+   cmd->replier(cmd, MENUC_TEXT, sizeof(MENUC_TEXT) - 1);
+   return true;
+}
 
 static bool act_wait(command_t *cmd, const char *arg)
 {
@@ -342,8 +432,13 @@ static struct cmd_action_map test_actions[] = {
    { "GET_STATUS", act_stat, "No argument", "Report the status.", CMD_INFO_READ_ONLY, NULL, &cmd_rows_status },
    { "READ_CORE_MEMORY", act_read, "No argument", "Read bytes.", CMD_INFO_READ_ONLY, NULL, &cmd_rows_read },
    { "MOJI",  act_moji,  "No argument", "Answer text that is not all UTF-8.", 0, NULL },
+   { "MOJIAT", act_mojiat, "<at>", "Answer ASCII with one character at a place.", 0, test_params_mojiat },
    { "QUIET", act_quiet_fail, "No argument", "Fail without saying ERROR.", 0, NULL },
    { "JOIN",  act_join,  "<a>|<b> [n]", "Echo the line it was given.", 0, test_params_join },
+   /* the tools' own parameters, echoed as the line their handlers read */
+   { "PLIST", act_join,  "<playlist> [first][|<search>]", "Echo GET_PLAYLIST's line.", 0, cmd_params_playlist },
+   { "STATEL", act_join, "<action> [slot|seconds]", "Echo STATE's line.", 0, cmd_params_state },
+   { "OPTL",  act_join,  "<action> [option] [state|value]", "Echo OPTION's line.", 0, cmd_params_option_family },
    { "ROWS",  act_rows,  "No argument", "Answer rows of named columns.", CMD_INFO_READ_ONLY, NULL, &test_rows },
    { "LROWS", act_later, "No argument", "Answer rows on a later frame.", CMD_INFO_READ_ONLY, NULL, &test_rows },
    { "SHORT", act_short, "No argument", "Answer rows that may end short.", CMD_INFO_READ_ONLY, NULL, &test_rows_short },
@@ -351,6 +446,7 @@ static struct cmd_action_map test_actions[] = {
    { "LOGR",  act_log,   "No argument", "Answer rows between two trailers.", CMD_INFO_READ_ONLY, NULL, &test_rows_log },
    { "BARE",  act_log,   "No argument", "Answer trailers and no rows.", CMD_INFO_READ_ONLY, NULL, &test_rows_bare },
    { "UNTIL", act_until, "No argument", "Answer as RUN_UNTIL meets.", 0, NULL, &cmd_rows_until },
+   { "APART", act_apart, "No argument", "Answer as RUN_UNTIL on a difference.", 0, NULL, &cmd_rows_until },
    { "NOW",   act_now,   "No argument", "Answer before returning.", 0, NULL, &cmd_rows_until },
    { "WAIT",  act_wait,  "No argument", "Answer as RUN_UNTIL waits.", 0, NULL, &cmd_rows_until },
    { "RUN_FRAMES", act_runf,  "No argument", "Answer as RUN_FRAMES does.", 0, NULL, &cmd_rows_frames },
@@ -363,6 +459,11 @@ static struct cmd_action_map test_actions[] = {
    { "PREVF", act_prevf, "No argument", "Answer as RUN_FRAMES after a queue gave up.", 0, NULL, &cmd_rows_frames },
    { "PREVE", act_preve, "No argument", "Answer as STEPS after a queue failed.", 0, NULL, &cmd_rows_steps },
    { "READT", act_readt, "No argument", "Answer as a read cut short.", CMD_INFO_READ_ONLY, NULL, &cmd_rows_read },
+   { "READM", act_readm, "No argument", "Answer as a read of several ranges.", CMD_INFO_READ_ONLY, NULL, &cmd_rows_read },
+   { "READL", act_lend,  "No argument", "Answer as a read written in lent room.", CMD_INFO_READ_ONLY, NULL, &cmd_rows_read },
+   { "MENUS", act_menus, "No argument", "Answer as MENU does.", 0, NULL, &cmd_rows_menu },
+   { "MENUC", act_menuc, "No argument", "Answer as MENU does when closed.", 0, NULL, &cmd_rows_menu },
+   { "MENUD", act_menud, "No argument", "Answer as MENU does over a dialog.", 0, NULL, &cmd_rows_menu },
 };
 static struct cmd_map test_hotkeys[] = {
    { "PAUSE_TOGGLE", 1, "Pause or resume.", 0 },
@@ -405,6 +506,10 @@ bool command_event(enum event_command action, void *data)
       quits++;
    return true;
 }
+
+/* set where the test plays achievements in hardcore mode */
+static const char *test_refused = NULL;
+const char *command_tools_refused(void) { return test_refused; }
 
 bool command_run(command_t *handle, const char *name, const char *arg)
 {
@@ -890,6 +995,11 @@ int main(void)
                   "\"properties\":{}"));
    }
    {
+      const char *o = strstr(out, "\"name\":\"OPTL\"");
+      check("a number that may be a fraction is a number, not an integer",
+            o && strstr(o, "\"value\":{\"type\":\"number\""));
+   }
+   {
       const char *rw = strstr(out, "\"name\":\"ROWS\"");
       const char *s  = strstr(out, "\"outputSchema\"");
       const char *q  = s;
@@ -905,9 +1015,10 @@ int main(void)
             && strstr(rs, "\"required\":[\"index\",\"label\",\"path\"]")
             && strstr(rs, "\"next\":{\"type\":\"integer\""));
       /* GET_STATUS, READ_CORE_MEMORY, ROWS, LROWS, SHORT, ONE, LOGR,
-       * BARE, UNTIL, NOW, WAIT, RUN_FRAMES, PRESS, PRESSU, STOPS, STEPS,
-       * STEP, PREVS, PREVF, PREVE and READT */
-      check("only the commands that answer rows declare one", n == 21);
+       * BARE, UNTIL, APART, NOW, WAIT, RUN_FRAMES, PRESS, PRESSU, STOPS,
+       * STEPS, STEP, PREVS, PREVF, PREVE, READT, READM, READL, MENUS, MENUC
+       * and MENUD */
+      check("only the commands that answer rows declare one", n == 27);
    }
    {
       /* ROWS describes its columns; LROWS, answering the same ones,
@@ -931,6 +1042,21 @@ int main(void)
    st = post(cmd, PORT_OPEN, NULL, call("PING", NULL), out, sizeof(out), NULL);
    check("a reply is the result",
          st == 200 && strstr(out, "PONG") && strstr(out, "\"isError\":false"));
+   /* achievements in hardcore mode: no tool runs, and the client is
+    * told why as the tool's own failure; the list still answers */
+   test_refused = "achievements hardcore mode is on";
+   pings = 0;
+   st = post(cmd, PORT_OPEN, NULL, call("PING", NULL), out, sizeof(out), NULL);
+   check("in hardcore mode a tool call is refused, as the tool's failure",
+         st == 200 && json_valid(body_of(out)) && pings == 0
+         && strstr(out, "PING ERROR achievements hardcore mode is on")
+         && strstr(out, "\"isError\":true") && !strstr(out, "\"error\""));
+   st = post(cmd, PORT_OPEN, NULL,
+         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}",
+         out, sizeof(out), NULL);
+   check("and the tool list still answers", st == 200
+         && strstr(out, "\"name\":\"PING\""));
+   test_refused = NULL;
    st = post(cmd, PORT_OPEN, NULL, call("FAIL", NULL), out, sizeof(out), NULL);
    check("a command that fails is an error",
          st == 200 && strstr(out, "\"isError\":true"));
@@ -1114,6 +1240,67 @@ int main(void)
    check("the single argument older clients send still works",
          st == 200 && strstr(out, "JOIN[one|two 7]"));
 
+   st = post(cmd, PORT_OPEN, NULL,
+         call("PLIST", "{\"playlist\":\"Nintendo - SNES.lpl\"}"),
+         out, sizeof(out), NULL);
+   check("GET_PLAYLIST with no search is the name and the first entry",
+         st == 200 && strstr(out, "JOIN[Nintendo - SNES.lpl 0]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("PLIST", "{\"playlist\":\"Nintendo - SNES.lpl\","
+            "\"search\":\"super metroid\"}"),
+         out, sizeof(out), NULL);
+   check("its search follows a bar, spaces and all",
+         st == 200
+         && strstr(out, "JOIN[Nintendo - SNES.lpl 0|super metroid]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("PLIST", "{\"playlist\":\"Nintendo - SNES.lpl\","
+            "\"first\":200,\"search\":\"\"}"),
+         out, sizeof(out), NULL);
+   check("and an empty one leaves no bar behind",
+         st == 200 && strstr(out, "JOIN[Nintendo - SNES.lpl 200]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("STATEL", "{\"action\":\"save\",\"slot\":3}"),
+         out, sizeof(out), NULL);
+   check("STATE save takes its slot",
+         st == 200 && strstr(out, "JOIN[save 3]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("STATEL", "{\"action\":\"rewind\",\"seconds\":5}"),
+         out, sizeof(out), NULL);
+   check("STATE rewind takes its seconds in the same place",
+         st == 200 && strstr(out, "JOIN[rewind 5]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("OPTL", "{\"action\":\"set\",\"option\":\"mute\","
+            "\"state\":\"on\"}"),
+         out, sizeof(out), NULL);
+   check("OPTION set takes a state",
+         st == 200 && strstr(out, "JOIN[set mute on]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("OPTL", "{\"action\":\"set\",\"option\":\"volume\","
+            "\"value\":-6}"),
+         out, sizeof(out), NULL);
+   check("and the volume a number where the state would be",
+         st == 200 && strstr(out, "JOIN[set volume -6]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("OPTL", "{\"action\":\"set\",\"option\":\"volume\","
+            "\"value\":-6.5}"),
+         out, sizeof(out), NULL);
+   check("the volume takes the half decibels the hotkeys step by",
+         st == 200 && strstr(out, "JOIN[set volume -6.5]"));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("OPTL", "{\"action\":\"set\",\"option\":\"volume\","
+            "\"value\":\"-6\"}"),
+         out, sizeof(out), NULL);
+   check("and a number sent as text is refused as one",
+         strstr(out, "-32602") && strstr(out, "Invalid number")
+         && !strstr(out, "JOIN["));
+   st = post(cmd, PORT_OPEN, NULL,
+         call("OPTL", "{\"action\":\"set\",\"option\":\"mute\","
+            "\"state\":\"-6\"}"),
+         out, sizeof(out), NULL);
+   check("a state is still held to on and off",
+         strstr(out, "-32602") && strstr(out, "on|off")
+         && !strstr(out, "JOIN["));
+
    st = post(cmd, PORT_OPEN, NULL, call("SHORT", NULL), out, sizeof(out), NULL);
    check("a row ending short of its columns carries what it has",
          st == 200 && strstr(out, "{\"key\":\"a\",\"value\":\"one\"}"));
@@ -1161,6 +1348,11 @@ int main(void)
                "{\"label\":\"x\",\"address\":\"7e0086\",\"value\":\"52\"},"
                "{\"label\":\"mode\",\"address\":\"7e0770\",\"value\":\"8\"}],"
                "\"met\":12,\"value\":5}"));
+   st = post(cmd, PORT_OPEN, NULL, call("APART", NULL), out, sizeof(out), NULL);
+   check("a difference below zero is a number all the same",
+         st == 200 && json_valid(body_of(out))
+         && strstr(out, "\"structuredContent\":{\"rows\":[],"
+               "\"met\":0,\"value\":-3}"));
    st = post(cmd, PORT_OPEN, NULL, call("NOW", NULL), out, sizeof(out), NULL);
    check("answered before the command returns, it is answered once, whole",
          st == 200 && json_valid(body_of(out)) && !strstr(out, "Done.")
@@ -1215,6 +1407,56 @@ int main(void)
          st == 200 && json_valid(body_of(out))
          && strstr(out, "\"structuredContent\":{\"address\":\"101e\","
                "\"bytes\":\"1E 1F\",\"truncated\":true,\"read\":2}"));
+   st = post(cmd, PORT_OPEN, NULL, call("READM", NULL), out, sizeof(out), NULL);
+   check("a read of several ranges is the first, and each in ranges",
+         st == 200 && json_valid(body_of(out))
+         && strstr(out, "\"structuredContent\":{\"address\":\"1000\","
+               "\"bytes\":\"AA 0F\",\"ranges\":["
+               "{\"address\":\"1000\",\"bytes\":\"AA 0F\"},"
+               "{\"address\":\"101e\",\"bytes\":\"1E 1F\","
+               "\"truncated\":true,\"read\":2},"
+               "{\"address\":\"1010\",\"bytes\":\"10\"}]}"));
+   lend_given = false;
+   st = post(cmd, PORT_OPEN, NULL, call("READL", NULL), out, sizeof(out), NULL);
+   check("a reply written in the room lent is answered whole",
+         st == 200 && json_valid(body_of(out)) && lend_given
+         && strstr(out, "\"text\":\"READL 1000 AA BB\\n\"")
+         && strstr(out, "\"structuredContent\":{\"address\":\"1000\","
+               "\"bytes\":\"AA BB\"}"));
+   st = post(cmd, PORT_OPEN, NULL, call("MENUS", NULL), out, sizeof(out), NULL);
+   check("the menu's title, path, and three closing lines",
+         st == 200 && json_valid(body_of(out))
+         && strstr(out, "\"structuredContent\":{\"rows\":["
+               "{\"index\":\"0\",\"label\":\"Quick Menu\",\"value\":\"...\"},"
+               "{\"index\":\"1\",\"label\":\"Load Content\",\"value\":\"\"}],"
+               "\"selected\":1,\"count\":60,\"more\":true,\"next\":50,"
+               "\"title\":\"Main Menu\",\"path\":\"Main Menu > Settings\"}"));
+   st = post(cmd, PORT_OPEN, NULL, call("MENUC", NULL), out, sizeof(out), NULL);
+   check("and a closed menu says so",
+         st == 200 && json_valid(body_of(out))
+         && strstr(out, "\"structuredContent\":{\"rows\":[],\"closed\":true}"));
+   st = post(cmd, PORT_OPEN, NULL, call("MENUD", NULL), out, sizeof(out), NULL);
+   check("a text line is a field on any line, a tab in it and all",
+         st == 200 && json_valid(body_of(out))
+         && strstr(out, "\"structuredContent\":{\"rows\":["
+               "{\"index\":\"0\",\"label\":\"Username\",\"value\":\"\"}],"
+               "\"selected\":0,\"count\":1,\"title\":\"User\","
+               "\"keyboard\":\"Username: any\\t1 text\","
+               "\"message\":\"Press again to quit\"}"));
+   st = post(cmd, PORT_OPEN, NULL,
+         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}",
+         out, sizeof(out), NULL);
+   {
+      const char *m = strstr(out, "\"name\":\"MENUC\"");
+      check("a flag that is not a cut says what it means",
+            m && strstr(m, "\"closed\":{\"type\":\"boolean\","
+                  "\"description\":\"The menu is closed.\"}"));
+      check("and a text line is declared a string",
+            m && strstr(m, "\"message\":{\"type\":\"string\","));
+      m = strstr(out, "\"name\":\"READ_CORE_MEMORY\"");
+      check("a read declares its ranges",
+            m && strstr(m, "\"ranges\":{\"type\":\"array\","));
+   }
    st = post(cmd, PORT_OPEN, NULL, call("PREVS", NULL), out, sizeof(out), NULL);
    check("a queued STEPS after a stop: its steps dropped, and the stop",
          st == 200 && json_valid(body_of(out))
@@ -1241,13 +1483,16 @@ int main(void)
       /* the tool after BARE answers rows, so BARE's own ends there */
       const char *nx = br ? strstr(br, "\"name\":\"UNTIL\"") : NULL;
       const char *rw = br ? strstr(br, "\"rows\"") : NULL;
+      /* LOGR's own entry: the tools after it may well cut short */
+      const char *ln = lg ? strstr(lg + 1, "\"name\":\"") : NULL;
+      const char *mo = lg ? strstr(lg, "\"more\"") : NULL;
       check("its schema declares the trailers and no rows",
             br && strstr(br, "\"next\":{\"type\":\"integer\"")
             && (!rw || (nx && rw > nx)));
       check("its schema declares both trailers and no more",
             lg && strstr(lg, "\"next\":{\"type\":\"integer\"")
             && strstr(lg, "\"lost\":{\"type\":\"integer\"")
-            && !strstr(lg, "\"more\""));
+            && (!mo || (ln && mo > ln)));
    }
 
    printf("commands that are not tools\n");
@@ -1368,6 +1613,49 @@ int main(void)
          st == 200 && json_valid(body_of(out))
          && strstr(out, "caf\xC3\xA9 \xEF\xBF\xBD\xEF\xBF\xBD\\n")
          && !strstr(out, "\xE6\x97"));
+   /* past a stretch of ASCII read a word at a time: the byte that is
+    * not UTF-8 at the start, inside a word, on a word's edge or in the
+    * short tail is found all the same, and a character that is is kept */
+   {
+      static const unsigned ats[] = { 0, 3, 7, 8, 9, 63, 64, 95, 99 };
+      unsigned k;
+      bool     ok = true;
+      for (k = 0; k < sizeof(ats) / sizeof(ats[0]); k++)
+      {
+         char args[64], want[MOJIAT_LEN + 4];
+         size_t i, o = 0;
+         for (i = 0; i < MOJIAT_LEN; i++)
+            if (i == ats[k])
+            {
+               memcpy(want + o, "\xEF\xBF\xBD", 3);
+               o += 3;
+            }
+            else
+               want[o++] = 'a' + (char)(i % 26);
+         want[o] = '\0';
+         snprintf(args, sizeof(args), "{\"at\":\"%u\"}", ats[k]);
+         st = post(cmd, PORT_OPEN, NULL, call("MOJIAT", args), out,
+               sizeof(out), NULL);
+         if (st != 200 || !json_valid(body_of(out)) || !strstr(out, want))
+         {
+            printf("  byte at %u not repaired\n", ats[k]);
+            ok = false;
+         }
+         if (ats[k] + 1 < MOJIAT_LEN)
+         {
+            snprintf(args, sizeof(args), "{\"at\":\"v%u\"}", ats[k]);
+            st = post(cmd, PORT_OPEN, NULL, call("MOJIAT", args), out,
+                  sizeof(out), NULL);
+            if (st != 200 || !json_valid(body_of(out))
+                  || strstr(out, "\xEF\xBF\xBD") || !strstr(out, "\xC3\xA9"))
+            {
+               printf("  character at %u not kept\n", ats[k]);
+               ok = false;
+            }
+         }
+      }
+      check("past ASCII, what is not UTF-8 is found wherever it falls", ok);
+   }
    {
       char req[1024];
       const char *b = call("PING", NULL);

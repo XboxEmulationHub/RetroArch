@@ -12,17 +12,16 @@ TARGET := display_servers_win32_live_test.exe
 REPO_ROOT := ../../..
 CC        := x86_64-w64-mingw32-gcc
 
+# The display piece of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_DISPLAY
 SOURCES := display_servers_win32_live_test.c \
            $(REPO_ROOT)/gfx/display_servers/dispserv_win32.c \
+           $(REPO_ROOT)/gfx/gfx_media.c \
            $(REPO_ROOT)/gfx/display_servers/win32_modeline_adl.c \
            $(REPO_ROOT)/gfx/display_servers/win32_modeline_ati.c \
            $(REPO_ROOT)/gfx/display_servers/win32_modeline_pstrip.c \
            $(REPO_ROOT)/gfx/display_servers/win32_modeline_resync.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_core.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_monitor.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_list.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_edid.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_ini.c \
+           $(REPO_ROOT)/gfx/modeline/modeline.c \
            $(REPO_ROOT)/libretro-common/compat/compat_strl.c \
            $(REPO_ROOT)/libretro-common/rthreads/rthreads.c \
            $(REPO_ROOT)/libretro-common/rthreads/retro_eventcount.c \

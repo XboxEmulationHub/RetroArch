@@ -39,6 +39,20 @@
 
 RETRO_BEGIN_DECLS
 
+/* Lowercase hexadecimal, NUL terminated. out needs 2 * size + 1 bytes;
+ * the digest and output must not overlap. */
+static INLINE void hash_digest_to_hex(char *out, const uint8_t *digest, size_t size)
+{
+   static const char hex[] = "0123456789abcdef";
+   size_t i;
+   for (i = 0; i < size; i++)
+   {
+      out[2 * i]     = hex[digest[i] >> 4];
+      out[2 * i + 1] = hex[digest[i] & 15];
+   }
+   out[2 * size] = '\0';
+}
+
 /**
  * sha256_hash:
  * @s                 : Output.
@@ -125,6 +139,22 @@ void sha512_stream_final(struct sha512_state *p, uint8_t *digest);
  * Hashes SHA1
  **/
 void SHA1Digest(const uint8_t* data, size_t len, uint8_t digest[20]);
+
+/**
+ * SHA1DigestMany:
+ * @data    : the first message
+ * @stride  : from each message to the next
+ * @len     : each message's length
+ * @n       : the messages
+ * @digests : 20 octets for each, one after another
+ *
+ * SHA1Digest() of @n messages of the same length, the i-th at
+ * @data + i * @stride. Where the hardware does the rounds, two run
+ * side by side, which is close to twice as fast as one after the
+ * other.
+ **/
+void SHA1DigestMany(const uint8_t *data, size_t stride, size_t len,
+      unsigned n, uint8_t *digests);
 
 /**
  * Streaming SHA-1, alongside the one-shot SHA1Digest() above.

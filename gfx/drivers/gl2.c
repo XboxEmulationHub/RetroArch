@@ -45,6 +45,7 @@
 #include <gfx/scaler/scaler.h>
 #include <gfx/math/matrix_4x4.h>
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 #include <retro_inline.h>
 #include <retro_miscellaneous.h>
 #include <retro_math.h>
@@ -63,6 +64,9 @@
 #include "../../record/record_driver.h"
 #include "../../verbosity.h"
 #include "../common/gl2_common.h"
+#ifdef GL2_KMS_FRAMES
+#include "../common/drm_common.h"
+#endif
 
 #ifdef HAVE_THREADS
 #include "../video_thread_wrapper.h"
@@ -330,6 +334,20 @@ static GLuint gl2_linear_program(gl2_t *gl);
 #ifndef GL_SRGB_ALPHA_EXT
 #define GL_SRGB_ALPHA_EXT 0x8C42
 #endif
+
+/* GLES 3.0 */
+#ifndef GL_TEXTURE_SWIZZLE_R
+#define GL_TEXTURE_SWIZZLE_R  0x8E42
+#endif
+#ifndef GL_TEXTURE_SWIZZLE_B
+#define GL_TEXTURE_SWIZZLE_B  0x8E44
+#endif
+#ifndef GL_RED
+#define GL_RED                0x1903
+#endif
+#ifndef GL_BLUE
+#define GL_BLUE               0x1905
+#endif
 #endif
 
 #define GL2_BIND_TEXTURE(id, wrap_mode, mag_filter, min_filter) \
@@ -428,6 +446,34 @@ static void gl2_free_pbo_readback(gl2_t *gl);
 
 #endif
 
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+#define MEDIA_GEN_FB gl2_gen_fb
+#define MEDIA_DELETE_FB gl2_delete_fb
+#define MEDIA_BIND_FB gl2_bind_fb
+#ifdef GL2_MAC_EXT_FBO
+/* A macOS SDK before 10.12 names it with the EXT suffix only */
+#define MEDIA_FB_BINDING GL_FRAMEBUFFER_BINDING_EXT
+#else
+#define MEDIA_FB_BINDING GL_FRAMEBUFFER_BINDING
+#endif
+#define MEDIA_ATTACH(tex) gl2_fb_texture_2d(RARCH_GL_FRAMEBUFFER, RARCH_GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
+#define MEDIA_FB_COMPLETE() (gl2_check_fb_status(RARCH_GL_FRAMEBUFFER) == RARCH_GL_FRAMEBUFFER_COMPLETE)
+#define gl_media_source_release gl2_media_source_release
+#define gl_media_source_acquire gl2_media_source_acquire
+#define gl_media_shader_retire gl2_media_shader_retire
+#define gl_media_shader_references gl2_media_shader_references
+#define gl_media_shader_preserve gl2_media_shader_preserve
+#define gl_media_target_free gl2_media_target_free
+#define gl_media_shader_free gl2_media_shader_free
+#define gl_media_target_fit gl2_media_target_fit
+#define gl_media_info gl2_media_info
+#define gl_media_scale gl2_media_scale
+#define gl_media_shader_changed gl2_media_shader_changed
+#define gl_media_shader_draw gl2_media_shader_draw
+#include "../common/gl_media_shader.h"
+#endif
+#include "../common/gl_media_pool.h"
+
 #ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
 #define GL_SYNC_GPU_COMMANDS_COMPLETE     0x9117
 #endif
@@ -455,7 +501,10 @@ enum gl2_renderchain_flags
    GL2_CHAIN_FLAG_EGL_IMAGES           = (1 << 0),
    GL2_CHAIN_FLAG_HAS_FP_FBO           = (1 << 1),
    GL2_CHAIN_FLAG_HAS_SRGB_FBO         = (1 << 2),
-   GL2_CHAIN_FLAG_HW_RENDER_DEPTH_INIT = (1 << 3)
+   GL2_CHAIN_FLAG_HW_RENDER_DEPTH_INIT = (1 << 3),
+   /* GLES 3 without BGRA8888: the frame textures swap R and B as they
+    * are sampled, so a 32-bit software frame goes up as it is */
+   GL2_CHAIN_FLAG_FRAME_SWIZZLE        = (1 << 4)
 };
 
 typedef struct video_shader_ctx_scale
@@ -500,6 +549,11 @@ typedef struct gl2_renderchain_data
 typedef struct
 {
    gl2_t *gl;
+   /* The texels each upload is converted into, grown to the largest
+    * one asked for and kept: the whole texture for a respecify, made
+    * before the texture takes a grown atlas's size */
+   uint8_t *scratch;
+   size_t scratch_size;
    GLuint tex;
    unsigned tex_dims;            /* VIDEO_SCALE_PACK, the atlas texture */
    bool respecify;               /* The atlas grew: remake the texture */
@@ -773,6 +827,39 @@ gfx_display_gl2_discard_draw_rectangle(gl2_t *gl,
 }
 #endif
 
+#ifdef GL2_EFFECTS
+static void gl2_draw_effect(gl2_t *gl, const struct gl2_effect *fx,
+      const gfx_display_ctx_draw_t *draw, const video_coords_t *coords);
+#ifdef GL2_EFFECT_CG
+static void gl2_draw_cg_effect(gl2_t *gl, const struct gl2_effect *fx,
+      const gfx_display_ctx_draw_t *draw, const video_coords_t *coords);
+#endif
+#endif
+
+#ifdef HAVE_GL_PLANAR
+static bool gl2_media_referenced(void *context, GLuint image);
+#endif
+static GLuint gl2_media_resolve(gl2_t *gl, GLuint texture)
+{
+#ifdef HAVE_GL_PLANAR
+   unsigned width, height;
+   if (gl_planar_pending(&gl->planar, texture, &width, &height))
+   {
+      GLuint destination;
+      if (!gl_planar_prepare_rgb(&gl->planar, texture)) return 0;
+      destination = gl_media_pool_prepare_ex(&gl->media_pool, texture, width, height,
+            gl2_media_referenced, gl, gl->media_pool_capabilities | GL_MEDIA_POOL_MUTABLE_MIPS);
+      if (!destination) return 0;
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+      if (!gl2_media_shader_preserve(gl->media_shader, destination)) return 0;
+#endif
+      if (!gl_planar_resolve_target(&gl->planar, texture, destination)) return 0;
+      gl_media_pool_publish(gl->media_pool, texture, destination);
+   }
+#endif
+   return gl_media_pool_resolve(gl->media_pool, texture);
+}
+
 static void gfx_display_gl2_draw(gfx_display_ctx_draw_t *draw,
       void *data, unsigned video_dims)
 {
@@ -808,8 +895,31 @@ static void gfx_display_gl2_draw(gfx_display_ctx_draw_t *draw,
 
    glViewport(VIDEO_POS_X(draw->pos), VIDEO_POS_Y(draw->pos),
          VIDEO_SCALE_W(draw->dims), VIDEO_SCALE_H(draw->dims));
+#ifdef HAVE_GL_PLANAR
+   if (!draw->effect && !draw->pipeline_id
+         && coords.vertices == 4 && draw->texture
+         && gl_planar_render(&gl->planar, (unsigned)draw->texture,
+            coords.vertex, coords.tex_coord, coords.color,
+            draw->matrix_data ? (const float*)draw->matrix_data : gl->mvp_no_rot.data))
+      return;
+#endif
+
    glBindTexture(GL_TEXTURE_2D, draw->texture
-         ? (GLuint)draw->texture : gl->white_texture);
+         ? gl2_media_resolve(gl, (GLuint)draw->texture) : gl->white_texture);
+
+#ifdef GL2_EFFECTS
+   if (draw->effect)
+   {
+      const struct gl2_effect *fx = (const struct gl2_effect*)draw->effect;
+#ifdef GL2_EFFECT_CG
+      if (fx->is_cg)
+         gl2_draw_cg_effect(gl, fx, draw, &coords);
+      else
+#endif
+         gl2_draw_effect(gl, fx, draw, &coords);
+      return;
+   }
+#endif
 
 #if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
    /* A half-float texture is linear scRGB: into an RGBA16F layer,
@@ -855,6 +965,9 @@ static void gfx_display_gl2_draw(gfx_display_ctx_draw_t *draw,
    }
 #endif
 
+   if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC)
+      gl->shader->use(gl, gl->shader_data, VIDEO_SHADER_XMB_PLASTIC, true);
+
    gl->shader->set_coords(gl->shader_data, &coords);
    gl->shader->set_mvp(gl->shader_data,
          draw->matrix_data ? (math_matrix_4x4*)draw->matrix_data
@@ -863,6 +976,9 @@ static void gfx_display_gl2_draw(gfx_display_ctx_draw_t *draw,
 
    /* Menu draws use a triangle-strip layout. */
    glDrawArrays(GL_TRIANGLE_STRIP, 0, coords.vertices);
+
+   if (draw->pipeline_id == VIDEO_SHADER_XMB_PLASTIC)
+      gl->shader->use(gl, gl->shader_data, VIDEO_SHADER_STOCK_BLEND, true);
 
    gl->coords.color     = gl->white_color_ptr;
 }
@@ -873,86 +989,39 @@ static void gfx_display_gl2_draw_pipeline(
       void *data,
       unsigned video_dims)
 {
-#ifdef HAVE_SHADERPIPELINE
-   struct uniform_info uniform_param;
-   gl2_t             *gl            = (gl2_t*)data;
-   /* The effects' clock, one step ahead, as this driver has always
-    * drawn them */
-   float t                          = p_disp->effect_time + 0.01f;
+#ifdef GL2_EFFECTS
+   gl2_t *gl                        = (gl2_t*)data;
+   const struct gl2_effect *fx      = (const struct gl2_effect*)draw->effect;
 
+   if (!fx)
+      return;
    draw->pos                        = VIDEO_POS_PACK(0, 0);
    draw->coords                     = gfx_display_effect_coords(p_disp);
    if (!draw->coords)
       return;
    draw->matrix_data                = NULL;
 
-   switch (draw->pipeline_id)
-   {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
-         glBlendFunc(GL_DST_COLOR, GL_ONE);
-         break;
-      default:
-         gl2_blend_alpha(gl);
-         break;
-   }
-
-   switch (draw->pipeline_id)
-   {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
-         gl->shader->use(gl, gl->shader_data, draw->pipeline_id,
-               true);
-
-         if (t > 65536.0f)
-            t -= 65536.0f;
-
-         uniform_param.type              = UNIFORM_1F;
-         uniform_param.enabled           = true;
-         uniform_param.location          = 0;
-         uniform_param.count             = 0;
-
-         uniform_param.lookup.type       = SHADER_PROGRAM_VERTEX;
-         uniform_param.lookup.ident      = "time";
-         uniform_param.lookup.idx        = draw->pipeline_id;
-         uniform_param.lookup.add_prefix = true;
-         uniform_param.lookup.enable     = true;
-
-         uniform_param.result.f.v0       = t;
-
-         gl->shader->set_uniform_parameter(gl->shader_data,
-               &uniform_param, NULL);
-         break;
-   }
-
-   switch (draw->pipeline_id)
-   {
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
-#ifndef HAVE_PSGL
-         uniform_param.type              = UNIFORM_2F;
-         uniform_param.lookup.ident      = "OutputSize";
-         uniform_param.result.f.v0       = VIDEO_SCALE_W(draw->dims);
-         uniform_param.result.f.v1       = VIDEO_SCALE_H(draw->dims);
-
-         gl->shader->set_uniform_parameter(gl->shader_data,
-               &uniform_param, NULL);
-#endif
-         break;
-   }
+   if (fx->flags & GFX_EFFECT_BLEND_ADD)
+      glBlendFunc(GL_ONE, GL_ONE);
+   else if (fx->flags & GFX_EFFECT_BLEND_SCREEN)
+      glBlendFunc(GL_DST_COLOR, GL_ONE);
+   else
+      gl2_blend_alpha(gl);
 #endif
 }
 
-#ifdef HAVE_GLSL
+#if defined(HAVE_GLSL) || defined(GL2_EFFECTS)
 static void gl2_free_meshes(gl2_t *gl)
 {
    unsigned i;
+   for (i = 0; i < (int)ARRAY_SIZE(gl->mesh_stream); i++)
+   {
+#ifdef GL2_HW_RING_SYNC
+      if (gl->mesh_stream[i].fence) glDeleteSync((GLsync)gl->mesh_stream[i].fence);
+#endif
+      if (gl->mesh_stream[i].vbo) glDeleteBuffers(1, &gl->mesh_stream[i].vbo);
+      memset(&gl->mesh_stream[i], 0, sizeof(gl->mesh_stream[i]));
+   }
    for (i = 0; i < ARRAY_SIZE(gl->meshes); i++)
    {
       if (gl->meshes[i].vbo)
@@ -1026,43 +1095,288 @@ static int gl2_mesh_slot(gl2_t *gl, const gfx_display_mesh_t *mesh)
    return slot;
 }
 
-static bool gfx_display_gl2_mesh_draw(void *data, unsigned video_dims,
+#endif /* HAVE_GLSL || GL2_EFFECTS */
+
+#ifdef GL2_EFFECTS
+#ifdef GL2_EFFECT_CG
+/* An effect made from Cg, in the Cg backend's profiles: from the mesh's
+ * buffer only, as a Cg program has no client-memory fallback here */
+static void gl2_draw_cg_effect(gl2_t *gl, const struct gl2_effect *fx,
+      const gfx_display_ctx_draw_t *draw, const video_coords_t *coords)
+{
+   gfx_display_t *p_disp          = disp_get_ptr();
+   const gfx_display_mesh_t *mesh = p_disp->effect_mesh;
+   int slot;
+   if (     !gl->shader || gl->shader->type != RARCH_SHADER_CG
+         || !mesh || (slot = gl2_mesh_slot(gl, mesh)) < 0)
+      return;
+   gl->meshes[slot].last_draw = ++gl->mesh_draws;
+   glBindBuffer(GL_ARRAY_BUFFER, gl->meshes[slot].vbo);
+   gl_cg_effect_begin(gl->shader_data, &fx->cg, gl->mvp_no_rot.data,
+         p_disp->effect_time,
+         (fx->flags & GFX_EFFECT_RIBBON) ? gfx_display_ribbon_data(p_disp)
+         : NULL,
+         (float)VIDEO_SCALE_W(draw->dims), (float)VIDEO_SCALE_H(draw->dims),
+         sizeof(gfx_display_mesh_vertex_t));
+   glDrawArrays(GL_TRIANGLE_STRIP, 0, coords->vertices);
+   gl_cg_effect_end(&fx->cg);
+   glBindBuffer(GL_ARRAY_BUFFER, 0);
+   gl->shader->use(gl, gl->shader_data, VIDEO_SHADER_STOCK_BLEND, true);
+}
+#endif
+
+/* An effect, with its own program: the uniform locations were found
+ * when it was made, and a mesh effect reads the mesh's own buffer */
+static void gl2_draw_effect(gl2_t *gl, const struct gl2_effect *fx,
+      const gfx_display_ctx_draw_t *draw, const video_coords_t *coords)
+{
+#ifdef HAVE_GLSL
+   gfx_display_t *p_disp          = disp_get_ptr();
+   const gl_glsl_effect_t *prg    = &fx->glsl;
+   const gfx_display_mesh_t *mesh = p_disp->effect_mesh;
+   unsigned vertices              = coords->vertices;
+   int slot                       = -1;
+
+   if (prg->vertex_coord < 0)
+      return;
+   glUseProgram(prg->prog);
+   if (prg->mvp >= 0)
+      glUniformMatrix4fv(prg->mvp, 1, GL_FALSE, gl->mvp_no_rot.data);
+   if (prg->time >= 0)
+      glUniform1f(prg->time, p_disp->effect_time);
+   if (prg->ribbon >= 0 && (fx->flags & GFX_EFFECT_RIBBON))
+   {
+      const float *ribbon = gfx_display_ribbon_data(p_disp);
+      if (ribbon)
+         glUniform4fv(prg->ribbon, 50, ribbon);
+   }
+   if (prg->output_size >= 0 && !(fx->flags & GFX_EFFECT_MESH))
+      glUniform2f(prg->output_size, (float)VIDEO_SCALE_W(draw->dims),
+            (float)VIDEO_SCALE_H(draw->dims));
+
+   glEnableVertexAttribArray(prg->vertex_coord);
+   /* The ribbon's grid and the quads' full-screen mesh alike are kept
+    * in a buffer: nothing read from client memory each draw */
+   if (mesh && (slot = gl2_mesh_slot(gl, mesh)) >= 0)
+   {
+      gl->meshes[slot].last_draw = ++gl->mesh_draws;
+      glBindBuffer(GL_ARRAY_BUFFER, gl->meshes[slot].vbo);
+      glVertexAttribPointer(prg->vertex_coord, 2, GL_FLOAT, GL_FALSE,
+            sizeof(gfx_display_mesh_vertex_t), (const GLvoid*)0);
+   }
+   /* Client memory, which a core profile refuses */
+   else if (!gl_query_core_context_in_use())
+   {
+      glBindBuffer(GL_ARRAY_BUFFER, 0);
+      glVertexAttribPointer(prg->vertex_coord, 2, GL_FLOAT, GL_FALSE, 0,
+            coords->vertex);
+      if (prg->tex_coord >= 0 && coords->tex_coord)
+      {
+         glEnableVertexAttribArray(prg->tex_coord);
+         glVertexAttribPointer(prg->tex_coord, 2, GL_FLOAT, GL_FALSE, 0,
+               coords->tex_coord);
+      }
+   }
+   else
+      vertices = 0;
+   if (vertices)
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, vertices);
+   glDisableVertexAttribArray(prg->vertex_coord);
+   if (prg->tex_coord >= 0)
+      glDisableVertexAttribArray(prg->tex_coord);
+   glBindBuffer(GL_ARRAY_BUFFER, 0);
+   gl->shader->use(gl, gl->shader_data, VIDEO_SHADER_STOCK_BLEND, true);
+#endif
+}
+
+static void *gfx_display_gl2_effect_install(void *data,
+      const gfx_display_effect_desc_t *desc)
+{
+   gl2_t *gl = (gl2_t*)data;
+   struct gl2_effect *fx;
+   if (!gl || !desc || gl->effect_count >= ARRAY_SIZE(gl->effects))
+      return NULL;
+   fx        = &gl->effects[gl->effect_count];
+   fx->flags = desc->flags;
+   fx->is_cg = false;
+#ifdef HAVE_GLSL
+   if (gl_glsl_effect_compile(&fx->glsl, desc))
+   {
+      gl->effect_count++;
+      return fx;
+   }
+#endif
+#ifdef GL2_EFFECT_CG
+   /* Under a Cg backend, from the effect's Cg */
+   if (     gl->shader && gl->shader->type == RARCH_SHADER_CG
+         && gl_cg_effect_compile(gl->shader_data, &fx->cg, desc->cg_gl))
+   {
+      fx->is_cg = true;
+      gl->effect_count++;
+      return fx;
+   }
+#endif
+   return NULL;
+}
+
+static void gl2_free_effects(gl2_t *gl)
+{
+   unsigned i;
+   for (i = 0; i < gl->effect_count; i++)
+   {
+#ifdef GL2_EFFECT_CG
+      if (gl->effects[i].is_cg)
+      {
+         gl_cg_effect_free(&gl->effects[i].cg);
+         continue;
+      }
+#endif
+#ifdef HAVE_GLSL
+      glDeleteProgram(gl->effects[i].glsl.prog);
+#endif
+   }
+   gl->effect_count = 0;
+}
+#endif /* GL2_EFFECTS */
+
+#ifdef HAVE_GLSL
+
+/* A completed fence lends a store; no orphaning or GPU wait on a draw. */
+static int gl2_mesh_stream_fill(gl2_t *gl, const gfx_display_mesh_t *mesh)
+{
+#if defined(GL2_HW_RING_SYNC) && defined(GL_MAP_WRITE_BIT) && defined(GL_MAP_UNSYNCHRONIZED_BIT) && defined(GL_SYNC_GPU_COMMANDS_COMPLETE)
+   const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+   unsigned i, capacity = gfx_display_mesh_stream_capacity_for(mesh->vertex_count);
+   if (!capacity || !glMapBufferRange || !glUnmapBuffer
+         || !glFenceSync || !glClientWaitSync || !glDeleteSync) return -1;
+   if (gl->version_major < 3) return -1;
+#ifndef HAVE_OPENGLES
+   if (gl->version_major == 3 && gl->version_minor < 2) return -1;
+#endif
+   for (i = 0; i < ARRAY_SIZE(gl->mesh_stream); i++)
+   {
+      GLuint vbo = gl->mesh_stream[i].vbo;
+      bool grown = gl->mesh_stream[i].capacity < mesh->vertex_count;
+      bool written;
+      void *mapped;
+      if (gl->mesh_stream[i].busy)
+      {
+         GLenum ready;
+         if (!gl->mesh_stream[i].fence) continue;
+         ready = glClientWaitSync((GLsync)gl->mesh_stream[i].fence, 0, 0);
+         if (ready != GL_ALREADY_SIGNALED && ready != GL_CONDITION_SATISFIED) continue;
+         glDeleteSync((GLsync)gl->mesh_stream[i].fence);
+         gl->mesh_stream[i].fence = NULL;
+         gl->mesh_stream[i].busy = false;
+      }
+      if (grown)
+      {
+         glGenBuffers(1, &vbo);
+         if (!vbo) return -1;
+      }
+      glBindBuffer(GL_ARRAY_BUFFER, vbo);
+      if (grown) glBufferData(GL_ARRAY_BUFFER,
+            (GLsizeiptr)capacity * sizeof(gfx_display_mesh_vertex_t), NULL, GL_STREAM_DRAW);
+      mapped = glMapBufferRange(GL_ARRAY_BUFFER, 0,
+            (GLsizeiptr)mesh->vertex_count * sizeof(gfx_display_mesh_vertex_t),
+            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+      if (!mapped)
+      {
+         glBindBuffer(GL_ARRAY_BUFFER, 0);
+         if (grown) glDeleteBuffers(1, &vbo);
+         return -1;
+      }
+      written = gfx_display_mesh_stream_fill(stream, mesh->vertex_count,
+            (gfx_display_mesh_vertex_t*)mapped);
+      if (!glUnmapBuffer(GL_ARRAY_BUFFER)) written = false;
+      glBindBuffer(GL_ARRAY_BUFFER, 0);
+      if (!written)
+      {
+         if (grown) glDeleteBuffers(1, &vbo);
+         return -1;
+      }
+      if (grown)
+      {
+         if (gl->mesh_stream[i].vbo) glDeleteBuffers(1, &gl->mesh_stream[i].vbo);
+         gl->mesh_stream[i].vbo = vbo;
+         gl->mesh_stream[i].capacity = capacity;
+      }
+      return (int)i;
+   }
+#else
+   (void)gl; (void)mesh;
+#endif
+   return -1;
+}
+
+static bool gfx_display_gl2_mesh_draw_static(void *data, unsigned video_dims,
       const gfx_display_mesh_t *mesh, const float *mvp,
       uintptr_t texture, const float *tint)
 {
-   math_matrix_4x4 user, out;
+   /* The caller's MVP, read in place */
+   struct { const float *data; } user;
+   math_matrix_4x4 out;
    gl2_t *gl = (gl2_t*)data;
    GLboolean blend;
    bool drawn;
-   int slot;
+   int slot = -1, stream_slot = -1;
+   GLuint vbo, ibo = 0;
 
    if (     !gl || !mesh || !gl->shader
          || gl->shader->type != RARCH_SHADER_GLSL)
       return false;
-   if ((slot = gl2_mesh_slot(gl, mesh)) < 0)
-      return false;
-   gl->meshes[slot].last_draw = ++gl->mesh_draws;
+   if (!mesh->id)
+   {
+      if ((stream_slot = gl2_mesh_stream_fill(gl, mesh)) < 0) return false;
+      vbo = gl->mesh_stream[stream_slot].vbo;
+   }
+   else
+   {
+      if ((slot = gl2_mesh_slot(gl, mesh)) < 0) return false;
+      gl->meshes[slot].last_draw = ++gl->mesh_draws;
+      vbo = gl->meshes[slot].vbo;
+      ibo = gl->meshes[slot].ibo;
+   }
 
-   memcpy(user.data, mvp, sizeof(user.data));
+   user.data = mvp;
    matrix_4x4_multiply(out, gl->mvp_no_rot, user);
 
    /* The whole display, as draw() sets it for a strip at the origin */
    glViewport(0, 0, VIDEO_SCALE_W(video_dims), VIDEO_SCALE_H(video_dims));
-   glBindTexture(GL_TEXTURE_2D, texture ? (GLuint)texture : gl->white_texture);
+   if (mesh->music) glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, texture ? gl2_media_resolve(gl, (GLuint)texture) : gl->white_texture);
    /* Meshes are drawn blended, as every driver draws them */
    blend = glIsEnabled(GL_BLEND);
    glEnable(GL_BLEND);
    gl2_blend_alpha(gl);
 
-   drawn = gl_glsl_draw_mesh(gl->shader_data,
-         gl->meshes[slot].vbo, gl->meshes[slot].ibo,
-         mesh->indices ? mesh->index_count : mesh->vertex_count,
+   if (mesh->music)
+      drawn = gl_glsl_draw_music_mesh(gl->shader_data, vbo, mesh->vertex_count, out.data, tint, mesh->music);
+   else drawn = gl_glsl_draw_mesh(gl->shader_data,
+         vbo, ibo,
+         mesh->id && mesh->indices ? mesh->index_count : mesh->vertex_count,
          mesh->topology == GFX_MESH_TRIANGLE_STRIP, out.data, tint);
+
+#ifdef GL2_HW_RING_SYNC
+   if (stream_slot >= 0 && drawn)
+   {
+      gl->mesh_stream[stream_slot].busy = true;
+      gl->mesh_stream[stream_slot].fence = (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+   }
+#endif
 
    if (!blend)
       glDisable(GL_BLEND);
    return drawn;
 }
+static bool gfx_display_gl2_mesh_draw(void *data, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const float *mvp,
+      uintptr_t texture, const float *tint)
+{
+   if (!mesh) return false;
+   return gfx_display_gl2_mesh_draw_static(data, video_dims, mesh, mvp, texture, tint);
+}
+
 #endif
 
 static void gfx_display_gl2_scissor_begin(void *data, unsigned video_dims,
@@ -1125,7 +1439,23 @@ static void gl2_raster_font_free(void *data,
       font->tex = 0;
    }
 
+   free(font->scratch);
    free(font);
+}
+
+/* Grows the font's upload scratch to @size bytes; false, with it as
+ * it was, when that cannot be had */
+static bool gl2_raster_font_scratch(gl2_raster_t *font, size_t size)
+{
+   uint8_t *buf;
+   if (size <= font->scratch_size)
+      return true;
+   if (!(buf = (uint8_t*)malloc(size)))
+      return false;
+   free(font->scratch);
+   font->scratch      = buf;
+   font->scratch_size = size;
+   return true;
 }
 
 /* Converts atlas texels to LUMINANCE_ALPHA, opaque white with the
@@ -1136,7 +1466,7 @@ static void gl2_raster_font_free(void *data,
  * eight bytes and reads the same under any GL_UNPACK_ALIGNMENT, and is
  * packed tightly, which OpenGL ES 2 needs for want of
  * GL_UNPACK_ROW_LENGTH. */
-static void gl2_raster_font_upload_atlas(gl2_raster_t *font,
+static bool gl2_raster_font_upload_atlas(gl2_raster_t *font,
       unsigned xy0, unsigned xy1, bool respecify)
 {
    unsigned x, y, x0, y0, x1, y1, xe;
@@ -1162,15 +1492,22 @@ static void gl2_raster_font_upload_atlas(gl2_raster_t *font,
       x1 = VIDEO_SCALE_W(xy1);
       y1 = VIDEO_SCALE_H(xy1);
       if (x1 <= x0 || y1 <= y0 || x1 > aw || y1 > ah)
-         return;
+         return true;
       x0 &= ~3u;
       x1  = (x1 + 3) & ~3u;
+      /* Within the texture: an atlas it has not yet followed is larger
+       * than it */
       if (x1 > tex_w)
          x1 = tex_w;
+      if (y1 > tex_h)
+         y1 = tex_h;
+      if (x1 <= x0 || y1 <= y0)
+         return true;
    }
 
-   if (!(tmp = (uint8_t*)malloc((size_t)(x1 - x0) * (y1 - y0) * 2)))
-      return;
+   if (!gl2_raster_font_scratch(font, (size_t)(x1 - x0) * (y1 - y0) * 2))
+      return false;
+   tmp = font->scratch;
 
    dst = tmp;
    for (y = y0; y < y1; y++)
@@ -1189,6 +1526,10 @@ static void gl2_raster_font_upload_atlas(gl2_raster_t *font,
       dst += (size_t)(x1 - xe) * 2;
    }
 
+   /* Tightly packed: no row length left from another upload */
+   if (font->gl && (font->gl->flags & GL2_FLAG_HAVE_UNPACK_ROW_LENGTH))
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
    if (respecify)
       glTexImage2D(GL_TEXTURE_2D, 0, gl_internal,
             tex_w, tex_h,
@@ -1198,7 +1539,7 @@ static void gl2_raster_font_upload_atlas(gl2_raster_t *font,
             (GLsizei)(x1 - x0), (GLsizei)(y1 - y0),
             gl_format, GL_UNSIGNED_BYTE, tmp);
 
-   free(tmp);
+   return true;
 }
 
 static void *gl2_raster_font_init(void *data,
@@ -1275,23 +1616,31 @@ static void gl2_raster_font_draw_vertices(gl2_t *gl,
    }
    else if (font->atlas->dirty)
    {
+      /* Kept dirty, all of it, while a region cannot be sent */
+      bool sent = true;
       unsigned r, xy0, xy1;
       for (r = 0; r < font_atlas_dirty_rects(font->atlas); r++)
       {
          font_atlas_dirty_rect(font->atlas, r, &xy0, &xy1);
-         gl2_raster_font_upload_atlas(font, xy0, xy1, false);
+         if (!gl2_raster_font_upload_atlas(font, xy0, xy1, false))
+            sent = false;
       }
-      font->atlas->dirty   = false;
+      font->atlas->dirty   = !sent;
    }
 
    if (gl->shader)
    {
+      if (font->block && font->block->xmb_plastic)
+         gl->shader->use(gl, gl->shader_data,
+               VIDEO_SHADER_XMB_FONT_PLASTIC, true);
       gl->shader->set_coords(gl->shader_data, coords);
       gl->shader->set_mvp(gl->shader_data,
             &gl->mvp_no_rot);
    }
 
    glDrawArrays(GL_TRIANGLES, 0, coords->vertices);
+   if (gl->shader && font->block && font->block->xmb_plastic)
+      gl->shader->use(gl, gl->shader_data, VIDEO_SHADER_STOCK_BLEND, true);
 }
 
 #define GL2_RASTER_FONT_FLUSH() \
@@ -1312,8 +1661,8 @@ static void gl2_raster_font_draw_vertices(gl2_t *gl,
 
 static void gl2_raster_font_render_message(gl2_t *gl,
       gl2_raster_t *font, const char *msg, size_t msg_len,
-      GLfloat scale, const GLfloat color[4], GLfloat pos_x,
-      GLfloat pos_y, unsigned text_align)
+      GLfloat scale, GLfloat x_scale, const GLfloat color[4],
+      GLfloat pos_x, GLfloat pos_y, unsigned text_align)
 {
    struct video_coords coords;
    GLfloat color_block[4 * 6];
@@ -1329,7 +1678,8 @@ static void gl2_raster_font_render_message(gl2_t *gl,
    GLfloat *font_color                    = font->font_color;
    float inv_tex_size_x                   = 1.0f / VIDEO_SCALE_W(font->tex_dims);
    float inv_tex_size_y                   = 1.0f / VIDEO_SCALE_H(font->tex_dims);
-   float inv_win_width                    = 1.0f / VIDEO_SCALE_W(gl->vp.dims);
+   float win_width                        = VIDEO_SCALE_W(gl->vp.dims) / x_scale;
+   float inv_win_width                    = 1.0f / win_width;
    float inv_win_height                   = 1.0f / VIDEO_SCALE_H(gl->vp.dims);
    const struct font_glyph* (*get_glyph)(void*, uint32_t)
                                           = font->font_driver->get_glyph;
@@ -1354,7 +1704,7 @@ static void gl2_raster_font_render_message(gl2_t *gl,
    do \
    { \
       (void)(count); \
-      x = roundf(pos_x * VIDEO_SCALE_W(gl->vp.dims)); \
+      x = roundf(pos_x * win_width); \
       y = roundf((pos_y - (float)(line) * line_height) \
             * VIDEO_SCALE_H(gl->vp.dims)); \
       if (text_align == TEXT_ALIGN_RIGHT) \
@@ -1414,6 +1764,25 @@ static void gl2_raster_font_setup_viewport(
             gl->shader_data, VIDEO_SHADER_STOCK_BLEND, true);
 }
 
+/* Asked for before anything is laid out: the atlas may have grown,
+ * and the texture coordinates are taken from the texture's size. The
+ * texture takes the new size only with the scratch to fill it in hand,
+ * sent by the next draw's respecify. */
+static void gl2_raster_font_follow_atlas(gl2_raster_t *font)
+{
+   unsigned tex_dims;
+   font->atlas = font->font_driver->get_atlas(font->font_data);
+   tex_dims    = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
+         next_pow2(font->atlas->height));
+   if (     tex_dims != font->tex_dims
+         && gl2_raster_font_scratch(font, (size_t)VIDEO_SCALE_W(tex_dims)
+            * VIDEO_SCALE_H(tex_dims) * 2))
+   {
+      font->tex_dims  = tex_dims;
+      font->respecify = true;
+   }
+}
+
 static void gl2_raster_font_render_msg(
       void *userdata,
       void *data,
@@ -1434,18 +1803,7 @@ static void gl2_raster_font_render_msg(
    if (!font || !msg || !*msg || !gl)
       return;
 
-   /* Asked for before anything is laid out: it may have grown, and the
-    * texture coordinates are taken from the texture's size */
-   font->atlas = font->font_driver->get_atlas(font->font_data);
-   {
-      unsigned tex_dims = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
-            next_pow2(font->atlas->height));
-      if (tex_dims != font->tex_dims)
-      {
-         font->tex_dims  = tex_dims;
-         font->respecify = true;
-      }
-   }
+   gl2_raster_font_follow_atlas(font);
 
    font_driver_resolve_params(params, &rp);
    x           = rp.x;
@@ -1495,14 +1853,14 @@ static void gl2_raster_font_render_msg(
          color_dark[3] = color[3] * drop_alpha;
 
          gl2_raster_font_render_message(gl, font, msg, msg_len, scale,
-               color_dark,
-               x + scale * drop_x / VIDEO_SCALE_W(gl->vp.dims),
+               rp.x_scale, color_dark,
+               x + scale * drop_x * rp.x_scale / VIDEO_SCALE_W(gl->vp.dims),
                y + scale * drop_y / VIDEO_SCALE_H(gl->vp.dims),
                text_align);
       }
 
       gl2_raster_font_render_message(gl, font, msg, msg_len, scale,
-            color, x, y, text_align);
+            rp.x_scale, color, x, y, text_align);
    }
 
    if (!font->block)
@@ -1691,8 +2049,15 @@ static void gl2_load_texture_image(GLenum target,
    }
 }
 
+static void gl2_create_fbo_texture(gl2_t *gl,
+      gl2_renderchain_data_t *chain,
+      unsigned i, GLuint texture,
+      bool video_smooth, bool force_srgb_disable);
+
 static bool gl2_recreate_fbo(
-      struct video_fbo_rect *fbo_rect,
+      gl2_t *gl,
+      gl2_renderchain_data_t *chain,
+      unsigned i,
       GLuint fbo,
       GLuint* texture
       )
@@ -1700,13 +2065,9 @@ static bool gl2_recreate_fbo(
    gl2_bind_fb(fbo);
    glDeleteTextures(1, texture);
    glGenTextures(1, texture);
-   glBindTexture(GL_TEXTURE_2D, *texture);
-   gl2_load_texture_image(GL_TEXTURE_2D,
-         0, RARCH_GL_INTERNAL_FORMAT32,
-         VIDEO_SCALE_W(fbo_rect->dims),
-         VIDEO_SCALE_H(fbo_rect->dims),
-         0, RARCH_GL_TEXTURE_TYPE32,
-         RARCH_GL_FORMAT32, NULL);
+   gl2_create_fbo_texture(gl, chain, i, *texture,
+         (gl->flags & GL2_FLAG_FBO_SMOOTH) != 0,
+         (gl->flags & GL2_FLAG_FBO_SRGB_DISABLE) != 0);
 
    gl2_fb_texture_2d(RARCH_GL_FRAMEBUFFER,
          RARCH_GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
@@ -1980,7 +2341,7 @@ static void gl2_renderchain_deinit_fbo(gl2_t *gl,
 static void gl2_bind_core_context(gl2_t *gl, bool enable)
 {
    if (     (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
-         && !(gl->flags & GL2_FLAG_HW_RING))
+         && !retro_atomic_load_acquire_int(&gl->hw_ring))
       gl->ctx_driver->bind_hw_render(gl->ctx_data, enable);
 }
 
@@ -2244,6 +2605,10 @@ static void gl2_renderchain_recompute_pass_sizes(
    bool size_modified      = false;
    GLint max_size          = 0;
    unsigned last_max_dims  = gl->tex_dims;
+   /* The frame as the core made it: last_dims moves on with each pass,
+    * and an "original" pass is sized from this one instead */
+   unsigned orig_dims      = last_dims;
+   unsigned orig_max_dims  = last_max_dims;
 
    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
 
@@ -2266,7 +2631,7 @@ static void gl2_renderchain_recompute_pass_sizes(
       switch (fbo_scale->type_x)
       {
          case RARCH_SCALE_INPUT:
-            img_w     = fbo_scale->scale_x * VIDEO_SCALE_W(last_dims);
+            img_w     = VIDEO_SCALE_W(last_dims) * fbo_scale->scale_x;
             max_img_w = VIDEO_SCALE_W(last_max_dims) * fbo_scale->scale_x;
             break;
 
@@ -2279,6 +2644,11 @@ static void gl2_renderchain_recompute_pass_sizes(
                img_w  = max_img_w = fbo_scale->scale_x * VIDEO_SCALE_H(vp_dims);
             else
                img_w  = max_img_w = fbo_scale->scale_x * VIDEO_SCALE_W(vp_dims);
+            break;
+
+         case RARCH_SCALE_ORIGINAL:
+            img_w     = VIDEO_SCALE_W(orig_dims) * fbo_scale->scale_x;
+            max_img_w = VIDEO_SCALE_W(orig_max_dims) * fbo_scale->scale_x;
             break;
       }
 
@@ -2298,6 +2668,11 @@ static void gl2_renderchain_recompute_pass_sizes(
                img_h  = max_img_h = fbo_scale->scale_y * VIDEO_SCALE_W(vp_dims);
             else
                img_h  = max_img_h = fbo_scale->scale_y * VIDEO_SCALE_H(vp_dims);
+            break;
+
+         case RARCH_SCALE_ORIGINAL:
+            img_h     = VIDEO_SCALE_H(orig_dims) * fbo_scale->scale_y;
+            max_img_h = VIDEO_SCALE_H(orig_max_dims) * fbo_scale->scale_y;
             break;
       }
 
@@ -2333,6 +2708,60 @@ static void gl2_renderchain_recompute_pass_sizes(
 
       last_dims              = fbo_rect->img_dims;
       last_max_dims          = fbo_rect->max_img_dims;
+   }
+}
+
+/* Each pass's target remade larger where its pass, as
+ * gl2_renderchain_recompute_pass_sizes() last sized them, draws past
+ * it. Never smaller, so outputs of different sizes take turns without
+ * remaking anything. */
+static void gl2_renderchain_grow_fbos(gl2_t *gl,
+      gl2_renderchain_data_t *chain)
+{
+   size_t i;
+   for (i = 0; i < (size_t)chain->fbo_pass; i++)
+   {
+      struct video_fbo_rect *fbo_rect = &gl->fbo_rect[i];
+      if (fbo_rect)
+      {
+         unsigned img_width   = VIDEO_SCALE_W(fbo_rect->max_img_dims);
+         unsigned img_height  = VIDEO_SCALE_H(fbo_rect->max_img_dims);
+
+         if (     (img_width  > VIDEO_SCALE_W(fbo_rect->dims))
+               || (img_height > VIDEO_SCALE_H(fbo_rect->dims)))
+         {
+            /* Check proactively since we might suddenly
+             * get sizes of tex_w width or tex_h height. */
+            unsigned max                    = img_width > img_height ? img_width : img_height;
+            unsigned pow2_size              = next_pow2(max);
+            bool update_feedback            = (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE)
+               && (unsigned)i == gl->fbo_feedback_pass;
+
+            fbo_rect->dims                  = VIDEO_SCALE_PACK(
+                  pow2_size, pow2_size);
+
+            gl2_recreate_fbo(gl, chain, (unsigned)i,
+                  chain->fbo[i], &chain->fbo_texture[i]);
+
+            /* Update feedback texture in-place so we avoid having to
+             * juggle two different fbo_rect structs since they get updated here. */
+            if (update_feedback)
+            {
+               if (gl2_recreate_fbo(gl, chain, (unsigned)i,
+                        gl->fbo_feedback, &gl->fbo_feedback_texture))
+               {
+                  /* Make sure the feedback textures are cleared
+                   * so we don't feedback noise. */
+                  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                  glClear(GL_COLOR_BUFFER_BIT);
+               }
+            }
+
+            RARCH_LOG("[GL] Recreating FBO texture #%d: %ux%u.\n",
+                  i, VIDEO_SCALE_W(fbo_rect->dims),
+                  VIDEO_SCALE_H(fbo_rect->dims));
+         }
+      }
    }
 }
 
@@ -2824,6 +3253,18 @@ error:
    glDisable(GL_DITHER)
 #endif
 
+#ifdef GL2_KMS_FRAMES
+/* The frame textures go: their buffers with them */
+static void gl2_kms_frames_drop(gl2_t *gl)
+{
+   if (!gl->kms_frames)
+      return;
+   /* The cached frame may name one of them */
+   video_driver_cached_frame_retire();
+   egl_gbm_frames_free(&gl->kms_frames);
+}
+#endif
+
 static void gl2_renderchain_copy_frame(
       gl2_t *gl,
       gl2_renderchain_data_t *chain,
@@ -2831,6 +3272,19 @@ static void gl2_renderchain_copy_frame(
       const void *frame,
       unsigned width, unsigned height, unsigned pitch)
 {
+#ifdef GL2_KMS_FRAMES
+   if (gl->kms_frames)
+   {
+      /* Lent and written: the texture takes the buffer, nothing moves */
+      if (egl_gbm_frames_attach(gl->kms_frames, frame, gl->tex_index))
+         return;
+      /* Any other frame goes up into storage of the texture's own */
+      if (egl_gbm_frames_detach(gl->kms_frames, gl->tex_index))
+         gl2_load_texture_image(GL_TEXTURE_2D, 0, gl->internal_fmt,
+               VIDEO_SCALE_W(gl->tex_dims), VIDEO_SCALE_H(gl->tex_dims), 0,
+               gl->texture_type, gl->texture_fmt, gl->empty_buf);
+   }
+#endif
 #if defined(HAVE_PSGL)
    {
       int h;
@@ -2876,8 +3330,10 @@ static void gl2_renderchain_copy_frame(
       glPixelStorei(GL_UNPACK_ALIGNMENT,
             gl2_get_alignment(width * gl->base_size));
 
-      /* Fallback for GLES devices without GL_BGRA_EXT. */
-      if (gl->base_size == 4 && use_rgba)
+      /* Fallback for GLES devices without GL_BGRA_EXT, where the
+       * texture cannot swizzle */
+      if (     gl->base_size == 4 && use_rgba
+            && !(chain->flags & GL2_CHAIN_FLAG_FRAME_SWIZZLE))
       {
          video_frame_convert_argb8888_to_abgr8888(
                &gl->scaler,
@@ -3419,7 +3875,7 @@ static void gl2_render_overlay(gl2_t *gl)
 
    for (i = 0; i < gl->overlays; i++)
    {
-      glBindTexture(GL_TEXTURE_2D, gl->overlay_tex[i]);
+      glBindTexture(GL_TEXTURE_2D, gl2_media_resolve(gl, gl->overlay_tex[i]));
       glDrawArrays(GL_TRIANGLE_STRIP, 4 * i, 4);
    }
 
@@ -3527,7 +3983,6 @@ static const shader_backend_t *gl_shader_driver_set_backend(
 static bool gl_shader_driver_init(video_shader_ctx_init_t *init)
 {
    void            *tmp = NULL;
-   settings_t *settings = config_get_ptr();
 
    if (!init->shader || !init->shader->init)
    {
@@ -3541,13 +3996,6 @@ static bool gl_shader_driver_init(video_shader_ctx_init_t *init)
 
    if (!tmp)
       return false;
-
-   if (string_is_equal(settings->arrays.menu_driver, "xmb")
-         && init->shader->init_menu_shaders)
-   {
-      RARCH_LOG("[GL] Setting up menu pipeline shaders for XMB...\n");
-      init->shader->init_menu_shaders(tmp);
-   }
 
    init->shader_data = tmp;
 
@@ -3582,9 +4030,11 @@ static bool gl2_shader_init(gl2_t *gl, const gfx_ctx_driver_t *ctx_driver,
    }
 
 #ifdef HAVE_GLSL
-   if (type == RARCH_SHADER_GLSL)
-      gl_glsl_set_context_type(gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE,
-            hwr->version_major, hwr->version_minor);
+   /* Whatever the backend: the menu effects are made from GLSL in this
+    * dialect, under a Cg chain too */
+   gl_glsl_set_context_type(gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE,
+         hwr->version_major, hwr->version_minor);
+   gl_glsl_set_viewer_hdr(gl->scrgb.active);
 #endif
 
    init_data.gl.core_context_enabled = (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE) ? true : false;
@@ -3635,7 +4085,8 @@ static bool gl2_core_context_is_mains(gl2_t *gl)
     * path. The live-settings consultation this replaces read
     * settings->arrays.video_driver every frame from the video
     * thread with the main thread running free. */
-   return (gl->flags & (GL2_FLAG_HW_RING | GL2_FLAG_HW_RING_EXPECTED)) != 0;
+   return retro_atomic_load_acquire_int(&gl->hw_ring)
+      || (gl->flags & GL2_FLAG_HW_RING_EXPECTED);
 }
 
 
@@ -3645,14 +4096,41 @@ static bool gl2_core_context_is_mains(gl2_t *gl)
  * context driver created it shared with this thread's at init, with
  * the HW-render FBOs already made inside it. From here on the frame
  * never takes it back. */
+/* True on a context that cannot share: the ring then hands this
+ * driver's one context between the threads (video_thread_hw.c), and
+ * this driver neither makes a shared context nor binds one. Read from
+ * the context driver, whose answer is fixed once it is up. */
+static bool gl2_ctx_no_shared_context(gl2_t *gl)
+{
+   return gl->ctx_driver && gl->ctx_driver->get_flags
+      && BIT32_GET(gl->ctx_driver->get_flags(gl->ctx_data),
+            GFX_CTX_FLAGS_NO_SHARED_CONTEXT);
+}
+
 static bool gl2_hw_ring_context_new(void *data, void **ctx)
 {
    gl2_t *gl = (gl2_t*)data;
-   if (!gl || !ctx || !(gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
-         || !gl->ctx_driver || !gl->ctx_driver->bind_hw_render)
+   if (!gl || !ctx || !gl->ctx_driver || !gl->ctx_driver->bind_hw_render)
       return false;
-   gl->ctx_driver->bind_hw_render(gl->ctx_data, true);
-   gl->flags |= GL2_FLAG_HW_RING;
+   /* Asked now, with the context up: a driver that could not make the
+    * shared context says so only once it has tried. One context for
+    * both threads: the ring binds it on whichever thread holds its
+    * token, so nothing is bound here. */
+   if (     (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
+         && gl2_ctx_no_shared_context(gl))
+   {
+      gl->flags &= ~GL2_FLAG_SHARED_CONTEXT_USE;
+      RARCH_LOG("[GL] No shared context on \"%s\": the core shares this driver's.\n",
+            gl->ctx_driver->ident);
+   }
+   if (!(gl->flags & GL2_FLAG_SHARED_CONTEXT_USE))
+   {
+      if (!gl2_ctx_no_shared_context(gl))
+         return false;
+   }
+   else
+      gl->ctx_driver->bind_hw_render(gl->ctx_data, true);
+   retro_atomic_store_release_int(&gl->hw_ring, 1);
    *ctx = gl;
    return true;
 }
@@ -3669,7 +4147,7 @@ static void gl2_hw_ring_context_free(void *data, void *ctx)
    (void)ctx;
    if (!gl)
       return;
-   gl->flags &= ~GL2_FLAG_HW_RING;
+   retro_atomic_store_release_int(&gl->hw_ring, 0);
    if (gl->ctx_driver && gl->ctx_driver->release_current)
       gl->ctx_driver->release_current(gl->ctx_data);
 }
@@ -3695,7 +4173,8 @@ static bool gl2_hw_ring_capture(void *data, unsigned slot,
    if (!gl || slot >= 3)
       return false;
 #ifdef GL2_HW_RING_SYNC
-   if (gl->flags & GL2_FLAG_HAVE_SYNC)
+   /* The core's thread: flags is the video thread's word. */
+   if (gl->hw_ring_have_sync)
    {
       /* A sync the video thread never took belongs to a frame it
        * dropped; deleting it does not disturb a wait already placed. */
@@ -4023,6 +4502,17 @@ static void gl2_init_textures(gl2_t *gl)
             gl, (gl2_renderchain_data_t*)gl->renderchain_data,
             i, internal_fmt,
             texture_fmt, texture_type);
+#if defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+      /* BGRX bytes stored as RGBA: R and B put back as sampled */
+      if (     gl->base_size == sizeof(uint32_t)
+            && gl->renderchain_data
+            && (((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+               & GL2_CHAIN_FLAG_FRAME_SWIZZLE))
+      {
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+      }
+#endif
    }
 
    glBindTexture(GL_TEXTURE_2D, gl->texture[gl->tex_index]);
@@ -4048,6 +4538,10 @@ static void gl2_set_texture_frame(void *data,
    enum texture_filter_type menu_filter;
    unsigned base_size              = rgb32 ? sizeof(uint32_t) : sizeof(uint16_t);
    gl2_t *gl                       = (gl2_t*)data;
+#ifdef HAVE_GL_FRAME_MEM
+   int fm_slot                     = -1;
+   size_t offset                   = 0;
+#endif
    if (!gl)
       return;
 
@@ -4063,11 +4557,22 @@ static void gl2_set_texture_frame(void *data,
    if (!gl->menu_texture)
       glGenTextures(1, &gl->menu_texture);
 
+#ifdef HAVE_GL_FRAME_MEM
+   fm_slot = gl_frame_mem_bind(gl->frame_mem, frame,
+         (size_t)VIDEO_SCALE_W(dims) * VIDEO_SCALE_H(dims) * base_size,
+         &offset);
+   if (fm_slot >= 0)
+      frame = (const void*)offset;
+#endif
    gl_load_texture_data(gl->menu_texture,
          RARCH_WRAP_EDGE, menu_filter,
          gl2_get_alignment(VIDEO_SCALE_W(dims) * base_size),
          VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), frame,
          base_size, false);
+#ifdef HAVE_GL_FRAME_MEM
+   if (fm_slot >= 0)
+      gl_frame_mem_unbind(gl->frame_mem, fm_slot);
+#endif
 
    gl->menu_texture_alpha = alpha;
    glBindTexture(GL_TEXTURE_2D, gl->texture[gl->tex_index]);
@@ -5039,8 +5544,8 @@ typedef struct gl2_desktop_xr
    video_xr_quad_set_t set;
    /* Where each slot's layers lie in the window, from its top left. */
    video_views_rect_t rects[VIDEO_XR_MAX_SLOTS][2];
-   /* The slots the headset has an image for. */
-   bool published[VIDEO_XR_MAX_SLOTS];
+   /* The size of each slot's image the headset has, 0 for none. */
+   unsigned published[VIDEO_XR_MAX_SLOTS];
    GLuint fbo;
    /* The core's last frame size: a repeat brings none. */
    unsigned frame_dims;
@@ -5114,6 +5619,7 @@ static void gl2_desktop_xr_plan(gl2_t *gl,
       const video_frame_info_t *video_info, const video_viewport_t *vp,
       bool map, bool eyes)
 {
+   unsigned s;
    video_xr_params_t p;
    gl2_desktop_xr_t *xr = gl->desktop_xr;
    bool menu            = false;
@@ -5127,6 +5633,10 @@ static void gl2_desktop_xr_plan(gl2_t *gl,
       p.map           = map ? &video_info->views : NULL;
       p.frame_dims    = gl->video_dims;
       video_xr_pose_identity(&p.anchor);
+      /* A window shown whole despite a map is not screen 1. */
+      p.screens       = (map || !video_info->views.num_views)
+         ? video_info->headset_screens : NULL;
+      p.edit_seq      = video_info->headset_edit_seq;
       p.distance      = video_info->headset_distance;
       p.width         = video_info->headset_width;
       p.px_per_rad    = gl_openxr_pixels_per_radian(xr->host);
@@ -5140,6 +5650,9 @@ static void gl2_desktop_xr_plan(gl2_t *gl,
    video_xr_place_window(&p, menu,
          map && gl2_desktop_xr_tracked(video_info), vp, xr->frame_dims,
          &xr->set, xr->rects);
+   for (s = 0; s < VIDEO_XR_MAX_SLOTS; s++)
+      xr->set.slots[s].dims = video_xr_keep_dims(xr->set.slots[s].dims,
+            xr->published[s], video_info->headset_editing);
 }
 
 /* The plan's rectangles out of the window's back buffer, which is
@@ -5166,7 +5679,7 @@ static void gl2_desktop_xr_draw(gl2_t *gl, bool eyes)
             else
                gl_openxr_slot_forget(xr->host, s);
          }
-         xr->published[s] = false;
+         xr->published[s] = 0;
          continue;
       }
       if (     gl_openxr_slot_refused(xr->host, s) == plan->dims
@@ -5190,7 +5703,7 @@ static void gl2_desktop_xr_draw(gl2_t *gl, bool eyes)
                GL_COLOR_BUFFER_BIT, GL_LINEAR);
       }
       gl_openxr_slot_publish(xr->host, s, &xr->set, NULL);
-      xr->published[s] = true;
+      xr->published[s] = plan->dims;
    }
 }
 
@@ -5216,7 +5729,7 @@ static bool gl2_desktop_xr_ready(gl2_t *gl)
    {
       if (xr->published[s])
          gl_openxr_slot_forget(xr->host, s);
-      xr->published[s] = false;
+      xr->published[s] = 0;
    }
    if (xr->proj_shown)
       gl_openxr_slot_forget(xr->host, OPENXR_PROJECTION_SLOT);
@@ -5405,6 +5918,9 @@ static void gl2_frame_textures_remake(gl2_t *gl)
    if (gl->flags & GL2_FLAG_FBO_INITED)
       gl2_renderchain_deinit_fbo(gl,
             (gl2_renderchain_data_t*)gl->renderchain_data);
+#ifdef GL2_KMS_FRAMES
+   gl2_kms_frames_drop(gl);
+#endif
    glDeleteTextures(gl->textures, gl->texture);
    gl->tex_index = 0;
    gl2_init_textures(gl);
@@ -5645,6 +6161,7 @@ static void gl2_views_free_copies(gl2_t *gl)
          gl->views.tex[i][k]         = 0;
          gl->views.tex_dims[i][k]    = 0;
          gl->views.tex_written[i][k] = false;
+         gl->views.tex_params[i][k]  = 0;
       }
       gl2_views_target_retire(gl, &gl->views.feedback[i]);
       gl->views.feedback_dims[i] = 0;
@@ -5868,8 +6385,10 @@ static GLuint gl2_views_slot(gl2_t *gl, unsigned i,
       bool written)
 {
    GLuint *tex;
-   unsigned dims = VIDEO_SCALE_PACK(v->width, v->height);
-   unsigned k    = gl->views.head[i] % depth;
+   unsigned dims   = VIDEO_SCALE_PACK(v->width, v->height);
+   unsigned k      = gl->views.head[i] % depth;
+   unsigned params = (unsigned)gl->tex_min_filter
+      | ((unsigned)gl->wrap_mode << 16);
 
    if (fresh && depth > 1)
       k = (k + 1) % depth;
@@ -5893,13 +6412,19 @@ static GLuint gl2_views_slot(gl2_t *gl, unsigned i,
                GL_RGBA, GL_UNSIGNED_BYTE, NULL);
       gl->views.tex_dims[i][k]    = dims;
       gl->views.tex_written[i][k] = written;
+      gl->views.tex_params[i][k]  = 0;
    }
-   /* As the frame's textures are, for the preset's first pass */
    glBindTexture(GL_TEXTURE_2D, *tex);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl->tex_min_filter);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl->tex_mag_filter);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl->wrap_mode);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl->wrap_mode);
+   /* As the frame's textures are, for the preset's first pass: set when
+    * made or when the preset's filter or wrap moves, as theirs are */
+   if (gl->views.tex_params[i][k] != params)
+   {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl->tex_min_filter);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl->tex_mag_filter);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl->wrap_mode);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl->wrap_mode);
+      gl->views.tex_params[i][k] = params;
+   }
    return *tex;
 }
 
@@ -5930,6 +6455,7 @@ static void gl2_views_write(gl2_t *gl, unsigned i,
       const void *frame, unsigned pitch, bool use_rgba)
 {
    gl2_views_slot(gl, i, v, depth, true, true);
+   gl->views.written |= 1u << i;
    gl2_renderchain_copy_frame(gl,
          (gl2_renderchain_data_t*)gl->renderchain_data, use_rgba,
          (const uint8_t*)frame + (size_t)v->y * pitch
@@ -5957,7 +6483,6 @@ static bool gl2_views_copy(gl2_t *gl, unsigned i,
    float top, bottom;
    bool ok;
    float tw   = gl->tex_info.tex_size[0];
-   float th   = gl->tex_info.tex_size[1];
    float s0   = (float)v->x / tw;
    float s1   = (float)(v->x + v->width) / tw;
    GLuint tex = gl2_views_slot(gl, i, v, depth, fresh, false);
@@ -6172,7 +6697,8 @@ static void gl2_views_preset_view(gl2_t *gl,
    unsigned dims                    = VIDEO_SCALE_PACK(v->width, v->height);
    int p;
 
-   gl->tex_info.tex           = gl->views.tex[i][gl->views.head[i]];
+   gl->tex_info.tex           = gl->views.in_place_tex
+      ? gl->views.in_place_tex : gl->views.tex[i][gl->views.head[i]];
    gl->tex_info.input_size[0] = v->width;
    gl->tex_info.input_size[1] = v->height;
    gl->tex_info.tex_size[0]   = v->width;
@@ -6329,20 +6855,45 @@ static bool gl2_views_setup(gl2_t *gl, const video_frame_info_t *video_info,
    return views;
 }
 
-/* Draws the frame's views into the back buffer, sized dims, or with
- * blend into the canvas, whose halves one pass then blends into the
- * back buffer: with direct straight from the frame, else each through
- * the preset, one view after another, from its view of software frame
- * @sw written straight in or else a copy of it. */
+/* Draws the frame's views as @layout places them into the back
+ * buffer, sized @dims, or with blend into @canvas, whose halves one
+ * pass then blends into the back buffer: with direct straight from the
+ * frame, else each through the preset, one view after another, from
+ * its view of software frame @sw written straight in or else a copy of
+ * it. */
+/* Whether a preset reads a hardware frame's views where they lie,
+ * through its first pass rewritten for it, not from copies: GLSL, no
+ * earlier frames read (@depth 1), no mipmapped input */
+static bool gl2_views_in_place(gl2_t *gl, unsigned depth, const void *sw)
+{
+#ifdef HAVE_GLSL
+   bool ok = !sw && depth == 1
+      && (gl->flags & GL2_FLAG_HW_RENDER_FBO_INIT)
+      && !(gl->flags & GL2_FLAG_TEXTURE_MIPMAP)
+      && gl->shader == &gl_glsl_backend && gl->tex_info.tex
+      && gl_glsl_in_place(gl->shader_data, gl->tex_min_filter,
+            gl->wrap_mode);
+   if (ok && !gl->views.in_place_seen)
+   {
+      gl->views.in_place_seen = true;
+      RARCH_LOG("[GL] Views' presets read the hardware frame where it "
+            "lies.\n");
+   }
+   return ok;
+#else
+   return false;
+#endif
+}
+
 static void gl2_views_render(gl2_t *gl,
-      const video_frame_info_t *video_info, void *const *chains,
+      const video_frame_info_t *video_info,
+      const video_views_layout_t *layout, unsigned dims,
+      const struct gl2_views_fbo *canvas, void *const *chains,
       const video_views_rect_t *rects, bool blend, bool direct,
       bool fresh, const void *sw, unsigned pitch, bool use_rgba,
       unsigned frame_count)
 {
    struct gl2_views_draw d;
-   const video_views_layout_t *layout = &video_info->views_layout;
-   unsigned dims                      = video_info->dims;
    unsigned target_dims               = blend ? layout->canvas_dims : dims;
 
    /* The window's viewport and projection, which the preset's first
@@ -6352,12 +6903,12 @@ static void gl2_views_render(gl2_t *gl,
       gl2_set_viewport(gl, gl->video_dims, false, true);
 
    d.video_info    = video_info;
-   d.target        = blend ? gl->views.canvas.fbo : 0;
+   d.target        = blend ? canvas->fbo : 0;
    d.target_height = VIDEO_SCALE_H(target_dims);
    d.frame_count   = frame_count;
 
    if (blend)
-      gl2_bind_fb(gl->views.canvas.fbo);
+      gl2_bind_fb(canvas->fbo);
    else
       gl2_renderchain_bind_backbuffer();
    glDisable(GL_BLEND);
@@ -6382,6 +6933,8 @@ static void gl2_views_render(gl2_t *gl,
       unsigned depth = gl->shader->get_prev_textures(gl->shader_data) + 1;
       bool feedback  = (gl->flags & GL2_FLAG_FBO_INITED)
          && (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE);
+      bool in_place  = gl2_views_in_place(gl, depth, sw);
+      (void)in_place;
       for (i = 0; i < video_info->views.num_views; i++)
       {
          if (!chains[i])
@@ -6389,6 +6942,27 @@ static void gl2_views_render(gl2_t *gl,
          if (sw)
             gl2_views_write(gl, i, &video_info->views.views[i], depth,
                   sw, pitch, use_rgba);
+         /* Written for this window by the main window's draw */
+         else if (gl->views.written & (1u << i))
+         {
+            if (!gl2_views_kept(gl, i, &video_info->views.views[i], depth))
+               continue;
+         }
+#ifdef HAVE_GLSL
+         /* Read where it lies in the hardware frame: no copy */
+         else if (in_place)
+         {
+            const struct retro_video_view *v = &video_info->views.views[i];
+            gl->views.in_place_tex = frame.tex;
+            gl_glsl_in_place_begin(gl->shader_data,
+                  gl->vertex_ptr == vertexes,
+                  VIDEO_POS_PACK(v->x, v->y),
+                  VIDEO_SCALE_PACK(v->width, v->height),
+                  (unsigned)frame.input_size[1],
+                  VIDEO_SCALE_PACK((unsigned)frame.tex_size[0],
+                     (unsigned)frame.tex_size[1]));
+         }
+#endif
          else if (     !(!fresh && gl2_views_kept(gl, i,
                         &video_info->views.views[i], depth))
                && !gl2_views_copy(gl, i, &video_info->views.views[i],
@@ -6400,12 +6974,31 @@ static void gl2_views_render(gl2_t *gl,
             one[j] = (j == i) ? chains[i] : NULL;
          gl2_vv_draw_placements(gl, &d, layout, one,
                blend || !layout->offscreen, target_dims, false, blend);
+#ifdef HAVE_GLSL
+         if (gl->views.in_place_tex)
+         {
+            gl_glsl_in_place_end(gl->shader_data);
+            gl->views.in_place_tex = 0;
+         }
+#endif
          if (depth > 1)
             gl2_views_push_prev(gl, i);
          if (feedback)
             gl2_views_swap_feedback(gl, i);
          gl->tex_info = frame;
       }
+#ifdef HAVE_VIDEO_WINDOWS
+      /* The screens' own windows' views too, as the frame was not */
+      if (sw && video_info->windows)
+         for (i = 0; i < video_info->views.num_views; i++)
+         {
+            const struct retro_video_view *v = &video_info->views.views[i];
+            if (     !chains[i] && v->screen < RETRO_VIDEO_VIEWS_MAX
+                  && (video_info->windows->plan.separate_mask
+                     & (1u << v->screen)))
+               gl2_views_write(gl, i, v, depth, sw, pitch, use_rgba);
+         }
+#endif
       gl->coords.vertex    = gl->vertex_ptr;
       gl->coords.tex_coord = gl->tex_info.coord;
       gl->coords.color     = gl->white_color_ptr;
@@ -6419,7 +7012,7 @@ static void gl2_views_render(gl2_t *gl,
          ? &gl->views.interlaced : &gl->views.anaglyph;
       gl2_renderchain_bind_backbuffer();
       glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
-      glBindTexture(GL_TEXTURE_2D, gl->views.canvas.tex);
+      glBindTexture(GL_TEXTURE_2D, canvas->tex);
       glUseProgram(p->prog);
       if (p->loc_height >= 0)
          glUniform1f(p->loc_height,
@@ -6494,6 +7087,670 @@ static void gl2_views_ui_end(gl2_t *gl, video_frame_info_t *video_info)
    /* gl->vp is the window again, for the readbacks after. */
    gl2_set_viewport(gl, video_info->dims, false, true);
 }
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* Events a frame takes from the context's windows */
+#define GL2_WINDOW_EVENTS 8
+
+/* Window @w let go: its GPU objects, then the context's window, which
+ * @keep leaves up for the next driver where the context can, and input
+ * stops mapping into it */
+static void gl2_window_retire(gl2_t *gl, unsigned w, bool keep)
+{
+   struct gl2_window *win             = &gl->windows.win[w];
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+   gl2_vv_target_drop(gl, &win->canvas_target, &win->canvas);
+   if (keep && ctx->keep)
+      ctx->keep(gl->ctx_data, &win->native);
+   else
+      ctx->destroy(gl->ctx_data, &win->native);
+   video_driver_publish_window_layout(w, 0, 0, NULL, NULL, 0, 0);
+   memset(win, 0, sizeof(*win));
+   gl->windows.held.live &= ~(1u << w);
+}
+
+static void gl2_windows_retire_all(gl2_t *gl)
+{
+   unsigned w;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (gl->windows.held.live & (1u << w))
+         gl2_window_retire(gl, w, true);
+   gl2_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+}
+
+/* Window @w can be drawn this frame: made, configured, presentable and
+ * not kept */
+static bool gl2_window_ready(const gl2_t *gl,
+      const video_windows_frame_t *f, unsigned w)
+{
+   const struct gl2_window *win = &gl->windows.win[w];
+   return (gl->windows.held.live & (1u << w))
+      && !(f->window_keep & (1u << w))
+      && win->native.configured && win->native.presentable
+      && VIDEO_SCALE_W(win->native.dims)
+      && VIDEO_SCALE_H(win->native.dims);
+}
+
+/* The window UI image over the whole of the bound target, sized @dims.
+ * It was drawn over transparent black, so its colour is premultiplied. */
+static void gl2_window_ui_quad(gl2_t *gl, unsigned dims)
+{
+   glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+   glDisable(GL_SCISSOR_TEST);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+   glBlendEquation(GL_FUNC_ADD);
+   glBindTexture(GL_TEXTURE_2D, gl->windows.ui.tex);
+   gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, tex_coords);
+   glUseProgram(0);
+   glDisable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+   /* The next frame draws in the current viewport */
+   glViewport(VIDEO_POS_X(gl->vp.pos), VIDEO_POS_Y(gl->vp.pos),
+         VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_H(gl->vp.dims));
+}
+
+/* This frame's UI layers drawn in another window, as
+ * VIDEO_WINDOW_UI_BIT()s; 0 when every layer stays in the main window,
+ * also when the image cannot be made. In *@draw those the image is
+ * drawn with, none when they have nothing to draw, and *@in_main true
+ * when it goes over the main window at once because that window cannot
+ * be drawn. */
+static unsigned gl2_window_ui_prepare(gl2_t *gl,
+      video_frame_info_t *video_info, const char *msg,
+      unsigned *draw, bool *in_main)
+{
+   unsigned l;
+   unsigned w                     = 0;
+   unsigned dims                  = 0;
+   unsigned layers                = 0;
+   unsigned drawn                 = 0;
+   const video_windows_frame_t *f = video_info->windows;
+   bool menu                      = (gl->flags
+         & GL2_FLAG_MENU_TEXTURE_ENABLE) ? true : false;
+   bool ready;
+   bool direct;
+
+   *draw                 = 0;
+   *in_main              = false;
+   gl->windows.ui_window = 0;
+   gl->windows.ui_direct = 0;
+   if (f)
+      for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+      {
+         unsigned lw = f->ui[l].window;
+         if (!lw || lw >= RETRO_VIDEO_VIEWS_MAX || (w && lw != w))
+            continue;
+         if (!w)
+         {
+            w    = lw;
+            dims = f->ui[l].dims;
+         }
+         layers |= VIDEO_WINDOW_UI_BIT(l);
+      }
+   if (!layers)
+   {
+      gl2_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+      return 0;
+   }
+   if (!gl->views.tried)
+      gl2_views_init(gl);
+   if (gl->views.failed || gl->scrgb.active)
+      return 0;
+   drawn = VIDEO_WINDOW_UI_DRAWN(layers, menu,
+         (gl->flags & GL2_FLAG_OVERLAY_ENABLE) ? true : false, msg,
+         video_info->statistics_show, video_info->widgets_visible);
+   if (!drawn)
+      return layers;
+   ready  = gl2_window_ready(gl, f, w);
+   /* Laid out at the window's size: drawn on its back buffer, no image */
+   direct = ready && dims == gl->windows.win[w].native.dims;
+   if (direct)
+      gl2_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+   else if (!gl2_vv_target_ensure(gl, &gl->windows.ui_target,
+            &gl->windows.ui, dims))
+      return 0;
+   for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+      if (     (drawn & VIDEO_WINDOW_UI_BIT(l))
+            && (ready || !f->ui[l].wait))
+         *draw |= VIDEO_WINDOW_UI_BIT(l);
+   if (*draw && ready)
+      gl->windows.ui_window = w;
+   *in_main = *draw && !ready;
+   if (direct)
+   {
+      gl->windows.ui_direct = *draw;
+      gl->windows.ui_dims   = dims;
+      gl->windows.ui_msg    = msg;
+      *draw                 = 0;
+   }
+   return layers;
+}
+
+#ifdef HAVE_OVERLAY
+/* The overlay across the whole bound target, as the touch screen's
+ * touches are read */
+static void gl2_window_ui_overlay(gl2_t *gl)
+{
+   uint32_t full = gl->flags & GL2_FLAG_OVERLAY_FULLSCREEN;
+   gl->flags    |= GL2_FLAG_OVERLAY_FULLSCREEN;
+   gl2_render_overlay(gl);
+   if (!full)
+      gl->flags &= ~GL2_FLAG_OVERLAY_FULLSCREEN;
+}
+#endif
+
+/* Layers @layers, VIDEO_WINDOW_UI_BIT()s, on the bound target */
+static void gl2_window_ui_layers(gl2_t *gl, video_frame_info_t *video_info,
+      const char *msg, unsigned layers)
+{
+#ifdef HAVE_OVERLAY
+   bool overlay = (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY))
+      && (gl->flags & GL2_FLAG_OVERLAY_ENABLE);
+   if (overlay && video_info->overlay_behind_menu)
+      gl2_window_ui_overlay(gl);
+#endif
+#if defined(HAVE_MENU)
+   if (     (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU))
+         && (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE))
+   {
+      menu_driver_frame(
+            (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false,
+            video_info);
+      if (gl->menu_texture)
+         gl2_draw_texture(gl);
+   }
+   else if ((layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS))
+         && !(gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE)
+         && video_info->statistics_show)
+      font_driver_render_msg(gl, video_info->stat_text,
+            video_info->stat_text_len,
+            (const struct font_params*)&video_info->osd_stat_params, NULL);
+#endif
+   if (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS))
+   {
+#ifdef HAVE_GFX_WIDGETS
+      if (video_info->widgets_active)
+         gfx_widgets_frame(video_info);
+#endif
+      if (msg && *msg)
+         font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
+   }
+#ifdef HAVE_OVERLAY
+   if (overlay && !video_info->overlay_behind_menu)
+      gl2_window_ui_overlay(gl);
+#endif
+}
+
+/* The direct layers on the bound window's back buffer of @dims, the
+ * size they were laid out at; the main window's viewport and
+ * projections as they were */
+static void gl2_window_ui_direct(gl2_t *gl, video_frame_info_t *video_info,
+      unsigned dims)
+{
+   video_views_ui_dims_t saved;
+   struct video_viewport vp    = gl->vp;
+   math_matrix_4x4 mvp         = gl->mvp;
+   math_matrix_4x4 mvp_no_rot  = gl->mvp_no_rot;
+   unsigned out_vp_dims        = gl->out_vp_dims;
+   glDisable(GL_SCISSOR_TEST);
+   video_views_ui_enter(&saved, &video_info->dims, &gl->video_dims, dims);
+   gl2_set_viewport(gl, video_info->dims, false, true);
+   gl2_window_ui_layers(gl, video_info, gl->windows.ui_msg,
+         gl->windows.ui_direct);
+   video_views_ui_leave(&saved, &video_info->dims, &gl->video_dims);
+   gl->vp          = vp;
+   gl->mvp         = mvp;
+   gl->mvp_no_rot  = mvp_no_rot;
+   gl->out_vp_dims = out_vp_dims;
+   glViewport(VIDEO_POS_X(gl->vp.pos), VIDEO_POS_Y(gl->vp.pos),
+         VIDEO_SCALE_W(gl->vp.dims), VIDEO_SCALE_H(gl->vp.dims));
+}
+
+/* Moves UI drawing into the window UI image, laid out at @dims */
+static void gl2_window_ui_begin(gl2_t *gl, video_frame_info_t *video_info,
+      video_views_ui_dims_t *saved, unsigned dims)
+{
+   glBindTexture(GL_TEXTURE_2D, gl->windows.ui.tex);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   glBindTexture(GL_TEXTURE_2D, 0);
+
+   gl2_bind_fb(gl->windows.ui.fbo);
+   glDisable(GL_SCISSOR_TEST);
+   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+
+   /* Menus and widgets size from video_info->dims, fonts from
+    * video_dims. Not forced full, as in the main window: RGUI keeps
+    * its aspect without views. */
+   video_views_ui_enter(saved, &video_info->dims, &gl->video_dims, dims);
+   gl->views.ui_pass = true;
+   gl2_set_viewport(gl, video_info->dims, false, true);
+}
+
+/* Back onto the back buffer; with @in_main, the image over it at once */
+static void gl2_window_ui_end(gl2_t *gl, video_frame_info_t *video_info,
+      const video_views_ui_dims_t *saved, bool in_main)
+{
+   gl->views.ui_pass = false;
+   video_views_ui_leave(saved, &video_info->dims, &gl->video_dims);
+   gl2_renderchain_bind_backbuffer();
+   if (in_main)
+      gl2_window_ui_quad(gl, video_info->dims);
+   /* gl->vp is the window again, for the readbacks after. */
+   gl2_set_viewport(gl, video_info->dims, false, true);
+}
+
+/* The image's window was not drawn after all: over the main window's
+ * back buffer before the swap, unless all its layers wait. True when
+ * it was. */
+static bool gl2_window_ui_fallback(gl2_t *gl,
+      video_frame_info_t *video_info)
+{
+   unsigned l;
+   const video_windows_frame_t *f = video_info->windows;
+   unsigned direct                = gl->windows.ui_direct;
+   bool wait                      = true;
+
+   gl->windows.ui_window = 0;
+   gl->windows.ui_direct = 0;
+   if (!f)
+      return false;
+   for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+      if (f->ui[l].window && !f->ui[l].wait)
+         wait = false;
+   if (wait)
+      return false;
+   /* Meant for its back buffer: the image only now */
+   if (direct)
+   {
+      video_views_ui_dims_t saved;
+      if (!gl2_vv_target_ensure(gl, &gl->windows.ui_target,
+               &gl->windows.ui, gl->windows.ui_dims))
+         return false;
+      gl2_window_ui_begin(gl, video_info, &saved,
+            gl->windows.ui_target.dims);
+      gl2_window_ui_layers(gl, video_info, gl->windows.ui_msg, direct);
+      gl2_window_ui_end(gl, video_info, &saved, true);
+      return true;
+   }
+   gl2_renderchain_bind_backbuffer();
+   gl2_window_ui_quad(gl, video_info->dims);
+   return true;
+}
+
+/* The windows the last driver left up, adopted as they are: still
+ * shown, touches off-screen, until a frame draws them */
+static void gl2_windows_take(gl2_t *gl)
+{
+   static const video_views_layout_t no_layout;
+   static const video_views_map_t no_map;
+   unsigned w;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+   if (!ctx || !ctx->take)
+      return;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      struct gl2_window *win = &gl->windows.win[w];
+      unsigned display       = 0;
+      if (!ctx->take(gl->ctx_data, w, &win->native, &display))
+         continue;
+      gl->windows.held.live       |= 1u << w;
+      gl->windows.held.display[w]  = display;
+      video_driver_publish_window_layout(w, win->native.generation,
+            display, &no_layout, &no_map, 0, win->native.dims);
+   }
+}
+
+/* Window @w's screens back in the main window: closed by the @user
+ * until the next restore or an edit of their rows, failed until the
+ * next retry */
+static void gl2_window_attach(gl2_t *gl, const video_windows_frame_t *f,
+      unsigned w, bool user)
+{
+   if (user)
+   {
+      if (f)
+      {
+         video_driver_close_windows(f, f->window_screens[w]);
+         gl->windows.held.closed_edit[w] = f->settings[w].edit;
+      }
+      gl->windows.held.closed |= 1u << w;
+   }
+   else
+   {
+      if (f)
+         video_driver_attach_windows(f->window_screens[w], f->retry);
+      gl->windows.held.failed |= 1u << w;
+   }
+   if (gl->windows.held.live & (1u << w))
+      gl2_window_retire(gl, w, false);
+}
+
+/* What @f asks of window @w, at the generation it has */
+static void gl2_window_request(gl2_t *gl, const video_windows_frame_t *f,
+      unsigned w, video_window_request_t *out)
+{
+   memset(out, 0, sizeof(*out));
+   out->screen     = w;
+   out->screens    = f->window_screens[w];
+   out->generation = gl->windows.win[w].native.generation;
+   out->settings   = f->settings[w];
+   out->display    = f->display;
+}
+
+/* Window @w for @f's screens there, on @f's display */
+static bool gl2_window_make(gl2_t *gl, const video_windows_frame_t *f,
+      unsigned w)
+{
+   video_window_request_t request;
+   struct gl2_window *win = &gl->windows.win[w];
+
+   memset(win, 0, sizeof(*win));
+   gl2_window_request(gl, f, w, &request);
+   request.generation = video_driver_window_generation();
+   if (     !request.generation
+         || !gl->ctx_driver->windows->create(gl->ctx_data, &request,
+            &win->native))
+      return false;
+   gl->windows.held.live       |= 1u << w;
+   gl->windows.held.display[w]  = f->display;
+   return true;
+}
+
+/* The preset's targets made to hold its passes for each of @chains'
+ * views at its rectangle in @rects, which a window larger than the main
+ * one draws past */
+static void gl2_windows_fit_chain(gl2_t *gl,
+      const video_frame_info_t *video_info, void *const *chains,
+      const video_views_rect_t *rects)
+{
+   unsigned i;
+   gl2_renderchain_data_t *chain = (gl2_renderchain_data_t*)
+      gl->renderchain_data;
+   if (!(gl->flags & GL2_FLAG_FBO_INITED))
+      return;
+   for (i = 0; i < video_info->views.num_views; i++)
+   {
+      const struct retro_video_view *v = &video_info->views.views[i];
+      if (!chains[i])
+         continue;
+      gl2_renderchain_recompute_pass_sizes(gl, chain,
+            VIDEO_SCALE_PACK(v->width, v->height), rects[i].dims);
+      gl2_renderchain_grow_fbos(gl, chain);
+   }
+}
+
+/* Window @w drawn: its screens as the main window's views were this
+ * frame, then the window UI image where it is for this window, and
+ * shown. Without a surface it can show, it keeps its last image. */
+static bool gl2_window_draw(gl2_t *gl,
+      video_frame_info_t *video_info, unsigned w, bool new_frame)
+{
+   void *chains[RETRO_VIDEO_VIEWS_MAX];
+   video_views_rect_t rects[RETRO_VIDEO_VIEWS_MAX];
+   bool blend                         = false;
+   const video_windows_frame_t *f     = video_info->windows;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+   struct gl2_window *win             = &gl->windows.win[w];
+   /* Laid out in the slot it is published in */
+   video_views_layout_t *layout       = NULL;
+   unsigned dims                      = win->native.dims;
+   bool stock                         = !video_info->shader_active
+      || !gl->views.preset;
+   /* Views the main window drew whole are not drawn here either */
+   bool screens                       = gl->views.active
+      && f->window_screens[w];
+
+   if (     (!screens && !f->window_ui[w])
+         || !win->native.configured || !win->native.presentable
+         || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
+      return false;
+   if (screens)
+   {
+      layout = video_driver_window_layout_lent(f, w, f->window_screens[w],
+            dims);
+      blend = layout->offscreen
+         && gl2_vv_target_ensure(gl, &win->canvas_target, &win->canvas,
+               layout->canvas_dims);
+      if (!layout->offscreen)
+         gl2_vv_target_drop(gl, &win->canvas_target, &win->canvas);
+      screens = gl2_vv_pick_chains(gl, &gl->views.chains,
+            &video_info->views, layout, stock, blend || !layout->offscreen,
+            blend ? layout->canvas_dims : dims, chains, rects);
+   }
+   if (!screens)
+   {
+      /* Nothing drawn in it this frame: its last image stays */
+      if (!f->window_ui[w] || gl->windows.ui_window != w)
+         return false;
+      /* Its touches map off-screen */
+      layout = video_driver_window_layout_blank(w, dims);
+   }
+   if (!ctx->bind_gl(gl->ctx_data, &win->native))
+   {
+      ctx->bind_gl(gl->ctx_data, NULL);
+      RARCH_WARN("[GL] A screen window can't be drawn. "
+            "What it shows stays in the main window.\n");
+      gl2_window_attach(gl, f, w, false);
+      return false;
+   }
+   if (screens)
+   {
+      if (!stock)
+         gl2_windows_fit_chain(gl, video_info, chains, rects);
+      gl2_views_render(gl, video_info, layout, dims, &win->canvas, chains,
+            rects, blend, stock, new_frame, NULL, 0, false,
+            gl->windows.frame_count);
+   }
+   else
+   {
+      gl2_renderchain_bind_backbuffer();
+      glDisable(GL_SCISSOR_TEST);
+      glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+   }
+   if (gl->windows.ui_window == w)
+   {
+      if (gl->windows.ui_direct)
+         gl2_window_ui_direct(gl, video_info, dims);
+      else
+         gl2_window_ui_quad(gl, dims);
+      gl->windows.ui_window = 0;
+      gl->windows.ui_direct = 0;
+   }
+   /* False: not shown this time, its last image stays */
+   ctx->present_gl(gl->ctx_data, &win->native);
+   ctx->bind_gl(gl->ctx_data, NULL);
+   video_driver_publish_window_layout(w, win->native.generation,
+         gl->windows.held.display[w], layout, &f->core, f->core_dims, dims);
+   return true;
+}
+
+/* The screens' own windows for this frame: made, let go of, and drawn
+ * after the main window's frame and before its swap, which stays the
+ * only one that waits; a window swaps at interval 0. The input overlay
+ * stays in the main window. True when anything was drawn. */
+static bool gl2_windows_draw(gl2_t *gl,
+      video_frame_info_t *video_info, bool new_frame)
+{
+   unsigned w, retire, create;
+   unsigned closed                    = 0;
+   unsigned user_closed               = 0;
+   const video_windows_frame_t *f     = video_info->windows;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+   bool drawn                         = false;
+
+   if (!ctx)
+      return false;
+   if (gl->windows.held.live)
+   {
+      unsigned i, count;
+      video_window_event_t events[GL2_WINDOW_EVENTS];
+      count = ctx->poll(gl->ctx_data, events, GL2_WINDOW_EVENTS);
+      for (i = 0; i < count; i++)
+      {
+         unsigned id = events[i].screen;
+         if (     !id || id >= RETRO_VIDEO_VIEWS_MAX
+               || !(gl->windows.held.live & (1u << id))
+               || gl->windows.win[id].native.generation
+                  != events[i].generation)
+            continue;
+         if (events[i].kind == VIDEO_WINDOW_EVENT_CLOSE)
+         {
+            closed |= 1u << id;
+            if (events[i].user)
+               user_closed |= 1u << id;
+         }
+         else if (     events[i].kind == VIDEO_WINDOW_EVENT_GEOMETRY
+                    && events[i].save_dims
+                    && (gl->windows.held.made_known & (1u << id)))
+         {
+            video_driver_publish_window_bounds(id,
+                  gl->windows.held.made_screens[id],
+                  gl->windows.held.made[id].edit, events[i].save_pos,
+                  events[i].save_dims, events[i].save_moved);
+            video_windows_held_saved(&gl->windows.held, id,
+                  events[i].save_pos, events[i].save_dims,
+                  events[i].save_moved);
+         }
+         else if (     events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_GAIN
+                    || events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_LOSS)
+            video_driver_publish_window_focus(id, events[i].generation,
+                  events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_GAIN);
+      }
+   }
+   video_windows_steps(&gl->windows.held, f, &retire, &create);
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (retire & (1u << w))
+         gl2_window_retire(gl, w, false);
+   if (!f)
+      return false;
+   /* Marked after steps(), which clears the marks when this frame's
+    * counts moved, so a closed window waits for the next one */
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (     (closed & (1u << w))
+            && (f->window_screens[w] || f->window_ui[w]))
+         gl2_window_attach(gl, f, w, (user_closed & (1u << w)) != 0);
+   create &= ~closed;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      if (!(create & (1u << w)) || gl2_window_make(gl, f, w))
+         continue;
+      RARCH_WARN("[GL] A screen window can't be made. "
+            "What it shows stays in the main window.\n");
+      gl2_window_attach(gl, f, w, false);
+   }
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (gl->windows.held.update & gl->windows.held.live & (1u << w))
+      {
+         video_window_request_t request;
+         gl2_window_request(gl, f, w, &request);
+         ctx->update(gl->ctx_data, &gl->windows.win[w].native, &request);
+      }
+   /* A kept window keeps its last image */
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (     (gl->windows.held.live & (1u << w))
+            && !(f->window_keep & (1u << w))
+            && gl2_window_draw(gl, video_info, w, new_frame))
+         drawn = true;
+   if (gl->windows.ui_window && gl2_window_ui_fallback(gl, video_info))
+      drawn = true;
+   return drawn;
+}
+#endif
+#endif
+
+#ifdef HAVE_GL_PLANAR
+static void gl2_movie_drop(gl2_t *gl)
+{
+   if (gl->movie_texture)
+   {
+      gl_planar_forget(&gl->planar, gl->movie_texture);
+      glDeleteTextures(1, &gl->movie_texture);
+      /* The core's next frame sets its texture coordinates again */
+      memset(gl->last_width,  0, sizeof(gl->last_width));
+      memset(gl->last_height, 0, sizeof(gl->last_height));
+   }
+   gl->movie_texture = 0;
+   gl->movie_dims    = 0;
+   gl->movie_pending = false;
+}
+
+/* What the frame draws: a core frame ends the movie, otherwise the
+ * movie stands in for it, at its size. True when a movie frame came
+ * since the last draw. */
+static bool gl2_movie_prepare(gl2_t *gl, const void **frame, unsigned *dims)
+{
+   bool fresh        = gl->movie_pending;
+   gl->movie_pending = false;
+   if (!gl->movie_texture)
+      return false;
+   if (*frame && *frame != RETRO_HW_FRAME_BUFFER_VALID)
+   {
+      gl2_movie_drop(gl);
+      return false;
+   }
+   *frame = NULL;
+   *dims  = gl->movie_dims;
+   return fresh;
+}
+
+/* A movie frame in memory, converted by the planar upload into one
+ * texture kept across frames; NULL drops it. The planes are released
+ * once the upload has read them. */
+static enum video_texture_update gl2_import_movie_frame(void *data,
+      const video_frame_import_t *f)
+{
+   struct texture_image img;
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl)
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   if (!f || (gl->movie_texture && gl->movie_dims != f->dims))
+      gl2_movie_drop(gl);
+   if (!f)
+      return VIDEO_TEXTURE_UPDATE_DONE;
+   if (     !VIDEO_FRAME_IMPORT_IS_CPU(f)
+         || !(gl->flags & GL2_FLAG_HAVE_FBO) || !GL_PLANAR_OK(&gl->planar)
+         || !VIDEO_SCALE_W(f->dims) || !VIDEO_SCALE_H(f->dims))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   memset(&img, 0, sizeof(img));
+   img.width  = VIDEO_SCALE_W(f->dims);
+   img.height = VIDEO_SCALE_H(f->dims);
+   img.planar = &f->planar;
+   if (gl->movie_texture)
+   {
+      if (!gl_planar_update(&gl->planar, gl->movie_texture, &img))
+         return VIDEO_TEXTURE_UPDATE_REFUSED;
+   }
+   else
+   {
+      if (!(gl->movie_texture = gl_planar_load(&gl->planar, &img, true,
+                  (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE) != 0)))
+         return VIDEO_TEXTURE_UPDATE_REFUSED;
+      RARCH_LOG("[GL] Movie frames of %ux%u converted from their planes.\n",
+            img.width, img.height);
+   }
+   gl->movie_dims    = f->dims;
+   gl->movie_pending = true;
+   if (f->abandon)
+      f->abandon(f->owner, f->done, f->done_value);
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+
+/* The movie frames taken; there is no device to share */
+static bool gl2_get_device(void *data, video_device_info_t *info)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !info)
+      return false;
+   memset(info, 0, sizeof(*info));
+   if ((gl->flags & GL2_FLAG_HAVE_FBO) && GL_PLANAR_OK(&gl->planar))
+      info->import_formats = IMAGE_PIXFMT_I420;
+   return info->import_formats != 0;
+}
 #endif
 
 static bool gl2_frame(void *data, const void *frame,
@@ -6524,9 +7781,24 @@ static bool gl2_frame(void *data, const void *frame,
 #ifdef HAVE_GFX_WIDGETS
    bool widgets_active                 = video_info->widgets_active;
 #endif
+#ifdef HAVE_OVERLAY
    bool overlay_behind_menu            = video_info->overlay_behind_menu;
+#endif
    bool video_scale_integer            = video_info->scale_integer;
    bool views_per_eye                  = false;
+   /* The menu and the notifications are drawn in the main window */
+   bool menu_here                      = true;
+   bool notes_here                     = true;
+#ifdef HAVE_OVERLAY
+   bool overlay_here                   = true;
+#endif
+   bool movie_frame                    = false;
+#if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS)
+   video_views_ui_dims_t window_ui_saved;
+   unsigned window_ui_away             = 0;
+   unsigned window_ui_draw             = 0;
+   bool window_ui_main                 = false;
+#endif
 #ifdef GL2_VIEWS
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
@@ -6592,12 +7864,27 @@ static bool gl2_frame(void *data, const void *frame,
    width  = VIDEO_SCALE_W(gl->video_dims);
    height = VIDEO_SCALE_H(gl->video_dims);
 
+#ifdef HAVE_GL_PLANAR
+   movie_frame  = gl2_movie_prepare(gl, &frame, &dims);
+   frame_width  = VIDEO_SCALE_W(dims);
+   frame_height = VIDEO_SCALE_H(dims);
+#endif
+   (void)movie_frame; /* only the headsets ask */
+
+   gl->media_shader_enabled = video_info->shader_active;
+   gl->media_shader_frame = frame_count;
+
    if (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
       gl->ctx_driver->bind_hw_render(gl->ctx_data, false);
 
 #ifndef HAVE_OPENGLES
    if (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE)
       glBindVertexArray(chain->vao);
+#endif
+#ifdef HAVE_GL_MENU_BLOOM
+   /* Before the frame draws into any framebuffer of its own */
+   if (gl->flags & GL2_FLAG_HAVE_FBO)
+      gfx_display_bloom_prepass(gl, video_info->frame_time);
 #endif
 
    gl->shader->use(gl, gl->shader_data, 1, true);
@@ -6637,51 +7924,7 @@ static bool gl2_frame(void *data, const void *frame,
       {
          /* On resize, we might have to recreate our FBOs
           * due to "Viewport" scale, and set a new viewport. */
-         size_t i;
-         /* Check if we have to recreate our FBO textures. */
-         for (i = 0; i < (size_t)chain->fbo_pass; i++)
-         {
-            struct video_fbo_rect *fbo_rect = &gl->fbo_rect[i];
-            if (fbo_rect)
-            {
-               unsigned img_width   = VIDEO_SCALE_W(fbo_rect->max_img_dims);
-               unsigned img_height  = VIDEO_SCALE_H(fbo_rect->max_img_dims);
-
-               if (     (img_width  > VIDEO_SCALE_W(fbo_rect->dims))
-                     || (img_height > VIDEO_SCALE_H(fbo_rect->dims)))
-               {
-                  /* Check proactively since we might suddenly
-                   * get sizes of tex_w width or tex_h height. */
-                  unsigned max                    = img_width > img_height ? img_width : img_height;
-                  unsigned pow2_size              = next_pow2(max);
-                  bool update_feedback            = (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE)
-                     && (unsigned)i == gl->fbo_feedback_pass;
-
-                  fbo_rect->dims                  = VIDEO_SCALE_PACK(
-                        pow2_size, pow2_size);
-
-                  gl2_recreate_fbo(fbo_rect, chain->fbo[i], &chain->fbo_texture[i]);
-
-                  /* Update feedback texture in-place so we avoid having to
-                   * juggle two different fbo_rect structs since they get updated here. */
-                  if (update_feedback)
-                  {
-                     if (gl2_recreate_fbo(fbo_rect, gl->fbo_feedback,
-                              &gl->fbo_feedback_texture))
-                     {
-                        /* Make sure the feedback textures are cleared
-                         * so we don't feedback noise. */
-                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-                        glClear(GL_COLOR_BUFFER_BIT);
-                     }
-                  }
-
-                  RARCH_LOG("[GL] Recreating FBO texture #%d: %ux%u.\n",
-                        i, VIDEO_SCALE_W(fbo_rect->dims),
-                        VIDEO_SCALE_H(fbo_rect->dims));
-               }
-            }
-         }
+         gl2_renderchain_grow_fbos(gl, chain);
 
          /* Go back to what we're supposed to do,
           * render to FBO #0. */
@@ -6763,6 +8006,17 @@ static bool gl2_frame(void *data, const void *frame,
    gl->tex_info.input_size[1] = frame_height;
    gl->tex_info.tex_size[0]   = VIDEO_SCALE_W(gl->tex_dims);
    gl->tex_info.tex_size[1]   = VIDEO_SCALE_H(gl->tex_dims);
+#ifdef HAVE_GL_PLANAR
+   /* The movie's texture is its own size */
+   if (gl->movie_texture)
+   {
+      gl->tex_info.tex         = gl->movie_texture;
+      gl->tex_info.tex_size[0] = frame_width;
+      gl->tex_info.tex_size[1] = frame_height;
+      SET_TEXTURE_COORDS(gl->tex_info.coord, 1.0f, 1.0f);
+      glBindTexture(GL_TEXTURE_2D, gl->movie_texture);
+   }
+#endif
 
    feedback_info              = gl->tex_info;
 
@@ -6785,6 +8039,7 @@ static bool gl2_frame(void *data, const void *frame,
    }
 
 #ifdef GL2_VIEWS
+   gl->views.written = 0;
    views = gl2_views_setup(gl, video_info, frame, &views_blend,
          &views_direct, view_chains, view_rects);
    /* Views through the preset have theirs written straight in; drawn
@@ -6812,7 +8067,8 @@ static bool gl2_frame(void *data, const void *frame,
          (video_info->views.num_views && !views) ? 1 : 0);
    gl2_views_publish(gl);
    if (views)
-      gl2_views_render(gl, video_info, view_chains, view_rects,
+      gl2_views_render(gl, video_info, &video_info->views_layout,
+            video_info->dims, &gl->views.canvas, view_chains, view_rects,
             views_blend, views_direct, frame != NULL, views_sw, pitch,
             use_rgba, (unsigned)frame_count);
    else
@@ -6823,6 +8079,10 @@ static bool gl2_frame(void *data, const void *frame,
    params.vp_dims          = gl->out_vp_dims;
    params.dims             = dims;
    params.tex_dims         = gl->tex_dims;
+#ifdef HAVE_GL_PLANAR
+   if (gl->movie_texture)
+      params.tex_dims      = gl->movie_dims;
+#endif
    params.out_dims         = gl->vp.dims;
    params.frame_counter    = (unsigned int)frame_count;
    params.swap_counter    = (unsigned int)video_info->swap_count;
@@ -6884,6 +8144,18 @@ static bool gl2_frame(void *data, const void *frame,
    }
 
 #ifdef GL2_VIEWS
+#ifdef HAVE_VIDEO_WINDOWS
+   window_ui_away = gl2_window_ui_prepare(gl, video_info, msg,
+         &window_ui_draw, &window_ui_main);
+   menu_here      = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU));
+   notes_here     = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS));
+#ifdef HAVE_OVERLAY
+   overlay_here   = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY));
+#endif
+#endif
    /* As the main thread laid the UI out, also in a frame drawn whole:
     * it lays out later frames whole once it reads the fallback. */
    views_per_eye = video_views_ui_per_eye(&video_info->views,
@@ -6891,27 +8163,41 @@ static bool gl2_frame(void *data, const void *frame,
    /* A real frame without it frees the UI layer. */
    if (frame && !views_per_eye)
       gl2_vv_target_drop(gl, &gl->views.ui_target, &gl->views.ui);
-   /* Drawn and composited only when there is UI; overlays are hidden.
-    * No directive inside the macro's arguments: MSVC's preprocessor
-    * takes it as tokens. */
-#ifdef HAVE_GFX_WIDGETS
+   /* Drawn and composited only when there is UI in this window;
+    * overlays are hidden. */
    views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
-         (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE), msg, statistics_show,
-         widgets_active && gfx_widgets_visible(video_info))
-#else
-   views_ui = VIDEO_VIEWS_UI_WANTED(views_per_eye,
-         (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE), msg, statistics_show,
-         false)
-#endif
+         menu_here && (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE),
+         notes_here ? msg : NULL, notes_here && statistics_show,
+         notes_here && video_info->widgets_visible)
       && gl2_vv_target_ensure(gl, &gl->views.ui_target, &gl->views.ui,
             video_info->views_layout.ui_dims);
+#endif
+
+#if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS) \
+   && defined(HAVE_GFX_WIDGETS)
+   /* Nothing else to show here: the logo on the cleared black */
+   if (views && video_info->windows && video_info->windows->logo)
+      gfx_widgets_draw_idle_logo(video_info,
+            video_info->windows->logo_texture);
 #endif
 
    /* Touch overlays would straddle both eyes. */
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL2_FLAG_OVERLAY_ENABLE) && overlay_behind_menu
-         && !views_per_eye)
+         && !views_per_eye && overlay_here)
       gl2_render_overlay(gl);
+#endif
+
+#if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS)
+   /* Layers their window cannot draw on its back buffer go into its
+    * image first */
+   if (window_ui_draw)
+   {
+      gl2_window_ui_begin(gl, video_info, &window_ui_saved,
+            gl->windows.ui_target.dims);
+      gl2_window_ui_layers(gl, video_info, msg, window_ui_draw);
+      gl2_window_ui_end(gl, video_info, &window_ui_saved, window_ui_main);
+   }
 #endif
 
 #ifdef GL2_VIEWS
@@ -6922,12 +8208,15 @@ static bool gl2_frame(void *data, const void *frame,
 #if defined(HAVE_MENU)
    if (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE)
    {
-      menu_driver_frame(menu_is_alive, video_info);
+      if (menu_here)
+      {
+         menu_driver_frame(menu_is_alive, video_info);
 
-      if (gl->menu_texture)
-         gl2_draw_texture(gl);
+         if (gl->menu_texture)
+            gl2_draw_texture(gl);
+      }
    }
-   else if (statistics_show)
+   else if (statistics_show && notes_here)
    {
       if (osd_params)
          font_driver_render_msg(gl, stat_text, video_info->stat_text_len,
@@ -6937,16 +8226,16 @@ static bool gl2_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL2_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-         && !views_per_eye)
+         && !views_per_eye && overlay_here)
       gl2_render_overlay(gl);
 #endif
 
 #ifdef HAVE_GFX_WIDGETS
-   if (widgets_active)
+   if (widgets_active && notes_here)
       gfx_widgets_frame(video_info);
 #endif
 
-   if (msg && *msg)
+   if (notes_here && msg && *msg)
       font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
 
 #ifdef GL2_VIEWS
@@ -6993,10 +8282,8 @@ static bool gl2_frame(void *data, const void *frame,
 #endif
       if ((msg && *msg) || statistics_show)
          ui_visible = true;
-#ifdef HAVE_GFX_WIDGETS
-      if (widgets_active)
+      if (video_info->widgets_visible)
          ui_visible = true;
-#endif
 
       /* SDR content keeps the existing behaviour, including scaling
        * the whole frame by Menu HDR Brightness when any UI is up. PQ
@@ -7097,10 +8384,11 @@ static bool gl2_frame(void *data, const void *frame,
          ? 0 : video_info->headset_interval, video_info->headset_request_hz);
    gl_android_openxr_set_views(&video_info->views, dims, &xr_vp,
          gl->rotation / 90, video_info->screen_layout,
-         video_info->stereo_swap_eyes);
+         video_info->stereo_swap_eyes, video_info->headset_screens,
+         video_info->headset_edit_seq, video_info->headset_editing);
    if (gl_android_openxr_active())
    {
-      bool new_frame = frame && !video_info->frame_repeat;
+      bool new_frame = (frame || movie_frame) && !video_info->frame_repeat;
       /* Views kept across a reinit drew only the frame a repeat shows. */
       if (new_frame)
          gl_android_openxr_new_frame();
@@ -7117,7 +8405,26 @@ static bool gl2_frame(void *data, const void *frame,
    /* The back buffer is what the window shows until the swap. Not from
     * the BFI light dupes, which would only copy the same image. */
    if (gl->desktop_xr && !(gl->flags & GL2_FLAG_FRAME_DUPE_LOCK))
-      gl2_desktop_xr_frame(gl, video_info, frame != NULL, dims, &xr_vp);
+      gl2_desktop_xr_frame(gl, video_info, frame || movie_frame, dims,
+            &xr_vp);
+#endif
+
+#if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS)
+   /* Before the ring's fence: the windows read the frame too. Not from
+    * the BFI light dupes. */
+   if (     (video_info->windows || gl->windows.held.live
+            || gl->windows.held.failed || gl->windows.held.closed)
+         && !(gl->flags & GL2_FLAG_FRAME_DUPE_LOCK))
+   {
+      gl->windows.frame_count = (unsigned)frame_count;
+      if (     gl2_windows_draw(gl, video_info, frame != NULL)
+            && (gl->flags & GL2_FLAG_HW_RENDER_FBO_INIT))
+      {
+         /* As the frame leaves it for the core */
+         gl->shader->use(gl, gl->shader_data, 0, true);
+         glBindTexture(GL_TEXTURE_2D, 0);
+      }
+   }
 #endif
 
     gl2_hw_ring_drawn(gl);
@@ -7125,9 +8432,10 @@ static bool gl2_frame(void *data, const void *frame,
     if (gl->ctx_driver->swap_buffers)
     {
        /* timed: see gl2_get_last_present_wait() */
-       retro_time_t swap_at = cpu_features_get_time_usec();
+       retro_perf_tick_t swap_at = cpu_features_get_perf_counter();
        gl->ctx_driver->swap_buffers(gl->ctx_data);
-       gl2_present_wait = cpu_features_get_time_usec() - swap_at;
+       gl2_present_wait = cpu_features_perf_to_usec(
+             cpu_features_get_perf_counter() - swap_at);
     }
 
  /* Emscripten has to do black frame insertion in its main loop */
@@ -7209,6 +8517,8 @@ static bool gl2_frame(void *data, const void *frame,
    }
 
 #ifdef HAVE_GL2_XR
+   if (gl->desktop_xr)
+      gl_openxr_host_poll(gl->desktop_xr->host);
    /* In place of the window's vsync: once a core frame, never under
     * fast-forward. */
    if (     gl->desktop_xr && gl->desktop_xr->paced
@@ -7303,6 +8613,9 @@ static void gl2_free(void *data)
 
    if (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
       gl->ctx_driver->bind_hw_render(gl->ctx_data, false);
+#ifdef HAVE_GL_MENU_BLOOM
+   gl_menu_bloom_free(&gl->menu_bloom);
+#endif
 #ifdef HAVE_GL2_XR
    gl2_desktop_xr_free(gl);
 #endif
@@ -7313,13 +8626,22 @@ static void gl2_free(void *data)
             gl->renderchain_data);
 
 
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   gl2_media_shader_free(&gl->media_shader);
+#endif
+   gl_media_pool_free(&gl->media_pool);
    gl->shader->deinit(gl->shader_data);
 
    gl2_scrgb_deinit(gl);
 #ifdef GL2_VIEWS
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Before the context, which sweeps what is left */
+   gl2_windows_retire_all(gl);
+#endif
    gl2_views_release(gl);
 #endif
 #ifdef HAVE_GL_PLANAR
+   gl2_movie_drop(gl);
    gl_planar_free(&gl->planar);
 #endif
 #if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
@@ -7331,6 +8653,9 @@ static void gl2_free(void *data)
 #ifdef HAVE_GL_FRAME_MEM
    gl_sw_fb_free(gl->frame_mem, &gl->sw_fb);
    gl_frame_mem_destroy(&gl->frame_mem);
+#endif
+#ifdef GL2_KMS_FRAMES
+   gl2_kms_frames_drop(gl);
 #endif
 
    glDeleteTextures(gl->textures, gl->texture);
@@ -7351,8 +8676,11 @@ static void gl2_free(void *data)
 #ifdef HAVE_OVERLAY
    gl2_free_overlay(gl);
 #endif
-#ifdef HAVE_GLSL
+#if defined(HAVE_GLSL) || defined(GL2_EFFECTS)
    gl2_free_meshes(gl);
+#endif
+#ifdef GL2_EFFECTS
+   gl2_free_effects(gl);
 #endif
 
 #if defined(HAVE_PSGL)
@@ -7456,6 +8784,7 @@ static bool gl2_resolve_extensions(gl2_t *gl, const char *context_ident, const v
       bool video_hard_sync       = settings->bools.video_hard_sync;
 
       gl->flags                 |=  GL2_FLAG_HAVE_SYNC;
+      gl->hw_ring_have_sync      = true;
       if (video_hard_sync)
          RARCH_LOG("[GL] Using ARB_sync to reduce latency.\n");
    }
@@ -7471,9 +8800,22 @@ static bool gl2_resolve_extensions(gl2_t *gl, const char *context_ident, const v
 #if defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
    if (!gl_check_capability(GL_CAPS_BGRA8888))
    {
+      gl2_renderchain_data_t *chain = (gl2_renderchain_data_t*)
+         gl->renderchain_data;
       video_driver_modify_disp_flags(VIDEO_FLAG_USE_RGBA, 0);
-      RARCH_WARN("[GL] GLES implementation does not have BGRA8888 extension.\n"
-                 "[GL] 32-bit path will require conversion.\n");
+      /* The frame textures swap R and B as they are sampled; a
+       * hardware core renders into them, so not for one */
+      if (     chain
+            && gl_check_capability(GL_CAPS_GLES3_SUPPORTED)
+            && !(gl->flags & GL2_FLAG_HW_RENDER_USE))
+      {
+         chain->flags |= GL2_CHAIN_FLAG_FRAME_SWIZZLE;
+         RARCH_LOG("[GL] GLES implementation does not have BGRA8888"
+               " extension; 32-bit frames are swizzled as sampled.\n");
+      }
+      else
+         RARCH_WARN("[GL] GLES implementation does not have BGRA8888 extension.\n"
+                    "[GL] 32-bit path will require conversion.\n");
    }
 #endif
 
@@ -7605,6 +8947,9 @@ static bool gl2_init_pbo_readback(gl2_t *gl)
    }
    gl2_renderchain_unbind_pbo();
 
+   gl->pbo_readback_scaler.in_width  = VIDEO_SCALE_W(gl->vp.dims);
+   gl->pbo_readback_scaler.in_height = VIDEO_SCALE_H(gl->vp.dims);
+
 #ifndef HAVE_OPENGLES3
    {
       struct scaler_ctx *scaler = &gl->pbo_readback_scaler;
@@ -7698,6 +9043,28 @@ static const gfx_ctx_driver_t *gl2_get_context(gl2_t *gl)
 
    if (ctx_data)
       gl->ctx_data = ctx_data;
+
+   /* A context that cannot share (one GL context per process) made
+    * none: the ring hands this one between the threads, and this
+    * driver must not bind a shared context it does not have. */
+   if (     gfx_ctx
+         && (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
+         && gfx_ctx->get_flags
+         && BIT32_GET(gfx_ctx->get_flags(ctx_data), GFX_CTX_FLAGS_NO_SHARED_CONTEXT))
+   {
+      gl->flags &= ~GL2_FLAG_SHARED_CONTEXT_USE;
+      RARCH_LOG("[GL] No shared context on \"%s\": the core shares this driver's.\n",
+            gfx_ctx->ident);
+   }
+
+   /* A kept context comes with the shared one it had, and the core is
+    * not reset: it goes on with the objects it made. That holds only
+    * if it renders in the same one of the two as before - framebuffer
+    * and vertex array objects are not shared between them, and a
+    * threaded video toggle moves the core from one to the other. */
+   if (gfx_ctx && hwr->context_type != RETRO_HW_CONTEXT_NONE)
+      video_driver_hw_context_shared_note(
+            (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE) ? true : false);
 
    return gfx_ctx;
 }
@@ -7863,7 +9230,10 @@ static void *gl2_init(const video_info_t *video)
    const gfx_ctx_driver_t *ctx_driver   = NULL;
 
    /* gl must exist before the context lookup writes its flags. */
-   if (!gl || !(ctx_driver = gl2_get_context(gl)))
+   if (!gl)
+      goto error;
+   retro_atomic_int_init(&gl->hw_ring, 0);
+   if (!(ctx_driver = gl2_get_context(gl)))
       goto error;
 
    /* Latched here, inside the wrapper's blocking CMD_INIT (the main
@@ -7881,6 +9251,15 @@ static void *gl2_init(const video_info_t *video)
    gl->video_info                       = *video;
 
    RARCH_LOG("[GL] Found GL context: \"%s\".\n", ctx_driver->ident);
+
+#if !defined(RARCH_CONSOLE) || defined(HAVE_LIBNX)
+   if (!ctx_driver->get_proc_address)
+   {
+      RARCH_ERR("[GL] The \"%s\" context has no OpenGL.\n",
+            ctx_driver->ident);
+      goto error;
+   }
+#endif
 
    if (gl->ctx_driver->get_video_size)
       gl->ctx_driver->get_video_size(gl->ctx_data,
@@ -7993,6 +9372,16 @@ static void *gl2_init(const video_info_t *video)
       if (end && *end == '.')
          gl->version_minor = (int)strtol(end + 1, NULL, 10);
    }
+#if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+   if (gl->version_major>2 || (gl->version_major==2 && gl->version_minor>=1)
+         || gl_query_extension("ARB_pixel_buffer_object")
+         || gl_query_extension("EXT_pixel_buffer_object"))
+      gl->media_pool_capabilities |= GL_MEDIA_POOL_UNPACK;
+   if (gl->version_major>3 || (gl->version_major==3 && gl->version_minor>=3)
+         || gl_query_extension("ARB_texture_swizzle")
+         || gl_query_extension("EXT_texture_swizzle"))
+      gl->media_pool_capabilities |= GL_MEDIA_POOL_SWIZZLE;
+#endif
 
    {
       size_t _len = 0;
@@ -8322,6 +9711,13 @@ static void *gl2_init(const video_info_t *video)
    if (gl->desktop_xr)
       gl->desktop_xr->window_interval = interval;
 #endif
+#ifdef GL2_VIEWS
+   /* get_flags reads it before the first frame too */
+   gl2_views_publish(gl);
+#ifdef HAVE_VIDEO_WINDOWS
+   gl2_windows_take(gl);
+#endif
+#endif
 
    /* Init leaves the core's context current for context_reset on this
     * thread; when the wrapper's ring will drive the core, the main
@@ -8478,6 +9874,9 @@ static bool gl2_set_shader(void *data,
       goto error;
    }
 
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   gl2_media_shader_free(&gl->media_shader);
+#endif
    gl->shader->deinit(gl->shader_data);
    gl->shader_data = NULL;
 
@@ -8543,6 +9942,9 @@ static bool gl2_set_shader(void *data,
       if ((gl->flags & GL2_FLAG_HW_RENDER_USE) && (gl->flags & GL2_FLAG_FBO_INITED))
          video_thread_call_on_waiter(gl2_deinit_hw_render_cb, gl);
 
+#ifdef GL2_KMS_FRAMES
+      gl2_kms_frames_drop(gl);
+#endif
       glDeleteTextures(gl->textures, gl->texture);
 #if defined(HAVE_PSGL)
       /* gl2_init_textures generates the buffer again */
@@ -8890,6 +10292,39 @@ static void video_texture_load_gl2(
          ti ? ti->pix10 : false);
 }
 
+/* Called only by the render owner after a managed texture changes. */
+static void gl2_media_texture_changed(gl2_t *gl, uintptr_t id, bool uploaded)
+{
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   if (gl)
+   {
+      gl2_media_shader_changed(gl->media_shader, id);
+      if (uploaded || gl->media_last_texture == id)
+         gl->media_last_texture = uploaded ? id : 0;
+   }
+#else
+   (void)gl; (void)id; (void)uploaded;
+#endif
+}
+
+static bool gl2_media_referenced(void *context, GLuint image)
+{
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   return gl2_media_shader_references(((gl2_t*)context)->media_shader,image);
+#else
+   (void)context;(void)image;return false;
+#endif
+}
+
+static bool gl2_media_retire(void *context, GLuint image)
+{
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   return gl2_media_shader_retire(((gl2_t*)context)->media_shader,image);
+#else
+   (void)context;(void)image;return false;
+#endif
+}
+
 /* A texture of @ti: a planar frame converted on the GPU, anything else
  * uploaded as it is */
 static void gl2_texture_load(gl2_t *gl, const struct texture_image *ti,
@@ -8900,14 +10335,29 @@ static void gl2_texture_load(gl2_t *gl, const struct texture_image *ti,
    {
 #ifdef HAVE_GL_PLANAR
       if (gl)
-         *id = gl_planar_load(&gl->planar, ti,
+         *id = gl_planar_load_deferred(&gl->planar, ti,
                filter_type != TEXTURE_FILTER_NEAREST
                && filter_type != TEXTURE_FILTER_MIPMAP_NEAREST,
                (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE) != 0);
 #endif
-      return;
    }
-   video_texture_load_gl2(ti, filter_type, id);
+   else
+      video_texture_load_gl2(ti, filter_type, id);
+   if (*id)
+   {
+#if defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+      if (gl && !ti->fp16 && !ti->pix10)
+      {
+         bool rgba = ti->planar || (video_driver_get_disp_flags() & VIDEO_FLAG_USE_RGBA);
+         gl_media_pool_register(&gl->media_pool, (GLuint)*id, ti->width, ti->height,
+               rgba ? GL_RGBA : RARCH_GL_INTERNAL_FORMAT32,
+               rgba ? GL_RGBA : RARCH_GL_TEXTURE_TYPE32, GL_UNSIGNED_BYTE,
+               ti->planar || (filter_type != TEXTURE_FILTER_MIPMAP_LINEAR
+                  && filter_type != TEXTURE_FILTER_MIPMAP_NEAREST), true, 0);
+      }
+#endif
+      gl2_media_texture_changed(gl, *id, true);
+   }
 }
 
 #ifdef HAVE_THREADS
@@ -8972,7 +10422,12 @@ static uintptr_t video_texture_unload_wrap_gl2(void *data)
    if (gl)
       gl_planar_forget(&gl->planar, glid);
 #endif
-   glDeleteTextures(1, &glid);
+   gl2_media_texture_changed(gl, id, false);
+   if (gl && gl_media_pool_forget(&gl->media_pool,glid,gl2_media_retire,gl)) return 0;
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   if (!gl2_media_shader_retire(gl ? gl->media_shader : NULL, glid))
+#endif
+      glDeleteTextures(1, &glid);
    return 0;
 }
 #endif
@@ -9042,7 +10497,12 @@ static void gl2_unload_texture(void *data,
    if (data)
       gl_planar_forget(&((gl2_t*)data)->planar, glid);
 #endif
-   glDeleteTextures(1, &glid);
+   gl2_media_texture_changed((gl2_t*)data, id, false);
+   if (data && gl_media_pool_forget(&((gl2_t*)data)->media_pool,glid,gl2_media_retire,data)) return;
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   if (!gl2_media_shader_retire(data ? ((gl2_t*)data)->media_shader : NULL, glid))
+#endif
+      glDeleteTextures(1, &glid);
 }
 
 /* Same-size, same-order contents into a texture gl2_load_texture made:
@@ -9054,14 +10514,40 @@ static enum video_texture_update gl2_update_texture_internal(gl2_t *gl,
 {
    bool use_rgba      = (video_driver_get_disp_flags() & VIDEO_FLAG_USE_RGBA);
    const void *pixels = ti->pixels;
+   GLuint destination = gl ? gl_media_pool_resolve(gl->media_pool,(GLuint)id) : (GLuint)id;
+
 #ifdef HAVE_GL_TEXTURE_LEND
    int lent           = -1;
+#endif
+#ifdef HAVE_GL_PLANAR
+   if (gl && ti->planar && gl_planar_update_deferred(&gl->planar, (unsigned)id, ti))
+   {
+      gl2_media_texture_changed(gl, id, true);
+      return VIDEO_TEXTURE_UPDATE_DONE;
+   }
+   if (gl && !gl2_media_resolve(gl, (GLuint)id))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+#endif
+
+   if (gl)
+   {
+      destination=gl_media_pool_prepare_ex(&gl->media_pool,(GLuint)id,ti->width,ti->height,
+            gl2_media_referenced,gl,gl->media_pool_capabilities | GL_MEDIA_POOL_MUTABLE_MIPS);
+      if (!destination) return VIDEO_TEXTURE_UPDATE_DROPPED;
+   }
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   if (gl && !gl2_media_shader_preserve(gl->media_shader, destination))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
 #endif
    if (ti->planar)
    {
 #ifdef HAVE_GL_PLANAR
-      if (gl && gl_planar_update(&gl->planar, (unsigned)id, ti))
+      if (gl && gl_planar_update_target(&gl->planar, (unsigned)id, destination, ti))
+      {
+         gl_media_pool_publish(gl->media_pool, (GLuint)id, destination);
+         gl2_media_texture_changed(gl, id, true);
          return VIDEO_TEXTURE_UPDATE_DONE;
+      }
 #endif
       return VIDEO_TEXTURE_UPDATE_REFUSED;
    }
@@ -9075,7 +10561,7 @@ static enum video_texture_update gl2_update_texture_internal(gl2_t *gl,
       pixels = NULL;
    }
 #endif
-   glBindTexture(GL_TEXTURE_2D, (GLuint)id);
+   glBindTexture(GL_TEXTURE_2D, destination);
    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 #if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
    if (ti->fp16)
@@ -9093,6 +10579,8 @@ static enum video_texture_update gl2_update_texture_internal(gl2_t *gl,
    if (lent >= 0)
       gl_texture_lend_unbind(gl->lend, (unsigned)id, lent);
 #endif
+   if (gl) gl_media_pool_publish(gl->media_pool,(GLuint)id,destination);
+   gl2_media_texture_changed(gl, id, true);
    return VIDEO_TEXTURE_UPDATE_DONE;
 }
 
@@ -9105,9 +10593,8 @@ static uintptr_t video_texture_update_wrap_gl2(void *data)
    if (gl && gl->ctx_driver->make_current)
       gl->ctx_driver->make_current(false);
 
-   gl2_update_texture_internal(gl, (uintptr_t)cmd->handle,
+   return (uintptr_t)gl2_update_texture_internal(gl, (uintptr_t)cmd->handle,
          (const struct texture_image*)cmd->payload);
-   return 1;
 }
 #endif
 
@@ -9135,8 +10622,8 @@ static enum video_texture_update gl2_update_texture(void *video_data,
       cmd.gl      = (gl2_t*)video_data;
       cmd.payload = (void*)ti;
       cmd.handle  = id;
-      video_thread_texture_handle(&cmd, video_texture_update_wrap_gl2);
-      return VIDEO_TEXTURE_UPDATE_DONE;
+      return (enum video_texture_update)video_thread_texture_handle(
+            &cmd, video_texture_update_wrap_gl2);
    }
 #endif
 
@@ -9174,7 +10661,10 @@ static bool gl2_frame_mem_uploads(gl2_t *gl)
       return false;
 #if defined(HAVE_OPENGLES)
    if (     (video_driver_get_disp_flags() & VIDEO_FLAG_USE_RGBA)
-         && gl->base_size == 4)
+         && gl->base_size == 4
+         && !(     gl->renderchain_data
+               && (((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+                  & GL2_CHAIN_FLAG_FRAME_SWIZZLE)))
       return false;
    if (!(gl->flags & GL2_FLAG_HAVE_UNPACK_ROW_LENGTH))
       return false;
@@ -9209,16 +10699,11 @@ static void *gl2_frame_mem_alloc(void *data, size_t size, uintptr_t *id,
 
 /* The frame lent to the core, unthreaded: frame memory the GL uploads
  * the pushed frame out of (gl2_renderchain_copy_frame), where that
- * upload reads it as it is (gl2_frame_mem_uploads). Not to a core that
- * reads its frame, since the GL may keep a persistent mapping
- * write-combined. */
-static bool gl2_get_current_software_framebuffer(void *data,
-      struct retro_framebuffer *fb)
+ * upload reads it as it is (gl2_frame_mem_uploads). */
+static bool gl2_frame_mem_lend_fb(gl2_t *gl, struct retro_framebuffer *fb)
 {
-   gl2_t   *gl = (gl2_t*)data;
    void    *p;
-   if (     !gl || !fb || !gl2_frame_mem_uploads(gl)
-         || (fb->access_flags & RETRO_MEMORY_ACCESS_READ))
+   if (!gl2_frame_mem_uploads(gl))
       return false;
    /* Remade at a new size: the cached frame may name the old ones */
    if (!gl_sw_fb_fits(&gl->sw_fb, fb->width, fb->height, gl->base_size))
@@ -9236,6 +10721,16 @@ static bool gl2_get_current_software_framebuffer(void *data,
    return true;
 }
 
+/* Menu uploads read their own pixel format, independently of the core.
+ * The wrapper retires these persistent mappings through the upload fence. */
+static void *gl2_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl)
+      return NULL;
+   return gl_frame_mem_alloc(&gl->frame_mem, size, id);
+}
+
 static bool gl2_frame_mem_ready(void *data, uintptr_t id)
 {
    gl2_t *gl = (gl2_t*)data;
@@ -9249,6 +10744,75 @@ static void gl2_frame_mem_free(void *data, uintptr_t id)
       gl_frame_mem_free(gl->frame_mem, id);
 }
 #endif
+
+#ifdef GL2_KMS_FRAMES
+/* A buffer the GPU samples as the core writes it, the frame texture
+ * taking it as storage: KMS only, a plain 8-bit frame in one texture
+ * level, as large as the frame textures; one per texture, and three
+ * more for the core to write into while those and the frames before
+ * them are read */
+static void *gl2_kms_frames_lend(gl2_t *gl, unsigned width,
+      unsigned height, size_t *pitch)
+{
+   unsigned tw    = VIDEO_SCALE_W(gl->tex_dims);
+   unsigned th    = VIDEO_SCALE_H(gl->tex_dims);
+   unsigned count = gl->textures + 3;
+   gl2_renderchain_data_t *chain = (gl2_renderchain_data_t*)
+      gl->renderchain_data;
+
+   if (     gl->kms_frames_off
+         || video_driver_display_type_get() != RARCH_DISPLAY_KMS
+         || (gl->flags & (GL2_FLAG_HW_RENDER_USE | GL2_FLAG_TEXTURE_MIPMAP))
+         || (chain && (chain->flags & GL2_CHAIN_FLAG_EGL_IMAGES))
+         || gl->video_info.source_10bit || gl->video_info.source_hdr10
+         || count > EGL_GBM_FRAMES_MAX
+         || !width || !height || width > tw || height > th)
+      return NULL;
+   if (!egl_gbm_frames_fits(gl->kms_frames, tw, th, gl->base_size, count))
+   {
+      gl2_kms_frames_drop(gl);
+      if (!(gl->kms_frames = egl_gbm_frames_new(g_drm_fd, tw, th,
+                  gl->base_size, count)))
+      {
+         gl->kms_frames_off = true;
+         return NULL;
+      }
+   }
+   return egl_gbm_frames_lend(gl->kms_frames, width, height, pitch);
+}
+#endif
+
+#if defined(HAVE_GL_FRAME_MEM) || defined(GL2_KMS_FRAMES)
+/* Not to a core that reads its frame: the memory may be write-combined */
+static bool gl2_get_current_software_framebuffer(void *data,
+      struct retro_framebuffer *fb)
+{
+   gl2_t *gl = (gl2_t*)data;
+#ifdef GL2_KMS_FRAMES
+   size_t pitch = 0;
+   void *p;
+#endif
+   if (!gl || !fb || (fb->access_flags & RETRO_MEMORY_ACCESS_READ))
+      return false;
+#ifdef GL2_KMS_FRAMES
+   if ((p = gl2_kms_frames_lend(gl, fb->width, fb->height, &pitch)))
+   {
+      fb->data         = p;
+      fb->pitch        = pitch;
+      fb->format       = (gl->base_size == 4)
+         ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565;
+      fb->memory_flags = 0;
+      return true;
+   }
+#endif
+#ifdef HAVE_GL_FRAME_MEM
+   return gl2_frame_mem_lend_fb(gl, fb);
+#else
+   return false;
+#endif
+}
+#endif
+
 
 #ifdef GL2_VIEWS
 static void gl2_set_view_count(void *data, unsigned count)
@@ -9296,7 +10860,15 @@ static uint32_t gl2_get_flags(void *data)
 #endif
 #ifdef GL2_VIEWS
    if (gl2 && retro_atomic_load_acquire_int(&gl2->views.allowed))
+   {
       BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
+#if defined(HAVE_VIDEO_WINDOWS) && !(defined(HAVE_OPENXR) && defined(ANDROID))
+      /* The context can make screens windows of their own. Not in the
+       * Quest's build, whose back buffer is the headset's framebuffer. */
+      if (gl2->ctx_driver && video_windows_usable(gl2->ctx_driver->windows))
+         BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_WINDOWS);
+#endif
+   }
    if (gl2 && retro_atomic_load_acquire_int(&gl2->views.fallback))
       BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK);
 #endif
@@ -9351,6 +10923,11 @@ static bool gl2_supports_texture_format(void *data,
    switch (fmt)
    {
       /* Converted by a draw into a framebuffer (gl_planar_load) */
+#if !defined(HAVE_OPENGLES) || defined(HAVE_OPENGLES3)
+      /* gl_planar_plane can upload padded rows in one call. GLES2's
+       * row-at-a-time fallback is cheaper with packed decoder output. */
+      case TEXTURE_GPU_FORMAT_YUV420_STRIDED:
+#endif
       case TEXTURE_GPU_FORMAT_YUV420:
 #ifdef HAVE_GL_PLANAR
          return gl && (gl->flags & GL2_FLAG_HAVE_FBO)
@@ -9530,7 +11107,7 @@ static const video_poke_interface_t gl2_poke_interface = {
    gl2_show_mouse,
    NULL, /* grab_mouse_toggle */
    gl2_get_current_shader,
-#ifdef HAVE_GL_FRAME_MEM
+#if defined(HAVE_GL_FRAME_MEM) || defined(GL2_KMS_FRAMES)
    gl2_get_current_software_framebuffer,
 #else
    NULL, /* get_current_software_framebuffer */
@@ -9591,14 +11168,34 @@ static const video_poke_interface_t gl2_poke_interface = {
    NULL, /* frame_mem_ready */
    NULL, /* frame_mem_free */
 #endif
+#ifdef HAVE_GL_PLANAR
+   gl2_get_device,
+#else
    NULL, /* get_device */
+#endif
    NULL, /* import_texture */
    NULL, /* get_last_present_sync */
 #if defined(HAVE_GL_ASYNC_READBACK) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
-   gl2_record_read
+   gl2_record_read,
 #else
-   NULL  /* record_read */
+   NULL, /* record_read */
 #endif
+#ifdef HAVE_GL_PLANAR
+   gl2_import_movie_frame,
+#else
+   NULL, /* import_movie_frame */
+#endif
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_GL_FRAME_MEM
+   gl2_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0,    /* menu_mem_pitch_align */
+   false, /* texture_lend_per_write */
+   NULL, /* driver_pacing_set */
+   NULL, /* driver_pacing_wait */
+   NULL  /* driver_pacing_mark */
 };
 
 static void gl2_get_poke_interface(void *data,
@@ -9808,8 +11405,115 @@ video_driver_t video_gl2 = {
 #ifdef HAVE_OPENXR
    gl2_set_vr_content_info,
 #endif
-   gl2_read_viewport_bgrx
+   gl2_read_viewport_bgrx,
+   true /* max_geometry_in_place */
 };
+
+#ifdef HAVE_GL_MENU_BLOOM
+static unsigned gfx_display_gl2_bloom_begin(void *data, unsigned dims,
+      bool defer)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !(gl->flags & GL2_FLAG_HAVE_FBO))
+      return 0;
+   return gl_menu_bloom_begin(&gl->menu_bloom, dims, gl_query_core_context_in_use(),
+#ifdef HAVE_OPENGLES
+         true,
+#else
+         false,
+#endif
+         defer);
+}
+
+static void gfx_display_gl2_bloom_end(void *data, unsigned dims, bool defer)
+{
+   gl2_t *gl = (gl2_t*)data;
+   gl_menu_bloom_end(gl->menu_bloom, dims, defer);
+}
+
+#ifdef HAVE_GL_MENU_BLUR
+static bool gfx_display_gl2_blur_rect(void *data, unsigned video_dims,
+      int x, int y, unsigned dims, float alpha, float dim)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !(gl->flags & GL2_FLAG_HAVE_FBO))
+      return false;
+   return gl_menu_blur(&gl->menu_bloom, video_dims, x, y, dims, alpha, dim,
+         gl_query_core_context_in_use(),
+#ifdef HAVE_OPENGLES
+         true
+#else
+         false
+#endif
+         );
+}
+#endif
+
+static void gfx_display_gl2_bloom_composite(void *data, unsigned dims)
+{
+   gl2_t *gl = (gl2_t*)data;
+   gl_menu_bloom_composite(gl->menu_bloom, dims);
+}
+#endif
+
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+#include "../common/hdr_viewer_colour.h"
+
+static bool gfx_display_gl2_media_shader_draw(void *data, uintptr_t image,
+      unsigned source_dims, unsigned video_dims, unsigned pos, unsigned dims)
+{
+   gl2_t *gl = (gl2_t*)data;
+   float rows[12];
+   bool hdr = false;
+#if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+   hdr = gl && gl->scrgb.active && gl2_fp16_is((GLuint)image);
+#endif
+   (void)video_dims;
+   if (hdr) hdr_viewer_colour_rows(rows, true, gl->scrgb.menu_nits,
+         gl->scrgb.expand_gamut);
+#if defined(HAVE_GLSL) && defined(HAVE_GL_PLANAR)
+   if (gl && gl->media_shader_enabled && gl->shader == &gl_glsl_backend
+         && (gl->flags & GL2_FLAG_HAVE_FBO))
+   {
+      struct gl_planar_sample sample;
+      if (gl_planar_sample_info(&gl->planar, (unsigned)image, &sample)
+            && gl_glsl_set_media_planar(gl->shader_data, &sample))
+      {
+         bool drawn = gl2_media_shader_draw(&gl->media_shader, gl, gl->shader,
+               gl->shader_data, image, source_dims, pos, dims,
+               gl->media_shader_frame, NULL, false);
+         gl_glsl_set_media_planar(gl->shader_data, NULL);
+         if (drawn) return true;
+      }
+   }
+#endif
+   return gl && gl->shader && gl->shader_data
+      && gl->shader->num_shaders(gl->shader_data)
+      && (gl->flags & GL2_FLAG_HAVE_FBO) && gl->media_shader_enabled &&
+      gl2_media_shader_draw(&gl->media_shader, gl, gl->shader, gl->shader_data,
+            gl2_media_resolve(gl, (GLuint)image), source_dims, pos, dims,
+            gl->media_shader_frame, hdr ? rows : NULL,
+            gl->media_last_texture == image);
+}
+#endif
+
+#ifdef HAVE_GLSL
+static enum video_texture_update gfx_display_gl2_music_upload(void *data,
+      uintptr_t texture, unsigned row, const void *pixels)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !pixels || !texture || row >= 256 || gl->version_major < 3
+         || !gl->shader || gl->shader->type != RARCH_SHADER_GLSL) return VIDEO_TEXTURE_UPDATE_REFUSED;
+   glActiveTexture(GL_TEXTURE0);
+#ifdef GL_PIXEL_UNPACK_BUFFER
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+#endif
+   glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
+   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, row, 484, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+   glBindTexture(GL_TEXTURE_2D, 0);
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+#endif
 
 gfx_display_ctx_driver_t gfx_display_ctx_gl = {
    gfx_display_gl2_draw,
@@ -9827,8 +11531,35 @@ gfx_display_ctx_driver_t gfx_display_ctx_gl = {
    gfx_display_gl2_scissor_begin,
    gfx_display_gl2_scissor_end,
 #ifdef HAVE_GLSL
-   gfx_display_gl2_mesh_draw
+   gfx_display_gl2_mesh_draw,
 #else
-   NULL
+   NULL,
+#endif
+#ifdef HAVE_GL_MENU_BLOOM
+   gfx_display_gl2_bloom_begin,
+   gfx_display_gl2_bloom_end,
+   gfx_display_gl2_bloom_composite,
+#else
+   NULL, NULL, NULL,
+#endif
+#ifdef GL2_EFFECTS
+   gfx_display_gl2_effect_install,
+#else
+   NULL,
+#endif
+#if defined(HAVE_GLSL) || defined(HAVE_CG)
+   gfx_display_gl2_media_shader_draw,
+#else
+   NULL,
+#endif
+#ifdef HAVE_GL_MENU_BLUR
+   gfx_display_gl2_blur_rect,
+#else
+   NULL,
+#endif
+#ifdef HAVE_GLSL
+   gfx_display_gl2_music_upload,
+#else
+   NULL,
 #endif
 };

@@ -11,7 +11,6 @@ TARGET    := wasapi_exclusive_pacing_test
 GEN       := wasapi_sim.c
 SOURCES_C := wasapi_exclusive_pacing_test.c fake_wasapi.c stubs_retroarch.c $(GEN) \
 	../../../audio/audio_upmix.c \
-	../../../audio/audio_binaural.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_encode.c \
@@ -38,7 +37,7 @@ else
 CFLAGS  += -g1 -O1
 endif
 
-all: $(TARGET)
+all: $(TARGET) threadless-check
 
 # The driver with its Windows includes swapped for the fake's.
 WASAPI_SRC ?= $(CORE_DIR)/audio/drivers/wasapi.c
@@ -50,6 +49,9 @@ $(GEN): $(WASAPI_SRC)
 	    -e 's|#include "../../verbosity.h"|#include "$(CORE_DIR)/verbosity.h"|' \
 	    -e 's|#include "../../configuration.h"|#include "$(CORE_DIR)/configuration.h"|' \
 	    $< > $@
+
+threadless-check: $(GEN)
+	$(CC) $(CFLAGS) -UHAVE_THREADS -std=gnu99 -Werror=implicit-function-declaration -fsyntax-only $(GEN)
 
 $(TARGET): $(OBJS)
 	$(CC) -o $@ $(OBJS) $(LDFLAGS) -lm -lpthread
@@ -65,4 +67,4 @@ clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(OBJS) $(TARGET) $(GEN)
 
-.PHONY: all clean
+.PHONY: all clean threadless-check

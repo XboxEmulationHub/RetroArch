@@ -35,13 +35,17 @@ SRCS="ui/companion/companion_thumbs.c \
       $LC/formats/h265/rh265.c \
       $LC/formats/vp8/rvp8.c \
       $LC/formats/image/image_hdr_blit.c \
+      $LC/formats/image/image_yuv_blit.c \
       $LC/formats/image/image_blit_bands.c \
       $LC/memory/mem_stats.c \
       ui/companion/test/companion_thumbs_test.c \
-      $LC/formats/image_texture.c \
+      $LC/formats/image_texture.c $LC/streams/image_texture_file.c \
+      $LC/formats/image_texture_scale.c \
+      $LC/gfx/scaler/scaler.c $LC/gfx/scaler/scaler_filter.c \
+      $LC/gfx/scaler/scaler_int.c $LC/gfx/scaler/pixconv.c \
       $LC/formats/image_transfer.c \
       $LC/formats/video_player.c \
-      $LC/formats/data_transfer.c \
+      $LC/formats/data_transfer.c $LC/streams/data_transfer_file.c \
       $LC/memmap/memmap.c \
       $LC/formats/tga/rtga.c \
       $LC/formats/png/rpng.c \

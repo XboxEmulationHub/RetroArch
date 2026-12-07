@@ -26,14 +26,14 @@ command -v "$CC" >/dev/null 2>&1 || { echo "no $CC" >&2; exit 2; }
 FLAGS="-fsyntax-only -std=gnu99 -I. -Ilibretro-common/include -Ideps \
  -Ideps/stb -Igfx/include \
  -DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_CONFIGFILE -DHAVE_MENU \
- -DHAVE_VULKAN -DHAVE_SLANG -DHAVE_SPIRV_CROSS -DHAVE_D3D11 -DHAVE_D3D12 \
+ -DHAVE_VULKAN -DHAVE_SLANG -DHAVE_RSLC -DHAVE_D3D11 -DHAVE_D3D12 \
  -DHAVE_D3DKMT -DHAVE_DINPUT -DHAVE_XINPUT -DHAVE_WASAPI -DHAVE_XAUDIO \
  -DHAVE_NETWORKING -DHAVE_CHEEVOS -DHAVE_RUNAHEAD -DHAVE_REWIND \
  -DHAVE_OVERLAY -DHAVE_RGUI -DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI \
  -DHAVE_GFX_WIDGETS -DHAVE_SHADERPIPELINE -DHAVE_CG -DHAVE_GLSL \
  -DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_DSOUND -DHAVE_AUDIOMIXER \
  -DHAVE_TRANSLATE -DHAVE_SCREENSHOTS -DHAVE_PATCH -DHAVE_BSV_MOVIE \
- -DHAVE_HID -DHAVE_WINUSB"
+ -DHAVE_HID -DHAVE_WINUSB -DHAVE_WGI -DHAVE_TEMPORAL_UPSCALER"
 
 if [ "$1" = "--consumers-of" ]; then
    shift
@@ -106,7 +106,7 @@ command -v "$C89CC_WIN32" >/dev/null 2>&1 || C89CC_WIN32=""
 # them without including <compat/strl.h> compiles clean on this box
 # and on both passes below, then fails on MXE, clang and the webOS
 # toolchain, where the only declaration is libretro-common's. That is
-# how it reached master in modeline_edid.c. A grep is the only check
+# how it reached master in the modeline EDID reader. A grep is the only check
 # that does not depend on what the host's headers happen to provide:
 # a file that uses one of these must include the compat header
 # itself, not lean on whatever a project header dragged in.
@@ -173,7 +173,7 @@ for f in $FILES; do
    # it the pairing the real builds have.
    case "$f" in
       *gl3.c|*shader_gl3.c|*slang_process.c|*glslang_util.c)
-         c89defs="-DHAVE_SLANG -DHAVE_SPIRV_CROSS -DHAVE_OPENGL_CORE"
+         c89defs="-DHAVE_SLANG -DHAVE_RSLC -DHAVE_OPENGL_CORE"
          ;;
       # built only with the HID joypad driver, which defines it
       */connect/*|*_hid.c|*hid_joypad.c|*input_hid_common.c)

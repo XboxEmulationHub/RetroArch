@@ -30,12 +30,19 @@ bool core_get_system_info(struct retro_system_info *info) { (void)info; return f
 bool core_set_cheat(retro_ctx_cheat_info_t *info) { (void)info; return true; }
 bool core_reset_cheat(void) { return true; }
 retro_time_t cpu_features_get_time_usec(void) { return 0; }
+/* No SIMD reported: the search scans with its baseline path here;
+ * samples/cheats/cheat_search runs the wider ones. */
+uint64_t cpu_features_get(void) { return 0; }
 bool input_set_rumble_state(unsigned port, enum retro_rumble_effect e,
       uint16_t strength) { (void)port; (void)e; (void)strength; return true; }
 config_file_t *config_file_new_from_path_to_string(const char *p) { (void)p; return NULL; }
 config_file_t *config_file_new_alloc(void) { return NULL; }
-config_file_t *config_file_new_with_callback(const char *p,
-      config_file_cb_t *cb) { (void)p; (void)cb; return NULL; }
+struct config_entry_list *config_get_entry(const config_file_t *c,
+      const char *k) { (void)c; (void)k; return NULL; }
+bool config_get_entry_list_head(config_file_t *c,
+      struct config_file_entry *e) { (void)c; (void)e; return false; }
+bool config_get_entry_list_next(struct config_file_entry *e)
+{ (void)e; return false; }
 void config_file_free(config_file_t *c) { (void)c; }
 bool config_file_write(config_file_t *c, const char *p, bool s)
 { (void)c; (void)p; (void)s; return false; }
@@ -45,9 +52,14 @@ void config_set_string(config_file_t *c, const char *k, const char *v) { (void)c
 int filestream_delete(const char *p) { (void)p; return -1; }
 size_t fill_pathname_join(char *o, const char *d, const char *p, size_t n)
 { (void)d; (void)p; if (n) *o = '\0'; return 0; }
+size_t fill_pathname_join_special_ext(char *o, const char *d,
+      const char *p, const char *l, const char *e, size_t n)
+{ (void)d; (void)p; (void)l; (void)e; if (n) *o = '\0'; return 0; }
+char *find_last_slash(const char *s) { (void)s; return NULL; }
 const char *path_basename_nocompression(const char *p) { return p; }
 bool path_is_valid(const char *p) { (void)p; return false; }
 bool path_mkdir(const char *p) { (void)p; return false; }
+bool path_is_directory(const char *p) { (void)p; return false; }
 
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 
@@ -57,22 +69,22 @@ static int failures = 0;
 
 /* A [0,6), B [6,16), C [16,19): sizes that are not multiples of 2 or 4 */
 static unsigned char *mem_a, *mem_b, *mem_c;
-static rarch_memory_descriptor_t descs[3];
+static struct retro_memory_descriptor descs[3];
 
 static void map_memory(void)
 {
    mem_a = (unsigned char*)calloc(6, 1);
    mem_b = (unsigned char*)calloc(10, 1);
    mem_c = (unsigned char*)calloc(3, 1);
-   descs[0].core.flags = RETRO_MEMDESC_SYSTEM_RAM;
-   descs[0].core.ptr   = mem_a;
-   descs[0].core.len   = 6;
-   descs[1].core.flags = RETRO_MEMDESC_SYSTEM_RAM;
-   descs[1].core.ptr   = mem_b;
-   descs[1].core.len   = 10;
-   descs[2].core.flags = RETRO_MEMDESC_SYSTEM_RAM;
-   descs[2].core.ptr   = mem_c;
-   descs[2].core.len   = 3;
+   descs[0].flags = RETRO_MEMDESC_SYSTEM_RAM;
+   descs[0].ptr   = mem_a;
+   descs[0].len   = 6;
+   descs[1].flags = RETRO_MEMDESC_SYSTEM_RAM;
+   descs[1].ptr   = mem_b;
+   descs[1].len   = 10;
+   descs[2].flags = RETRO_MEMDESC_SYSTEM_RAM;
+   descs[2].ptr   = mem_c;
+   descs[2].len   = 3;
    test_runloop.system.mmaps.descriptors     = descs;
    test_runloop.system.mmaps.num_descriptors = 3;
 }
@@ -176,6 +188,14 @@ static void test_search(void)
    /* 32-bit items at 0, 8 and 12 are whole; 4 crosses A's end and 16
     * runs past C's */
    CHECK(cheat_manager_state.num_matches == 3);
+   /* the snapshot and the match bytes are one block, the snapshot's;
+    * a search started again gives it back and takes a new one */
+   CHECK(cheat_manager_state.matches == cheat_manager_state.prev_memory_buf
+         + cheat_manager_state.total_memory_size);
+   cheat_manager_initialize_memory(&setting, 0, false);
+   CHECK(cheat_manager_state.matches == cheat_manager_state.prev_memory_buf
+         + cheat_manager_state.total_memory_size);
+   CHECK(cheat_manager_state.num_matches == 3);
    cheat_manager_search_eq(&setting, 0, false);
    CHECK(cheat_manager_state.num_matches == 3);
    cheat_manager_add_matches(NULL, NULL, 0, 0, 0);
@@ -195,11 +215,67 @@ static void test_search(void)
    CHECK(curr == 0xABCD && prev == 0xABCD);
 }
 
+/* A descriptor's data starts at ptr + offset; a descriptor that is not
+ * system RAM, or has nothing behind it, is no region; a map with one
+ * region and the reads after a map changes size see the new regions. */
+static void test_map_shapes(void)
+{
+   struct retro_memory_descriptor one[3];
+   unsigned char chip[16];
+   unsigned char other[8];
+   struct item_cheat *c;
+   unsigned i;
+
+   memset(one, 0, sizeof(one));
+   memset(chip, 0, sizeof(chip));
+   memset(other, 0, sizeof(other));
+   one[0].flags  = RETRO_MEMDESC_SAVE_RAM;
+   one[0].ptr    = other;
+   one[0].len    = sizeof(other);
+   one[1].flags  = RETRO_MEMDESC_SYSTEM_RAM;
+   one[1].ptr    = chip;
+   one[1].offset = 4;
+   one[1].len    = 8;
+   one[2].flags  = RETRO_MEMDESC_SYSTEM_RAM; /* no memory behind it */
+   one[2].len    = 4;
+   test_runloop.system.mmaps.descriptors     = one;
+   test_runloop.system.mmaps.num_descriptors = 3;
+
+   /* re-initialised over and over: the sanitizer sees any region array
+    * that is not given back */
+   for (i = 0; i < 4; i++)
+      cheat_manager_initialize_memory(NULL, 0, false);
+   CHECK(cheat_manager_state.num_memory_buffers == 1);
+   CHECK(cheat_manager_state.total_memory_size  == 8);
+   CHECK(cheat_manager_state.curr_memory_buf    == chip + 4);
+
+   c = cheats(2);
+   c[0].address = 0;
+   c[0].value   = 0x5A;
+   c[1].address = 7;
+   c[1].value   = 0xA5;
+   cheat_manager_apply_retro_cheats();
+   CHECK(chip[4] == 0x5A && chip[11] == 0xA5);
+   CHECK(chip[0] == 0 && chip[3] == 0 && chip[12] == 0);
+   for (i = 0; i < sizeof(other); i++)
+      CHECK(other[i] == 0);
+
+   /* and back to the three-region map */
+   test_runloop.system.mmaps.descriptors     = descs;
+   test_runloop.system.mmaps.num_descriptors = 3;
+   cheat_manager_initialize_memory(NULL, 0, false);
+   CHECK(cheat_manager_state.num_memory_buffers == 3);
+   CHECK(cheat_manager_state.total_memory_size  == 19);
+}
+
 int main(void)
 {
    map_memory();
    test_apply();
    test_search();
+   test_map_shapes();
+   cheat_manager_state_free();
+   CHECK(!cheat_manager_state.prev_memory_buf && !cheat_manager_state.matches);
    printf("cheat_regions: %s (%d failures)\n",
          failures ? "FAIL" : "PASS", failures);
    return failures ? 1 : 0;

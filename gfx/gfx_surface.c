@@ -15,23 +15,44 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <formats/image_narrow.h>
 
 #include <retro_atomic.h>
 #include <retro_miscellaneous.h>
 #include <formats/image_yuv_blit.h>
+#include <streams/image_texture_file.h>
 
 #include "gfx_surface.h"
 #include "gfx_instrument.h"
 #include "../tasks/tasks_internal.h"
+#if !defined(GFX_SURFACE_ONLY) || defined(GFX_SURFACE_WITH_PLAYER)
+#include "video_defines.h"
+#include "../configuration.h"
+#endif
 
+/* Every piece builds by default. The samples build the one they need:
+ * define GFX_SURFACE_ONLY and GFX_SURFACE_WITH_SURFACE or
+ * GFX_SURFACE_WITH_PLAYER. */
+
+#if !defined(GFX_SURFACE_ONLY) || defined(GFX_SURFACE_WITH_SURFACE)
+/* Counts the textures surfaces have let go: see gfx_surface_retired() */
+static retro_atomic_int_t gfx_surface_retire_count;
+
+/* What the decode is told to answer to: the surface, and which of
+ * its submits asked */
+typedef struct
+{
+   gfx_surface_t *s;
+   uint32_t gen;
+} gfx_surface_decode_t;
+#endif
+
+#if !defined(GFX_SURFACE_ONLY) || defined(GFX_SURFACE_WITH_SURFACE)
 /* Slots start on a cache line so a producer's row loops and the
  * driver's memcpy into staging run on aligned memory. */
 #define GFX_SURFACE_SLOT_ALIGN 64
 
 #define GFX_SURFACE_FMT_NONE 0xff
-
-/* Counts the textures surfaces have let go: see gfx_surface_retired() */
-static retro_atomic_int_t gfx_surface_retire_count;
 
 /* A surface's texture unloaded; *@handle is 0 after */
 static void gfx_surface_unload(uintptr_t *handle)
@@ -126,6 +147,10 @@ bool gfx_surface_query_requirements(unsigned width,
    if (     video_driver_supports_texture_format(TEXTURE_GPU_FORMAT_RGBA16F)
          && video_driver_supports_texture_format(TEXTURE_GPU_FORMAT_SCRGB))
       req->formats |= IMAGE_PIXFMT_FP16;
+   /* 8-bit 4:2:0 planes the driver converts itself: a planar
+    * producer hands those over unconverted (gfx_surface_submit_planes) */
+   if (video_driver_supports_texture_format(TEXTURE_GPU_FORMAT_YUV420))
+      req->formats |= IMAGE_PIXFMT_I420 | IMAGE_PIXFMT_NV12;
    if (req->formats & IMAGE_PIXFMT_FP16)
       req->preferred = IMAGE_PIXFMT_FP16;
    else if (req->formats & IMAGE_PIXFMT_2101010)
@@ -135,6 +160,8 @@ bool gfx_surface_query_requirements(unsigned width,
    if ((size_t)width > ((size_t)-1) / IMAGE_PIXFMT_BPP(req->preferred))
       return false;
    req->can_update = video_driver_texture_can_update();
+   req->planar_strided = (req->formats & IMAGE_PIXFMT_I420)
+      && video_driver_supports_texture_format(TEXTURE_GPU_FORMAT_YUV420_STRIDED);
    /* Ordinary uploads use packed rows. Streaming lends negotiate
     * each slot's pitch separately. */
    req->pitch      = (size_t)width * IMAGE_PIXFMT_BPP(req->preferred);
@@ -239,8 +266,9 @@ static void gfx_surface_pack(gfx_surface_t *s)
 /* s->img for an upload of @pixels in @pixfmt, and the texture key it
  * makes: the layout bit above the channel order, which is all an
  * in-place update has to agree with. A 2101010 frame the driver cannot
- * sample is narrowed in place to 8888 in the order @rgba names - only
- * for a slot, which is the surface's to rewrite. False for anything
+ * sample is narrowed into packed slot storage in the order @rgba names
+ * (in place for packed rows). Only slots are the surface's to rewrite.
+ * False for anything
  * else that cannot reach the GPU as it is: the submit fails rather
  * than upload one layout as another. */
 static bool gfx_surface_prepare(gfx_surface_t *s, const void *pixels,
@@ -277,10 +305,27 @@ static bool gfx_surface_prepare(gfx_surface_t *s, const void *pixels,
          s->img.pix10   = true;
          if (gfx_surface_must_narrow(pixfmt))
          {
+            size_t row = (size_t)s->img.width * sizeof(uint32_t);
             if (!is_slot)
                return false;
-            gfx_surface_pack(s);
-            image_texture_narrow_10bit(&s->img);
+            if (s->img_pitch > row)
+            {
+               const uint8_t *src = (const uint8_t*)s->img.pixels;
+               uint32_t *dst = (uint32_t*)s->own_slots[s->inflight_slot];
+               unsigned y;
+               /* The replacement needs packed rows. Narrow straight into
+                * its owned buffer instead of packing raw 10-bit pixels
+                * there and reading them a second time for conversion. */
+               for (y = 0; y < s->img.height; y++)
+                  image_texture_narrow_10bit_row(dst + (size_t)y * s->img.width,
+                        (const uint32_t*)(src + (size_t)y * s->img_pitch),
+                        s->img.width, rgba);
+               s->img.pixels = dst;
+               s->img_pitch = row;
+               s->img.pix10 = false;
+            }
+            else
+               image_texture_narrow_10bit(&s->img);
          }
          break;
       default:
@@ -308,7 +353,9 @@ static void gfx_surface_unlend(gfx_surface_t *s, bool preserve)
    {
       size_t row = (size_t)VIDEO_SCALE_W(s->dims) * IMAGE_PIXFMT_BPP(s->pixfmt);
       if (preserve && s->slots[i] != s->own_slots[i]
-            && !(s->writing & (1u << i)))
+            && !(s->writing & (1u << i))
+            && !(i == s->inflight_slot && s->img.pixels == s->own_slots[i]
+               && s->img_pitch == row))
       {
          unsigned y;
          unsigned dslot = s->num_slots == 1 ? s->lent_cur : i;
@@ -547,6 +594,8 @@ static void gfx_surface_done(void *user, uintptr_t handle)
    }
    else if (s->node.kind == VIDEO_THREAD_ASYNC_LOAD)
    {
+      /* A compressed payload was only lent to the upload */
+      s->img.compressed = NULL;
       if (handle)
       {
          /* The new texture has read the frame, wherever it lay; the
@@ -649,6 +698,41 @@ static void gfx_surface_done(void *user, uintptr_t handle)
 }
 #endif
 
+#ifdef HAVE_THREADS
+/* Post the GPU-native payload @img carries to the video thread as a
+ * load. The descriptor travels in the surface; the payload is read
+ * until the completion. False when the wrapper would not take it. */
+static bool gfx_surface_post_compressed(gfx_surface_t *s,
+      const struct texture_image *img)
+{
+   s->img              = *img;
+   s->img.pixels       = NULL;
+   s->img.planar       = NULL;
+   s->node.kind        = VIDEO_THREAD_ASYNC_LOAD;
+   s->node.img         = &s->img;
+   s->node.handle      = 0;
+   s->node.filter      = s->filter;
+   s->node.done        = gfx_surface_done;
+   s->node.user        = s;
+   s->node.release     = NULL;
+   s->node.dropped     = 0;
+   s->node.made        = 0;
+   s->node.lend        = 0;
+   s->node.lend_refresh = 0;
+   s->node.lend_padded = 0;
+   s->node.lent_idx[0] = s->node.lent_idx[1] = -1;
+   s->node.lent_mem[0] = s->node.lent_mem[1] = NULL;
+   if (video_thread_async_post(&s->node))
+   {
+      s->inflight      = 1;
+      s->inflight_slot = 0;
+      return true;
+   }
+   s->img.compressed   = NULL;
+   return false;
+}
+#endif
+
 static enum gfx_surface_submit_result gfx_surface_submit_img(
       gfx_surface_t *s, unsigned slot, uint8_t fmt)
 {
@@ -677,7 +761,8 @@ static enum gfx_surface_submit_result gfx_surface_submit_img(
       s->node.lend_padded = s->padded;
       s->node.lent_idx[0] = s->node.lent_idx[1] = -1;
       s->node.lent_mem[0] = s->node.lent_mem[1] = NULL;
-      if (!need_load && s->num_slots && !GFX_SURFACE_IS_PLANAR(s))
+      if (!need_load && s->num_slots && !GFX_SURFACE_IS_PLANAR(s)
+            && s->img.pixels == s->slots[slot])
       {
          if (s->num_slots >= 2)
             s->node.lend = (slot < 2 && !(s->lent & (1u << slot)))
@@ -790,6 +875,7 @@ static void gfx_surface_planes_of(const gfx_surface_t *s,
    }
 }
 
+#ifdef HAVE_THREADS
 /* @p copied into @dst, laid out as a planar slot is */
 static void gfx_surface_planes_copy(const gfx_surface_t *s,
       const gfx_surface_planes_t *p, void *dst)
@@ -824,6 +910,7 @@ static void gfx_surface_planes_copy(const gfx_surface_t *s,
          }
    }
 }
+#endif
 
 static void gfx_surface_count(enum gfx_surface_submit_result r)
 {
@@ -879,13 +966,14 @@ enum gfx_surface_submit_result gfx_surface_submit(gfx_surface_t *s,
    return r;
 }
 
-enum gfx_surface_submit_result gfx_surface_submit_pixels(gfx_surface_t *s,
-      const void *pixels, bool rgba)
+static enum gfx_surface_submit_result gfx_surface_submit_pixels_slot(gfx_surface_t *s,
+      const void *pixels, bool rgba, unsigned slot)
 {
    enum gfx_surface_submit_result r;
    uint8_t fmt;
+   bool narrow;
 
-   if (!s || !pixels || !s->num_slots)
+   if (!s || !pixels || !s->num_slots || slot >= s->num_slots)
    {
       GFX_INSTR_INC(GFX_INSTR_SUBMIT_FAILED);
       return GFX_SURFACE_SUBMIT_FAILED;
@@ -903,41 +991,94 @@ enum gfx_surface_submit_result gfx_surface_submit_pixels(gfx_surface_t *s,
       return gfx_surface_submit_planes(s, &p, rgba);
    }
 
+   narrow = gfx_surface_must_narrow(s->pixfmt);
+
    /* The caller's buffer does not outlive this call for the video
     * thread's purposes, and is not the surface's to narrow; a slot is
-    * both. One copy, the size of a frame, against a wait of up to a
-    * present. */
+    * both. Narrow on the way into it when required; otherwise copy. */
    /* With a slot lent, the driver's copy path may have no slot of its
-    * own left, so the frame goes through slot 0 like the rest. */
-   if (     gfx_surface_must_narrow(s->pixfmt)
+    * own left, so the frame goes through its originating slot. */
+   if (     narrow
          || s->lent
 #ifdef HAVE_THREADS
          || video_driver_thread_wrapper_active()
 #endif
       )
    {
-      if (!gfx_surface_slot_writable(s, 0))
+      if (!gfx_surface_slot_writable(s, slot))
       {
          GFX_INSTR_INC(GFX_INSTR_SUBMIT_BUSY);
          return GFX_SURFACE_SUBMIT_BUSY;
       }
-      GFX_INSTR_INC(GFX_INSTR_SUBMIT_COPY);
       {
          unsigned y;
          size_t row = (size_t)VIDEO_SCALE_W(s->dims) * IMAGE_PIXFMT_BPP(s->pixfmt);
-         if (s->pitch[0] == row)
-            memcpy(s->slots[0], pixels, row * VIDEO_SCALE_H(s->dims));
+         if (narrow)
+         {
+            /* Read the caller's cached pixels once and convert straight
+             * into the slot, including a driver's padded upload loan. */
+            if (s->pitch[slot] == row)
+               image_texture_narrow_10bit_row(s->slots[slot],
+                     (const uint32_t*)pixels,
+                     (size_t)VIDEO_SCALE_W(s->dims) * VIDEO_SCALE_H(s->dims), rgba);
+            else
+               for (y = 0; y < VIDEO_SCALE_H(s->dims); y++)
+                  image_texture_narrow_10bit_row(
+                     (uint32_t*)((uint8_t*)s->slots[slot] + (size_t)y * s->pitch[slot]),
+                     (const uint32_t*)pixels + (size_t)y * VIDEO_SCALE_W(s->dims),
+                     VIDEO_SCALE_W(s->dims), rgba);
+            s->inflight_slot = slot;
+            r = gfx_surface_prepare(s, s->slots[slot], IMAGE_PIXFMT_8888,
+                  rgba, true, &fmt)
+               ? gfx_surface_submit_img(s, slot, fmt) : GFX_SURFACE_SUBMIT_FAILED;
+            if (r == GFX_SURFACE_SUBMIT_DONE)
+               gfx_surface_lend(s, slot);
+            gfx_surface_count(r);
+            return r;
+         }
+         GFX_INSTR_INC(GFX_INSTR_SUBMIT_COPY);
+         if (s->pitch[slot] == row)
+            memcpy(s->slots[slot], pixels, row * VIDEO_SCALE_H(s->dims));
          else
             for (y = 0; y < VIDEO_SCALE_H(s->dims); y++)
-               memcpy((uint8_t*)s->slots[0] + (size_t)y * s->pitch[0],
+               memcpy((uint8_t*)s->slots[slot] + (size_t)y * s->pitch[slot],
                      (const uint8_t*)pixels + (size_t)y * row, row);
       }
-      return gfx_surface_submit(s, 0, rgba);
+      return gfx_surface_submit(s, slot, rgba);
    }
 
    r = gfx_surface_prepare(s, pixels, s->pixfmt, rgba, false, &fmt)
       ? gfx_surface_upload_sync(s, fmt)
       : GFX_SURFACE_SUBMIT_FAILED;
+   gfx_surface_count(r);
+   return r;
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_pixels(gfx_surface_t *s,
+      const void *pixels, bool rgba)
+{
+   return gfx_surface_submit_pixels_slot(s, pixels, rgba, 0);
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_pixels_held(gfx_surface_t *s, unsigned slot,
+      const void *pixels, bool rgba)
+{
+   enum gfx_surface_submit_result r;
+   uint8_t fmt;
+   if (!s || !pixels || !s->num_slots || slot >= s->num_slots)
+      return GFX_SURFACE_SUBMIT_FAILED;
+   if (s->inflight)
+      return GFX_SURFACE_SUBMIT_BUSY;
+   if (GFX_SURFACE_IS_PLANAR(s))
+   {
+      gfx_surface_planes_t p;
+      gfx_surface_planes_of(s, pixels, &p);
+      return gfx_surface_submit_planes_held(s, slot, &p, rgba);
+   }
+   if (s->lent || gfx_surface_must_narrow(s->pixfmt))
+      return gfx_surface_submit_pixels_slot(s, pixels, rgba, slot);
+   r = gfx_surface_prepare(s, pixels, s->pixfmt, rgba, false, &fmt)
+      ? gfx_surface_submit_img(s, slot, fmt) : GFX_SURFACE_SUBMIT_FAILED;
    gfx_surface_count(r);
    return r;
 }
@@ -949,13 +1090,14 @@ void gfx_surface_set_yuv(gfx_surface_t *s, unsigned flags)
             | IMAGE_YUV_FLAG_FULL_RANGE | IMAGE_YUV_FLAG_BT709));
 }
 
-enum gfx_surface_submit_result gfx_surface_submit_planes(gfx_surface_t *s,
-      const gfx_surface_planes_t *p, bool rgba)
+static enum gfx_surface_submit_result gfx_surface_submit_planes_internal(gfx_surface_t *s,
+      const gfx_surface_planes_t *p, bool rgba, bool held, unsigned slot)
 {
    enum gfx_surface_submit_result r;
    uint8_t fmt;
 
-   if (!s || !GFX_SURFACE_IS_PLANAR(s) || !p)
+   if (!s || !GFX_SURFACE_IS_PLANAR(s) || !p
+         || (held && slot >= (s->num_slots ? s->num_slots : 1)))
    {
       GFX_INSTR_INC(GFX_INSTR_SUBMIT_FAILED);
       return GFX_SURFACE_SUBMIT_FAILED;
@@ -967,10 +1109,9 @@ enum gfx_surface_submit_result gfx_surface_submit_planes(gfx_surface_t *s,
       return GFX_SURFACE_SUBMIT_BUSY;
    }
 #ifdef HAVE_THREADS
-   /* The video thread reads planes after this returns, and these are
-    * the caller's: into slot 0 with them. A conversion needs no copy,
-    * its result being the surface's. */
-   if (     video_driver_thread_wrapper_active()
+   /* Without a lease the video thread needs its own planes. CPU
+    * conversion already writes into the surface's owned buffer. */
+   if (     !held && video_driver_thread_wrapper_active()
          && video_driver_supports_texture_format(TEXTURE_GPU_FORMAT_YUV420))
    {
       if (!gfx_surface_slot_writable(s, 0))
@@ -982,12 +1123,26 @@ enum gfx_surface_submit_result gfx_surface_submit_planes(gfx_surface_t *s,
       gfx_surface_planes_copy(s, p, s->slots[0]);
       return gfx_surface_submit(s, 0, rgba);
    }
+#else
+   (void)held;
 #endif
    r = gfx_surface_planar(s, p, rgba, &fmt)
-      ? gfx_surface_submit_img(s, 0, fmt)
+      ? gfx_surface_submit_img(s, slot, fmt)
       : GFX_SURFACE_SUBMIT_FAILED;
    gfx_surface_count(r);
    return r;
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_planes(gfx_surface_t *s,
+      const gfx_surface_planes_t *p, bool rgba)
+{
+   return gfx_surface_submit_planes_internal(s, p, rgba, false, 0);
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_planes_held(gfx_surface_t *s, unsigned slot,
+      const gfx_surface_planes_t *p, bool rgba)
+{
+   return gfx_surface_submit_planes_internal(s, p, rgba, true, slot);
 }
 
 enum gfx_surface_submit_result gfx_surface_submit_external(gfx_surface_t *s,
@@ -1025,6 +1180,52 @@ enum gfx_surface_submit_result gfx_surface_submit_external(gfx_surface_t *s,
    {
       s->payload      = NULL;
       s->payload_free = NULL;
+   }
+   gfx_surface_count(r);
+   return r;
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_compressed(
+      gfx_surface_t *s, struct texture_image *img,
+      gfx_surface_release_t release, void *user)
+{
+   enum gfx_surface_submit_result r = GFX_SURFACE_SUBMIT_FAILED;
+   uintptr_t tex                    = 0;
+
+   if (     !s || s->num_slots || !img || !img->compressed
+         || !video_driver_supports_texture_format(img->compressed->format))
+   {
+      gfx_surface_count(r);
+      return r;
+   }
+   if (s->inflight)
+   {
+      GFX_INSTR_INC(GFX_INSTR_SUBMIT_BUSY);
+      return GFX_SURFACE_SUBMIT_BUSY;
+   }
+   s->release = release;
+   s->user    = user;
+   s->dims    = VIDEO_SCALE_PACK(img->width, img->height);
+   s->fmt     = GFX_SURFACE_FMT_NONE;
+#ifdef HAVE_THREADS
+   if (video_driver_thread_wrapper_active())
+   {
+      /* the payload stays the caller's until the completion */
+      if (gfx_surface_post_compressed(s, img))
+      {
+         r = GFX_SURFACE_SUBMIT_QUEUED;
+         gfx_surface_count(r);
+         return r;
+      }
+   }
+#endif
+   if (video_driver_texture_load(img, s->filter, &tex) && tex)
+   {
+      if (s->handle)
+         gfx_surface_unload(&s->handle);
+      s->handle         = tex;
+      s->texture_filter = s->filter;
+      r                 = GFX_SURFACE_SUBMIT_DONE;
    }
    gfx_surface_count(r);
    return r;
@@ -1139,6 +1340,20 @@ bool gfx_surface_submit_image(gfx_surface_t *s, struct texture_image *img)
    }
 
 #ifdef HAVE_THREADS
+   /* A payload the driver samples: posted, the image the surface's
+    * until the completion */
+   if (     img->compressed && !img->pixels
+         && video_driver_thread_wrapper_active()
+         && task_is_on_main_thread()
+         && video_driver_supports_texture_format(img->compressed->format))
+   {
+      s->payload      = img;
+      s->payload_free = gfx_surface_image_free;
+      if (gfx_surface_post_compressed(s, img))
+         return true;
+      s->payload      = NULL;
+      s->payload_free = NULL;
+   }
    if (     img->pixels && !img->compressed
          && VIDEO_SCALE_FITS(img->width, img->height)
          && video_driver_thread_wrapper_active()
@@ -1388,14 +1603,6 @@ unsigned gfx_surface_submit_named(gfx_surface_t **slots, unsigned n,
    return done;
 }
 
-/* What the decode is told to answer to: the surface, and which of
- * its submits asked */
-typedef struct
-{
-   gfx_surface_t *s;
-   uint32_t gen;
-} gfx_surface_decode_t;
-
 /* Main thread, the decode done */
 static void gfx_surface_decoded(retro_task_t *task, void *task_data,
       void *user_data, const char *error)
@@ -1449,6 +1656,12 @@ static void gfx_surface_decoded(retro_task_t *task, void *task_data,
 bool gfx_surface_submit_path(gfx_surface_t *s, const char *path,
       bool supports_rgba)
 {
+   return gfx_surface_submit_path_capped(s, path, supports_rgba, 0);
+}
+
+bool gfx_surface_submit_path_capped(gfx_surface_t *s, const char *path,
+      bool supports_rgba, unsigned cap)
+{
    gfx_surface_decode_t *d;
 
    if (!s || !path || !*path || s->decoding == 0xff)
@@ -1458,7 +1671,7 @@ bool gfx_surface_submit_path(gfx_surface_t *s, const char *path,
    d->s   = s;
    d->gen = ++s->decode_gen;
    s->decoding++;
-   if (!task_push_image_load(path, supports_rgba, 0, 0,
+   if (!task_push_image_load(path, supports_rgba, 0, cap,
             gfx_surface_decoded, d))
    {
       s->decoding--;
@@ -1526,16 +1739,541 @@ bool gfx_surface_slot_writable(gfx_surface_t *s, unsigned slot)
    return true;
 }
 
-bool gfx_surface_free_adopt(gfx_surface_t *s, void *pixels)
+bool gfx_surface_free_adopt_payload(gfx_surface_t *s, void *payload,
+      gfx_surface_payload_free_t payload_free)
 {
-   if (s && s->inflight && !s->num_slots && pixels && !s->payload_free)
+   if (     s && s->inflight && !s->num_slots && payload && payload_free
+         && !s->payload_free)
    {
       GFX_INSTR_INC(GFX_INSTR_SURFACE_FREE);
-      s->payload      = pixels;
-      s->payload_free = free;
+      s->payload      = payload;
+      s->payload_free = payload_free;
       s->dying        = 1;
       return true;
    }
    gfx_surface_free(s);
    return false;
 }
+
+bool gfx_surface_free_adopt(gfx_surface_t *s, void *pixels)
+{
+   return gfx_surface_free_adopt_payload(s, pixels, free);
+}
+#endif
+
+#if !defined(GFX_SURFACE_ONLY) || defined(GFX_SURFACE_WITH_PLAYER)
+/* An animation's frames are linear scRGB half floats where the source
+ * is HDR and the driver offers such a texture (only while the output
+ * is HDR); the decoded planes, packed I420, where the source is 8-bit
+ * 4:2:0 SDR and the driver converts planes itself, so neither the
+ * decode nor the upload pays for RGB; 8888 everywhere else - a driver
+ * without the planar path keeps the decoder's SIMD conversion. */
+static int gfx_surface_player_start(void *user, unsigned width,
+      unsigned height, unsigned num_slots)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_requirements_t req;
+   bool have_req   = gfx_surface_query_requirements(0, &req);
+   uint32_t pixfmt = IMAGE_PIXFMT_8888;
+   gfx_surface_t *s;
+
+   if (!VIDEO_SCALE_FITS(width, height) || !num_slots)
+      return -1;
+   if (     have_req && (req.formats & IMAGE_PIXFMT_FP16)
+         && image_transfer_anim_stream_is_hdr(gsp->stream, gsp->type))
+      pixfmt = IMAGE_PIXFMT_FP16;
+   else if (have_req && (req.formats & IMAGE_PIXFMT_I420)
+         && image_transfer_anim_stream_can_planar(gsp->stream, gsp->type))
+      pixfmt = IMAGE_PIXFMT_I420;
+   /* Drawn no larger than the cap: the frame's planes into the
+    * player's own buffers, made the drawn size in present - into
+    * pixels on a driver that takes no planes (the conversion, the slot
+    * and the upload all that size, not the frame's), into planes that
+    * size on one that converts them itself (a quarter of a 4K frame's
+    * upload at 1080p, and of its texture) */
+   if (     (pixfmt == IMAGE_PIXFMT_8888 || pixfmt == IMAGE_PIXFMT_I420)
+         && gsp->downscale_cap
+         && num_slots && num_slots <= 2
+         && (width > gsp->downscale_cap || height > gsp->downscale_cap)
+         && image_transfer_anim_stream_can_planar(gsp->stream, gsp->type))
+   {
+      unsigned dw = gsp->downscale_cap, dh = gsp->downscale_cap, i;
+      size_t   sz = IMAGE_PIXFMT_FRAME_SIZE(IMAGE_PIXFMT_I420, width,
+            height);
+      if (width >= height)
+         dh = (unsigned)(((uint64_t)height * gsp->downscale_cap + width / 2) / width);
+      else
+         dw = (unsigned)(((uint64_t)width * gsp->downscale_cap + height / 2) / height);
+      if (!dw)
+         dw = 1;
+      if (!dh)
+         dh = 1;
+      for (i = 0; i < num_slots; i++)
+      {
+         free(gsp->downscale_yuv[i]);
+         if (!(gsp->downscale_yuv[i] = (uint8_t*)malloc(sz)))
+            break;
+      }
+      free(gsp->downscale_out_planes);
+      gsp->downscale_out_planes = pixfmt == IMAGE_PIXFMT_8888
+         ? (uint8_t*)malloc(IMAGE_YUV_SCALE_SCRATCH(dw, dh)) : NULL;
+      if (     i == num_slots
+            && (gsp->downscale_out_planes || pixfmt == IMAGE_PIXFMT_I420)
+            && (s = gsp->cb.surface(gsp->cb.user,
+                  VIDEO_SCALE_PACK(dw, dh), num_slots, pixfmt)))
+      {
+         s->padded     = 1;
+         gsp->rgba     = have_req && req.rgba;
+         gsp->threaded = num_slots > 1;
+         gsp->downscale_src_dims = VIDEO_SCALE_PACK(width, height);
+         /* Decoded in line, the decoder's own planes are read where
+          * they lie, in present, before the next decode: not packed
+          * into yuv[] first.  The made frame is the slot's, so nothing
+          * of the decoder's is held past present. */
+         return (gsp->rgba ? VIDEO_PLAYER_RGBA : 0) | VIDEO_PLAYER_I420
+              | (num_slots == 1
+                    ? VIDEO_PLAYER_BORROW_PLANES | VIDEO_PLAYER_BORROW_STRIDED
+                    : 0);
+      }
+      for (i = 0; i < 2; i++)
+      {
+         free(gsp->downscale_yuv[i]);
+         gsp->downscale_yuv[i] = NULL;
+      }
+      free(gsp->downscale_out_planes);
+      gsp->downscale_out_planes = NULL;
+      /* at its own size, as without the cap */
+   }
+   gsp->downscale_src_dims = 0;
+   if (!(s = gsp->cb.surface(gsp->cb.user,
+         VIDEO_SCALE_PACK(width, height), num_slots, pixfmt)))
+      return -1;
+   s->padded     = 1;
+   gsp->rgba     = have_req && req.rgba;
+   gsp->threaded = num_slots > 1;
+   return (gsp->hold_canvas && num_slots == 1 ? VIDEO_PLAYER_HOLD_CANVAS : 0)
+        | (gsp->hold_canvas && num_slots > 1 && !s->lent ? VIDEO_PLAYER_BORROW_PIXELS : 0)
+        | (gsp->rgba ? VIDEO_PLAYER_RGBA : 0)
+        | (s->pixfmt == IMAGE_PIXFMT_FP16 ? VIDEO_PLAYER_FP16 : 0)
+        | (s->pixfmt == IMAGE_PIXFMT_I420 ? VIDEO_PLAYER_I420 : 0)
+        | (s->pixfmt == IMAGE_PIXFMT_I420
+              && (gsp->hold_canvas || (num_slots == 1
+                    && !video_driver_thread_wrapper_active()))
+              ? VIDEO_PLAYER_BORROW_PLANES
+                 | (have_req && req.planar_strided ? VIDEO_PLAYER_BORROW_STRIDED : 0)
+              : 0);
+}
+
+/* On the worker a slot is taken until its job settles, so the memory
+ * stays even if the texture behind it is replaced, and a lent slot the
+ * GPU still reads is not handed out. On the polling thread the one
+ * slot is written only once the last frame is off to the video thread. */
+/* Frames on the GPU: an imported surface, converted by the driver. */
+static int gfx_surface_player_start_hw(void *user, unsigned width,
+      unsigned height, unsigned jobs)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_t *s;
+   gfx_surface_requirements_t req;
+   gsp->hw_output_pixfmt = IMAGE_PIXFMT_8888;
+   if (     gfx_surface_query_requirements(0, &req)
+         && (req.formats & IMAGE_PIXFMT_FP16)
+         && image_transfer_anim_stream_is_hdr(gsp->stream, gsp->type))
+      gsp->hw_output_pixfmt = IMAGE_PIXFMT_FP16;
+   if (!VIDEO_SCALE_FITS(width, height))
+      return VIDEO_PLAYER_HW_REFUSED;
+   if (!(s = gsp->cb.surface(gsp->cb.user,
+               VIDEO_SCALE_PACK(width, height), 0, IMAGE_PIXFMT_NV12)))
+      return -1;
+   if (!s->imported)
+      return VIDEO_PLAYER_HW_REFUSED;
+   gsp->hw_confirmed = false;
+   gsp->threaded = jobs > 1;
+   return 0;
+}
+
+/* A GPU frame to the driver. One not taken is the player's to give
+ * back, but on the worker it is offered again, as a slot's frame is;
+ * one decoded in line that the driver dropped is passed over here. */
+static enum video_player_present gfx_surface_player_present_hw(
+      gfx_surface_player_t *gsp, gfx_surface_t *s,
+      const video_player_frame_t *fr)
+{
+   video_frame_import_t imp;
+   const video_hw_frame_t *hw = fr->hw;
+
+   uint32_t pixfmt = hw->pixfmt ? hw->pixfmt : IMAGE_PIXFMT_NV12;
+   if (pixfmt != IMAGE_PIXFMT_NV12 && pixfmt != IMAGE_PIXFMT_P010
+         && pixfmt != IMAGE_PIXFMT_YUV8_FP16 && pixfmt != IMAGE_PIXFMT_YUV10_FP16)
+      return VIDEO_PLAYER_PRESENT_FAILED;
+
+   imp.image      = hw->image;
+   imp.plane_views[0] = hw->plane_views[0];
+   imp.plane_views[1] = hw->plane_views[1];
+   imp.wait       = hw->wait;
+   imp.wait_value = hw->wait_value;
+   imp.done       = hw->done;
+   imp.done_value = hw->done_value;
+   imp.pixfmt     = pixfmt;
+   imp.output_pixfmt = gsp->hw_output_pixfmt;
+   imp.dims       = VIDEO_SCALE_PACK(hw->width, hw->height);
+   imp.layout     = hw->layout;
+   imp.yuv        = hw->yuv;
+   imp.color      = hw->color;
+   imp.array_slice = hw->array_slice;
+   imp.crop_x = hw->crop_x;
+   imp.crop_y = hw->crop_y;
+   imp.abandon    = hw->abandon;
+   imp.owner      = hw->owner;
+   switch (gfx_surface_submit_import(s, &imp))
+   {
+      case GFX_SURFACE_SUBMIT_DONE:
+         gsp->hw_confirmed = true;
+         gsp->cb.shown(gsp->cb.user, s);
+         return VIDEO_PLAYER_PRESENT_DONE;
+      case GFX_SURFACE_SUBMIT_QUEUED:
+         gsp->hw_slot   = fr->slot;
+         gsp->hw_resent = false;
+         return VIDEO_PLAYER_PRESENT_QUEUED;
+      case GFX_SURFACE_SUBMIT_BUSY:
+         return VIDEO_PLAYER_PRESENT_BUSY;
+      case GFX_SURFACE_SUBMIT_DROPPED:
+         /* A dropped conversion did not reach the texture. Retain a movie's
+          * inline lease for retry too; never confirm an unshown first frame. */
+         return VIDEO_PLAYER_PRESENT_BUSY;
+      default:
+         break;
+   }
+   return VIDEO_PLAYER_PRESENT_FAILED;
+}
+
+static uint32_t *gfx_surface_player_slot_begin(void *user, unsigned slot)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_t *s          = (gfx_surface_t*)*gsp->surface;
+   /* capped: the planes into the player's own buffer, the slot
+    * written in present */
+   if (gsp->downscale_src_dims)
+      return slot < 2 ? (uint32_t*)gsp->downscale_yuv[slot] : NULL;
+   if (!s || !gfx_surface_slot_writable(s, slot))
+      return NULL;
+   if (gsp->threaded)
+      return gfx_surface_slot_begin(s, slot);
+   if (s->inflight)
+      return NULL;
+   return s->slots[slot];
+}
+
+static unsigned gfx_surface_player_slot_stride(void *user, unsigned slot)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_t *s = (gfx_surface_t*)*gsp->surface;
+   size_t stride;
+   unsigned bpp;
+   if (gsp->downscale_src_dims)
+      return VIDEO_SCALE_W(gsp->downscale_src_dims);   /* tight planes */
+   if (!s || slot >= s->num_slots)
+      return 0;
+   bpp = IMAGE_PIXFMT_BPP(s->pixfmt);
+   stride = s->pitch[slot] / bpp;
+   if (s->pitch[slot] % bpp || stride > UINT32_MAX)
+      return 0;
+   return (unsigned)stride;
+}
+
+static void gfx_surface_player_slot_end(void *user, unsigned slot)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_t *s          = (gfx_surface_t*)*gsp->surface;
+   if (s && !gsp->downscale_src_dims)
+      gfx_surface_slot_end(s, slot);
+}
+
+/* A capped frame's planes made the surface's size in its slot: into
+ * pixels, or for a planar surface into its packed planes.  Main
+ * thread; false while the slot is not to be written. */
+static bool gfx_surface_player_scale(gfx_surface_player_t *gsp,
+      gfx_surface_t *s, const video_player_frame_t *fr)
+{
+   unsigned sw = VIDEO_SCALE_W(gsp->downscale_src_dims);
+   unsigned sh = VIDEO_SCALE_H(gsp->downscale_src_dims);
+   unsigned cw = (sw + 1) >> 1;
+   unsigned flags = fr->yuv | (gsp->rgba ? IMAGE_YUV_FLAG_RGBA : 0);
+   const uint8_t *y, *cb, *cr;
+   unsigned ys, cbs, crs, step = 1;
+   uint32_t *dst;
+   if (     fr->slot >= s->num_slots || fr->slot >= 2
+         || ((!gsp->threaded || GFX_SURFACE_IS_PLANAR(s)) && s->inflight)
+         || !gfx_surface_slot_writable(s, fr->slot))
+      return false;
+   if (fr->planar)
+   {
+      y    = fr->planar->planes[0];
+      cb   = fr->planar->planes[1];
+      cr   = fr->planar->planes[2];
+      ys   = fr->planar->strides[0];
+      cbs  = fr->planar->strides[1];
+      crs  = fr->planar->strides[2];
+      step = fr->planar->chroma_step;
+   }
+   else
+   {
+      y   = gsp->downscale_yuv[fr->slot];
+      cb  = y + (size_t)sw * sh;
+      cr  = cb + (size_t)cw * ((sh + 1) >> 1);
+      ys  = sw;
+      cbs = crs = cw;
+   }
+   if (!(dst = gfx_surface_slot_begin(s, fr->slot)))
+      return false;
+   if (GFX_SURFACE_IS_PLANAR(s))
+   {
+      /* the frame's colour space, read by the submit that takes it;
+       * none is in flight (that one keeps its own) */
+      gfx_surface_set_yuv(s, fr->yuv);
+      image_yuv_420_scale_i420((uint8_t*)dst, VIDEO_SCALE_W(s->dims),
+            VIDEO_SCALE_H(s->dims), y, ys, cb, cbs, cr, crs, step, sw, sh);
+   }
+   else
+      image_yuv_420_scale_rgb32(dst, (unsigned)(s->pitch[fr->slot] / 4),
+            VIDEO_SCALE_W(s->dims), VIDEO_SCALE_H(s->dims),
+            y, ys, cb, cbs, cr, crs, step, sw, sh, flags, gsp->downscale_out_planes);
+   gfx_surface_slot_end(s, fr->slot);
+   return true;
+}
+
+static enum video_player_present gfx_surface_player_present(void *user,
+      const video_player_frame_t *fr)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   gfx_surface_t *s          = (gfx_surface_t*)*gsp->surface;
+   enum gfx_surface_submit_result res;
+
+   if (!s)
+   {
+      /* a GPU frame waits on the worker; in line the player gives
+       * it back */
+      return fr->hw ? VIDEO_PLAYER_PRESENT_BUSY
+                    : VIDEO_PLAYER_PRESENT_FAILED;
+   }
+   if (fr->hw)
+      return gfx_surface_player_present_hw(gsp, s, fr);
+   if (gsp->downscale_src_dims)
+   {
+      if (!gfx_surface_player_scale(gsp, s, fr))
+         return VIDEO_PLAYER_PRESENT_BUSY;
+      res = gfx_surface_submit(s, fr->slot, gsp->rgba);
+   }
+   else
+   {
+      /* the frame's colour space, read by the submit that takes it; one
+       * still in flight answers BUSY and keeps its own */
+      if (GFX_SURFACE_IS_PLANAR(s) && !s->inflight)
+         gfx_surface_set_yuv(s, fr->yuv);
+      if (fr->planar)
+      {
+         gfx_surface_planes_t planes;
+         unsigned i;
+         for (i = 0; i < 3; i++)
+         {
+            planes.planes[i] = fr->planar->planes[i];
+            planes.strides[i] = fr->planar->strides[i];
+         }
+         planes.chroma_step = fr->planar->chroma_step;
+         res = gsp->hold_canvas
+            ? gfx_surface_submit_planes_held(s, fr->slot, &planes, gsp->rgba)
+            : gfx_surface_submit_planes(s, &planes, gsp->rgba);
+      }
+      else
+         res = fr->pixels
+            ? (gsp->hold_canvas
+                  ? gfx_surface_submit_pixels_held(s, fr->slot, fr->pixels, gsp->rgba)
+                  : gfx_surface_submit_pixels(s, fr->pixels, gsp->rgba))
+            : gfx_surface_submit(s, fr->slot, gsp->rgba);
+   }
+   switch (res)
+   {
+      case GFX_SURFACE_SUBMIT_DONE:
+         gsp->cb.shown(gsp->cb.user, s);
+         return VIDEO_PLAYER_PRESENT_DONE;
+      case GFX_SURFACE_SUBMIT_QUEUED:
+         return VIDEO_PLAYER_PRESENT_QUEUED;
+      case GFX_SURFACE_SUBMIT_BUSY:
+         return VIDEO_PLAYER_PRESENT_BUSY;
+      case GFX_SURFACE_SUBMIT_DROPPED:
+         /* the worker's frame waits in its slot for the next try; one
+          * decoded in line is passed over, the next is already due */
+         return gsp->threaded
+            ? VIDEO_PLAYER_PRESENT_BUSY : VIDEO_PLAYER_PRESENT_DONE;
+      default:
+         break;
+   }
+   /* nothing uploaded: the frame is gone, the playback goes on */
+   return VIDEO_PLAYER_PRESENT_DONE;
+}
+
+static bool gfx_surface_player_feed(void *user)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   return gsp->cb.feed(gsp->cb.feed_user);
+}
+
+static void gfx_surface_player_decoded(void *user, enum video_player_how how)
+{
+   (void)user;
+   GFX_INSTR_INC(GFX_INSTR_ANIM_FRAME);
+   switch (how)
+   {
+      case VIDEO_PLAYER_DIRECT:
+         GFX_INSTR_INC(GFX_INSTR_ANIM_DIRECT);
+         break;
+      case VIDEO_PLAYER_COPY:
+         GFX_INSTR_INC(GFX_INSTR_ANIM_COPY);
+         break;
+      case VIDEO_PLAYER_SWIZZLE:
+         GFX_INSTR_INC(GFX_INSTR_ANIM_SWIZZLE);
+         break;
+      default:
+         break;
+   }
+}
+
+static int gfx_surface_player_restart_software(void *user)
+{
+   gfx_surface_player_t *gsp = (gfx_surface_player_t*)user;
+   return image_transfer_anim_stream_stop_hw(gsp->stream, gsp->type) ? 1 : -1;
+}
+
+gfx_surface_player_t *gfx_surface_player_new(void *stream,
+      enum image_type_enum type, int loop_count, void **surface,
+      const gfx_surface_player_cbs_t *cb, unsigned flags)
+{
+   video_player_sink_t sink;
+   gfx_surface_player_t *gsp;
+   settings_t *settings = config_get_ptr();
+   bool hardware = (flags & GFX_SURFACE_PLAYER_GPU)
+      && (!settings || settings->uints.video_hw_decode != VIDEO_HW_DECODE_OFF);
+
+   if (!surface || !cb || !cb->surface || !cb->shown)
+      return NULL;
+   if (!(gsp = (gfx_surface_player_t*)calloc(1, sizeof(*gsp))))
+      return NULL;
+   /* Snapshot policy on the polling owner, before any decoder work. */
+   sink.start_hw   = hardware ? gfx_surface_player_start_hw : NULL;
+   gsp->hold_canvas = (flags & GFX_SURFACE_PLAYER_HOLD_CANVAS) != 0;
+   flags          &= ~(GFX_SURFACE_PLAYER_GPU | GFX_SURFACE_PLAYER_HOLD_CANVAS);
+   gsp->stream     = stream;
+   gsp->type       = type;
+   gsp->surface    = surface;
+   gsp->cb         = *cb;
+   sink.user       = gsp;
+   sink.start      = gfx_surface_player_start;
+   sink.slot_begin = gfx_surface_player_slot_begin;
+   sink.slot_stride = gfx_surface_player_slot_stride;
+   sink.slot_end   = gfx_surface_player_slot_end;
+   sink.present    = gfx_surface_player_present;
+   sink.feed       = cb->feed ? gfx_surface_player_feed : NULL;
+   sink.decoded    = gfx_surface_player_decoded;
+   if (!(gsp->vp = video_player_new(stream, type, loop_count, &sink,
+         flags)))
+   {
+      free(gsp);
+      return NULL;
+   }
+   video_player_set_hw_fallback(gsp->vp,
+         gfx_surface_player_restart_software, gsp);
+   return gsp;
+}
+
+void gfx_surface_player_free(gfx_surface_player_t *gsp)
+{
+   if (!gsp)
+      return;
+   video_player_free(gsp->vp);
+   free(gsp->downscale_yuv[0]);
+   free(gsp->downscale_yuv[1]);
+   free(gsp->downscale_out_planes);
+   free(gsp);
+}
+
+void gfx_surface_player_set_cap(gfx_surface_player_t *gsp, unsigned cap)
+{
+   if (gsp)
+      gsp->downscale_cap = cap;
+}
+
+bool gfx_surface_player_release(gfx_surface_player_t *gsp,
+      gfx_surface_t *s, unsigned slot)
+{
+   if (s->imported)
+   {
+      bool refused = true;
+#ifdef HAVE_THREADS
+      refused = s->node.kind == VIDEO_THREAD_ASYNC_IMPORT && !s->node.dropped;
+#endif
+      /* sent again once; then, or with the player gone, the frame
+       * goes back to its decoder unread */
+      if (s->dropped)
+      {
+         if (gsp && !gsp->hw_resent)
+         {
+            enum gfx_surface_submit_result r =
+                  gfx_surface_submit_import(s, &s->import);
+            if (r == GFX_SURFACE_SUBMIT_QUEUED)
+            {
+               gsp->hw_resent = true;
+               return true;
+            }
+            if (r == GFX_SURFACE_SUBMIT_DONE)
+               s->dropped = 0;
+            else if (r == GFX_SURFACE_SUBMIT_DROPPED)
+               refused = false;
+            else if (r == GFX_SURFACE_SUBMIT_FAILED)
+               refused = true;
+         }
+         if (s->dropped && s->import.abandon)
+            s->import.abandon(s->import.owner, s->import.done,
+                  s->import.done_value);
+      }
+      if (gsp)
+      {
+         if (!s->dropped)
+            gsp->hw_confirmed = true;
+         else if (refused && !gsp->hw_confirmed)
+            video_player_request_software(gsp->vp);
+         video_player_slot_released(gsp->vp, gsp->hw_slot);
+      }
+      return false;
+   }
+   /* Only a two-slot surface is fed by the worker, whose frame sits in
+    * its slot until shown; a frame decoded in line has a successor due
+    * already. */
+   if (s->dropped && s->num_slots > 1)
+   {
+      enum gfx_surface_submit_result r;
+      bool rgba = gsp ? gsp->rgba : gfx_surface_wants_rgba();
+      if (gsp && gsp->hold_canvas && s->img.planar)
+      {
+         gfx_surface_planes_t planes;
+         unsigned i;
+         for (i = 0; i < 3; i++)
+         {
+            planes.planes[i] = s->planar.planes[i];
+            planes.strides[i] = s->planar.strides[i];
+         }
+         planes.chroma_step = s->planar.chroma_step;
+         gfx_surface_set_yuv(s, s->planar.yuv);
+         r = gfx_surface_submit_planes_held(s, slot, &planes, rgba);
+      }
+      else if (gsp && gsp->hold_canvas && s->img.pixels
+            && s->img.pixels != s->slots[slot])
+         r = gfx_surface_submit_pixels_held(s, slot, s->img.pixels, rgba);
+      else
+         r = gfx_surface_submit(s, slot, rgba);
+      if (r == GFX_SURFACE_SUBMIT_QUEUED) return true;
+   }
+   if (gsp)
+      video_player_slot_released(gsp->vp, slot);
+   return false;
+}
+#endif

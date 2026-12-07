@@ -531,6 +531,10 @@ void gfx_widget_set_load_content_progress(int8_t progress);
 
 void gfx_widgets_frame(void *data);
 
+/* The idle logo: @texture centred at a quarter of the frame's shorter
+ * side. @data is the frame's video_frame_info_t. */
+void gfx_widgets_draw_idle_logo(void *data, uintptr_t texture);
+
 #ifdef HAVE_THREADS
 /* Threaded video worker, before the driver's frame: what the runloop
  * does for the widgets without the wrapper, less the layout. */
@@ -548,6 +552,11 @@ void gfx_widgets_status_text_to_frame(void *data, char *status_text);
 void gfx_widgets_iterate_main(void);
 #endif
 
+/* dims at display_aspect, same height: what the widgets lay out at
+ * at a super resolution; dims when display_aspect is 0 or dims is
+ * less than twice that wide */
+unsigned gfx_widgets_layout_dims(unsigned dims, float display_aspect);
+
 /* The scale the widgets lay out at, from the settings, for @dims */
 float gfx_widgets_scale_factor(void *data_disp, void *settings_data,
       unsigned dims, bool fullscreen);
@@ -564,6 +573,18 @@ extern const gfx_widget_t gfx_widget_generic_message;
 extern const gfx_widget_t gfx_widget_libretro_message;
 extern const gfx_widget_t gfx_widget_progress_message;
 extern const gfx_widget_t gfx_widget_load_content_animation;
+extern const gfx_widget_t gfx_widget_camera_pip;
+
+/* Main thread, once a frame: the camera's picture-in-picture over
+ * running content, fed while the settings ask for it and a widget pass
+ * is drawn - the widgets' own (@widgets_active), or one the video
+ * driver draws for the picture alone - stopped otherwise. */
+void gfx_widget_camera_pip_update(bool widgets_active);
+/* Whether the picture is up: any thread */
+bool gfx_widget_camera_pip_showing(void);
+/* Main thread: the picture and its camera gone, before the video
+ * driver its texture belongs to. */
+void gfx_widget_camera_pip_stop(void);
 
 #ifdef HAVE_NETWORKING
 extern const gfx_widget_t gfx_widget_netplay_chat;

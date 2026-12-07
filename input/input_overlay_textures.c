@@ -34,19 +34,61 @@
 #include "input_overlay.h"
 #include "../gfx/gfx_instrument.h"
 #include "../gfx/gfx_surface.h"
-#include "../gfx/gfx_surface_player.h"
 #include "../gfx/video_driver.h"
 #ifdef HAVE_THREADS
 #include "../gfx/video_thread_wrapper.h"
 #endif
 
-/* Every image of the pack still has the pixels it was decoded to. */
+/* Every image of the pack still has what it was decoded to: pixels,
+ * or the BCn payload of a DDS. */
 static bool input_overlay_has_pixels(const input_overlay_t *ol)
 {
    size_t i;
    for (i = 0; i < ol->num_images; i++)
-      if (!ol->images[i] || !ol->images[i]->pixels)
+      if (     !ol->images[i]
+            || (!ol->images[i]->pixels && !ol->images[i]->compressed))
          return false;
+   return true;
+}
+
+/* Image @u was decoded from its payload: every copy of it gets the
+ * pixels, so a page entry matches its image either way. */
+static void input_overlay_share_pixels(input_overlay_t *ol, size_t u)
+{
+   size_t i, j;
+   const struct texture_compressed *tc = ol->images[u]->compressed;
+   uint32_t *pixels                    = ol->images[u]->pixels;
+   for (i = 0; i < ol->size; i++)
+   {
+      struct overlay *o = &ol->overlays[i];
+      for (j = 0; j < o->load_images_size; j++)
+         if (o->load_images[j].compressed == tc)
+            o->load_images[j].pixels = pixels;
+      if (o->image.compressed == tc)
+         o->image.pixels = pixels;
+      for (j = 0; j < o->size; j++)
+         if (o->descs[j].image.compressed == tc)
+            o->descs[j].image.pixels = pixels;
+   }
+}
+
+/* Decode to pixels the BCn images the driver cannot sample, or with
+ * @all every one of them, for load(). False when one will not decode. */
+static bool input_overlay_realize(input_overlay_t *ol, bool all)
+{
+   size_t i;
+   for (i = 0; i < ol->num_images; i++)
+   {
+      struct texture_image *img = ol->images[i];
+      if (!img || !img->compressed || img->pixels)
+         continue;
+      if (     !all
+            && gfx_surface_supports_compressed(img->compressed->format))
+         continue;
+      if (!image_texture_realize_rgba(img))
+         return false;
+      input_overlay_share_pixels(ol, i);
+   }
    return true;
 }
 
@@ -69,6 +111,32 @@ static void input_overlay_forget_pixels(input_overlay_t *ol,
          if (o->descs[j].image.pixels == pixels)
             o->descs[j].image.pixels = NULL;
    }
+}
+
+static void input_overlay_forget_compressed(input_overlay_t *ol,
+      const struct texture_compressed *tc)
+{
+   size_t i, j;
+   for (i = 0; i < ol->size; i++)
+   {
+      struct overlay *o = &ol->overlays[i];
+      for (j = 0; j < o->load_images_size; j++)
+         if (o->load_images[j].compressed == tc)
+            o->load_images[j].compressed = NULL;
+      if (o->image.compressed == tc)
+         o->image.compressed = NULL;
+      for (j = 0; j < o->size; j++)
+         if (o->descs[j].image.compressed == tc)
+            o->descs[j].image.compressed = NULL;
+   }
+}
+
+static void input_overlay_compressed_free(void *payload)
+{
+   struct texture_image img;
+   memset(&img, 0, sizeof(img));
+   img.compressed = (struct texture_compressed*)payload;
+   image_texture_free(&img);
 }
 
 void input_overlay_anim_stop(input_overlay_t *ol)
@@ -106,18 +174,44 @@ void input_overlay_release_textures(input_overlay_t *ol)
        * without pixels, as after input_overlay_drop_pixels(). */
       for (i = 0; i < ol->num_images; i++)
       {
-         uint32_t *pixels = ol->images[i] ? ol->images[i]->pixels : NULL;
-         if (gfx_surface_free_adopt((gfx_surface_t*)ol->surfaces[i], pixels))
+         bool atlas       = ol->anim_2frame
+            && ol->anim_2frame[i] == INPUT_OVERLAY_2FRAME_ATLAS;
+         uint32_t *pixels = atlas ? ol->anim_2frame_pix[i]
+            : ol->images[i] ? ol->images[i]->pixels : NULL;
+         /* what a compressed upload still out reads */
+         struct texture_compressed *tc = ol->surfaces[i]
+            ? ((gfx_surface_t*)ol->surfaces[i])->img.compressed : NULL;
+         if (tc)
          {
-            input_overlay_forget_pixels(ol, pixels);
-            ol->images[i]->pixels = NULL;
+            /* likewise the payload of a compressed one */
+            if (gfx_surface_free_adopt_payload(
+                     (gfx_surface_t*)ol->surfaces[i], tc,
+                     input_overlay_compressed_free))
+               input_overlay_forget_compressed(ol, tc);
          }
+         else if (gfx_surface_free_adopt((gfx_surface_t*)ol->surfaces[i],
+                  pixels))
+         {
+            if (atlas)
+               ol->anim_2frame_pix[i] = NULL;
+            else
+            {
+               input_overlay_forget_pixels(ol, pixels);
+               ol->images[i]->pixels = NULL;
+            }
+         }
+         /* asked again at the next upload */
+         if (atlas)
+            ol->anim_2frame[i] = INPUT_OVERLAY_2FRAME_PAIR;
       }
       free(ol->surfaces);
       ol->surfaces = NULL;
    }
    for (i = 0; i < ol->size; i++)
-      ol->overlays[i].textures = NULL;
+   {
+      ol->overlays[i].textures       = NULL;
+      ol->overlays[i].texture_images = NULL;
+   }
    free(ol->page_textures);
    ol->page_textures = NULL;
 }
@@ -182,12 +276,65 @@ static bool input_overlay_submit_textures(input_overlay_t *ol)
    for (i = 0; i < ol->num_images; i++)
    {
       gfx_surface_src_t src;
+      gfx_surface_t *s;
       bool animated    = ol->anim_stream && ol->anim_stream[i];
+      /* A two-frame image as one texture with both frames stacked, a
+       * press then moving its rectangle: where the driver can move it,
+       * and the stack is no taller than a console's textures go. */
+      unsigned rows    = INPUT_OVERLAY_2FRAME_ROWS(ol->images[i]->height);
+      bool atlas       = animated
+         && ol->anim_2frame && ol->anim_2frame[i]
+         && ol->anim_2frame_pix[i]
+         && ol->iface && ol->iface->tex_geom
+         && rows <= 1024
+         && VIDEO_SCALE_FITS(ol->images[i]->width, rows);
+      if (atlas)
+      {
+         s = gfx_surface_new_static(
+               VIDEO_SCALE_PACK(ol->images[i]->width, rows),
+               TEXTURE_FILTER_LINEAR);
+         GFX_INSTR_INC(GFX_INSTR_OVERLAY_UPLOAD);
+         ol->surfaces[i]  = s;
+         if (!s)
+            return false;
+         ol->anim_2frame[i]     = INPUT_OVERLAY_2FRAME_ATLAS;
+         ol->anim_2frame_cur[i] = 0;
+         src.pixels       = ol->anim_2frame_pix[i];
+         src.payload      = NULL;
+         src.payload_free = NULL;
+         src.pixfmt       = IMAGE_PIXFMT_8888;
+         src.rgba         = ol->images[i]->supports_rgba;
+         if (gfx_surface_submit_external(s, &src, NULL, NULL)
+               == GFX_SURFACE_SUBMIT_FAILED)
+            return false;
+         continue;
+      }
+      /* A BCn image the driver samples goes up as it is */
+      if (!animated && ol->images[i]->compressed && !ol->images[i]->pixels)
+      {
+         s = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+         GFX_INSTR_INC(GFX_INSTR_OVERLAY_UPLOAD);
+         ol->surfaces[i]  = s;
+         if (     !s
+               || gfx_surface_submit_compressed(s, ol->images[i], NULL,
+                     NULL) == GFX_SURFACE_SUBMIT_FAILED)
+            return false;
+         /* the driver refused it and it was decoded */
+         if (ol->images[i]->pixels)
+         {
+            input_overlay_share_pixels(ol, i);
+            GFX_INSTR_ADD(GFX_INSTR_OVERLAY_PIXEL_KIB,
+                  (int)(((size_t)ol->images[i]->width
+                        * ol->images[i]->height
+                        * sizeof(uint32_t)) >> 10));
+         }
+         continue;
+      }
       /* One slot: a frame is composed here and submitted immediately,
        * and a surface with a submit in flight refuses every slot, so
        * a second one could never be reached - it would be a frame's
        * worth of memory per animated image, for nothing. */
-      gfx_surface_t *s = !VIDEO_SCALE_FITS(ol->images[i]->width,
+      s = !VIDEO_SCALE_FITS(ol->images[i]->width,
                ol->images[i]->height)
          ? NULL
          : animated
@@ -213,12 +360,10 @@ static bool input_overlay_submit_textures(input_overlay_t *ol)
          return false;
       if (animated)
       {
-         /* The first frame is already composed in the decoded image:
-          * it goes into a slot, and the stream advances from the
-          * second on the tick below. */
-         memcpy(s->slots[0], ol->images[i]->pixels,
-               VIDEO_SCALE_AREA(s->dims) * sizeof(uint32_t));
-         if (gfx_surface_submit(s, 0, ol->images[i]->supports_rgba)
+         /* The decoded image lives through this upload. Let the surface
+          * borrow it when it can consume pixels synchronously. */
+         if (gfx_surface_submit_pixels(s, ol->images[i]->pixels,
+                  ol->images[i]->supports_rgba)
                == GFX_SURFACE_SUBMIT_FAILED)
             return false;
          if (ol->anim_player)
@@ -280,6 +425,7 @@ static enum overlay_textures_state input_overlay_collect_textures(
       input_overlay_t *ol)
 {
    uintptr_t *tex;
+   uint32_t *images;
    size_t i, j, k, total = ol->num_images;
 
    for (i = 0; i < ol->num_images; i++)
@@ -296,8 +442,11 @@ static enum overlay_textures_state input_overlay_collect_textures(
 
    for (i = 0; i < ol->size; i++)
       total += ol->overlays[i].load_images_size;
-   if (!(tex = (uintptr_t*)calloc(total, sizeof(*tex))))
+   /* the handles, then the unique image behind each */
+   if (!(tex = (uintptr_t*)calloc(total,
+               sizeof(*tex) + sizeof(uint32_t))))
       return OVERLAY_TEXTURES_FAILED;
+   images = (uint32_t*)(tex + total);
    for (i = 0; i < ol->num_images; i++)
       tex[i] = ((gfx_surface_t*)ol->surfaces[i])->handle;
 
@@ -318,10 +467,13 @@ static enum overlay_textures_state input_overlay_collect_textures(
           * init reloads it from its path. */
          for (u = 0; u < ol->num_images; u++)
          {
-            if (     o->load_images[j].pixels
-                  && ol->images[u]->pixels == o->load_images[j].pixels)
+            const struct texture_image *e = &o->load_images[j];
+            if (     (e->pixels && ol->images[u]->pixels == e->pixels)
+                  || (     !e->pixels && e->compressed
+                        && ol->images[u]->compressed == e->compressed))
             {
-               tex[k] = tex[u];
+               tex[k]    = tex[u];
+               images[k] = (uint32_t)u;
                break;
             }
          }
@@ -335,8 +487,9 @@ static enum overlay_textures_state input_overlay_collect_textures(
    k = ol->num_images;
    for (i = 0; i < ol->size; i++)
    {
-      ol->overlays[i].textures = &tex[k];
-      k                       += ol->overlays[i].load_images_size;
+      ol->overlays[i].textures       = &tex[k];
+      ol->overlays[i].texture_images = &images[k];
+      k                             += ol->overlays[i].load_images_size;
    }
    ol->page_textures = tex;
    return OVERLAY_TEXTURES_READY;
@@ -370,7 +523,8 @@ bool input_overlay_upload_textures(input_overlay_t *ol)
        * the textures, and the textures went with the driver. */
       if (!input_overlay_has_pixels(ol))
          return false;
-      if (!input_overlay_submit_textures(ol))
+      if (     !input_overlay_realize(ol, false)
+            || !input_overlay_submit_textures(ol))
       {
          input_overlay_decline_textures(ol);
          return false;
@@ -433,10 +587,18 @@ static void input_overlay_drop_pixels(input_overlay_t *ol)
    {
       unsigned width  = ol->images[i]->width;
       unsigned height = ol->images[i]->height;
-      if (!ol->images[i]->pixels)
+      /* a stacked pair is in its texture: its frames go too */
+      if (     ol->anim_2frame
+            && ol->anim_2frame[i] == INPUT_OVERLAY_2FRAME_ATLAS)
+      {
+         free(ol->anim_2frame_pix[i]);
+         ol->anim_2frame_pix[i] = NULL;
+      }
+      if (!ol->images[i]->pixels && !ol->images[i]->compressed)
          continue;
-      GFX_INSTR_ADD(GFX_INSTR_OVERLAY_PIXEL_KIB,
-            -(int)(((size_t)width * height * sizeof(uint32_t)) >> 10));
+      if (ol->images[i]->pixels)
+         GFX_INSTR_ADD(GFX_INSTR_OVERLAY_PIXEL_KIB,
+               -(int)(((size_t)width * height * sizeof(uint32_t)) >> 10));
       image_texture_free(ol->images[i]);
       ol->images[i]->width  = width;
       ol->images[i]->height = height;
@@ -445,10 +607,42 @@ static void input_overlay_drop_pixels(input_overlay_t *ol)
    {
       struct overlay *o = &ol->overlays[i];
       for (j = 0; j < o->load_images_size; j++)
-         o->load_images[j].pixels = NULL;
-      o->image.pixels = NULL;
+      {
+         o->load_images[j].pixels     = NULL;
+         o->load_images[j].compressed = NULL;
+      }
+      o->image.pixels     = NULL;
+      o->image.compressed = NULL;
       for (j = 0; j < o->size; j++)
-         o->descs[j].image.pixels = NULL;
+      {
+         o->descs[j].image.pixels     = NULL;
+         o->descs[j].image.compressed = NULL;
+      }
+   }
+}
+
+/* The rectangle of the stack each two-frame entry of the active page
+ * shows: a press moves it, uploading nothing. */
+void input_overlay_atlas_frames(input_overlay_t *ol, size_t image)
+{
+   unsigned j;
+   const struct overlay *o = ol ? ol->active : NULL;
+
+   if (     !o || !o->texture_images || !ol->anim_2frame
+         || !ol->iface || !ol->iface->tex_geom)
+      return;
+   for (j = 0; j < o->load_images_size; j++)
+   {
+      uint32_t u = o->texture_images[j];
+      float rows, h;
+      if (     (image != (size_t)-1 && u != image)
+            || ol->anim_2frame[u] != INPUT_OVERLAY_2FRAME_ATLAS)
+         continue;
+      h    = (float)ol->images[u]->height;
+      rows = (float)INPUT_OVERLAY_2FRAME_ROWS(ol->images[u]->height);
+      ol->iface->tex_geom(ol->iface_data, j, 0.0f,
+            ol->anim_2frame_cur[u] ? (h + 2.0f) / rows : 0.0f,
+            1.0f, h / rows);
    }
 }
 
@@ -465,6 +659,7 @@ enum input_overlay_page input_overlay_load_page(input_overlay_t *ol)
       {
          GFX_INSTR_INC(GFX_INSTR_OVERLAY_PAGE);
          input_overlay_drop_pixels(ol);
+         input_overlay_atlas_frames(ol, (size_t)-1);
          return INPUT_OVERLAY_PAGE_TEXTURES;
       }
       /* The wrapper's table answers for any driver; the one beneath
@@ -474,7 +669,7 @@ enum input_overlay_page input_overlay_load_page(input_overlay_t *ol)
    /* A pack with neither textures nor pixels has nothing to show and
     * must not show what its pages used to point at; it is on its way
     * to being reloaded (input_overlay_init). */
-   if (!input_overlay_has_source(ol))
+   if (!input_overlay_has_source(ol) || !input_overlay_realize(ol, true))
       return INPUT_OVERLAY_PAGE_NONE;
    GFX_INSTR_INC(GFX_INSTR_OVERLAY_PAGE);
    GFX_INSTR_INC(GFX_INSTR_OVERLAY_PAGE_LOAD);
@@ -504,6 +699,7 @@ bool input_overlay_promote_textures(input_overlay_t *ol)
             ol->active->textures, ol->active->load_images_size))
    {
       input_overlay_drop_pixels(ol);
+      input_overlay_atlas_frames(ol, (size_t)-1);
       return true;
    }
    input_overlay_decline_textures(ol);

@@ -1,18 +1,21 @@
 #define audio_init_thread unused_audio_init_thread
-#define audio_thread_apply_control unused_audio_thread_apply_control
+#define audio_thread_parked unused_audio_thread_parked
 #define command_event unused_command_event
 #include "../pipeline_clocked/stubs_retroarch.c"
 #undef audio_init_thread
-#undef audio_thread_apply_control
+#undef audio_thread_parked
 #undef command_event
+#ifdef HAVE_PYROWAVE
+void record_pyrowave_receiver_audio_control(bool exiting) { (void)exiting; }
+bool record_pyrowave_receiver_audio_enabled(void) { return false; }
+bool record_pyrowave_receiver_audio_run(void) { return false; }
+#endif
 
-unsigned pipeline_control_calls;
-void audio_thread_apply_control(void *data,
-      void (*control)(void *userdata), void *userdata)
+/* These fixtures have no wrapper worker: it is always parked. */
+bool audio_thread_parked(void *data)
 {
    (void)data;
-   pipeline_control_calls++;
-   control(userdata);
+   return true;
 }
 
 /* Run the real initialization and pipeline, scheduling passes explicitly. */

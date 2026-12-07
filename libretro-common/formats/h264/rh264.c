@@ -189,15 +189,38 @@ static uint32_t rh264_ue(rh264_bits *b){
    return (v>>(31-2*z))-1u;
 }
 static int32_t rh264_se(rh264_bits *b){ uint32_t k=rh264_ue(b); uint32_t m=(k+1)>>1; return (k&1)?(int32_t)m:-(int32_t)m; }
-static uint8_t *rh264_unescape(const uint8_t *nal,size_t len,size_t *out_size){
-   uint8_t *r; size_t i,o=0; if(!(r=(uint8_t*)malloc(len?len:1))) return NULL;
-   for(i=0;i<len;i++){
-      if(i>=2&&nal[i]==0x03&&nal[i-1]==0x00&&nal[i-2]==0x00&&i+1<len&&nal[i+1]<=0x03) continue;
-      r[o++]=nal[i];
+/* NAL payload to RBSP (7.4.1): nal[0, len) into r, less every
+ * emulation_prevention_three_byte - a 0x03 after two zero bytes and
+ * before a byte of 0x03 or less, judged on the input as written.
+ * Returns the bytes written.  Such a byte is rare (a few per megabyte
+ * of coded data), so rather than move every byte through a test the
+ * scan jumps from one 0x03 to the next with memchr, checks the
+ * neighbours of each, and copies the stretches between the ones that
+ * qualify whole. */
+static size_t rh264_unescape_into(const uint8_t *nal, size_t len,
+      uint8_t *r)
+{
+   size_t i = 2, o = 0, from = 0;
+   while (i + 1 < len)
+   {
+      const uint8_t *p = (const uint8_t*)memchr(nal + i, 0x03,
+            len - 1 - i);
+      size_t k;
+      if (!p)
+         break;
+      k = (size_t)(p - nal);
+      if (!nal[k - 1] && !nal[k - 2] && nal[k + 1] <= 0x03)
+      {
+         memcpy(r + o, nal + from, k - from);
+         o   += k - from;
+         from = k + 1;
+      }
+      i = k + 1;
    }
-   *out_size=o; return r;
+   memcpy(r + o, nal + from, len - from);
+   return o + (len - from);
 }
-/* Same, into the decoder's scratch block, which only ever grows. */
+/* Into the decoder's scratch block, which only ever grows. */
 static uint8_t *rh264_unescape_scratch(struct rh264_video *v,
       const uint8_t *nal, size_t len, size_t *out_size);
 
@@ -214,9 +237,12 @@ typedef struct { int valid,profile_idc,level_idc,log2_max_frame_num,pic_order_cn
    poc_type1_always_zero,
    poc1_offset_non_ref, poc1_offset_ttb, poc1_ncycle,
    vui_num_reorder, /* VUI max_num_reorder_frames, -1 when not signalled */
+   timing_present,  /* VUI timing_info_present_flag, and its values: */
+   num_units_in_tick, time_scale, fixed_frame_rate,
    /* kept for a hardware decoder (rh264_hw_sps_t) */
    sps_id, constraint_flags, gaps_allowed, frame_cropping,
    crop_l, crop_r, crop_t, crop_b;
+   rh264_video_color_t color;
    int32_t poc1_offset_ref[256]; /* offset_for_ref_frame (POC type 1)  */
    int bit_depth_luma, bit_depth_chroma;   /* 8 outside the High profiles */
    int scaling_present;         /* seq_scaling_matrix_present_flag */
@@ -404,13 +430,26 @@ static int rh264_parse_sps(const uint8_t *rbsp,size_t size,rh264_sps *s){
     * and so sets the display reorder delay. Absent VUI or an early end of
     * data leaves it unsignalled (-1). */
    s->vui_num_reorder=-1;
+   s->color.primaries=s->color.transfer=s->color.matrix=2;
    if(rh264_u1(&b)){
       if(rh264_u1(&b)){ if(rh264_un(&b,8)==255){ rh264_un(&b,16); rh264_un(&b,16); } }
       if(rh264_u1(&b)) rh264_u1(&b);
-      if(rh264_u1(&b)){ rh264_un(&b,3); rh264_u1(&b);
-         if(rh264_u1(&b)){ rh264_un(&b,8); rh264_un(&b,8); rh264_un(&b,8); } }
+      if(rh264_u1(&b)){ rh264_un(&b,3);
+         s->color.video_signal_present=1;
+         s->color.full_range=rh264_u1(&b);
+         if(rh264_u1(&b)){
+            if(b.bitpos>b.size*8||b.size*8-b.bitpos<24) return 0;
+            s->color.description_present=1;
+            s->color.primaries=rh264_un(&b,8);
+            s->color.transfer=rh264_un(&b,8);
+            s->color.matrix=rh264_un(&b,8); } }
       if(rh264_u1(&b)){ rh264_ue(&b); rh264_ue(&b); }
-      if(rh264_u1(&b)){ rh264_un(&b,32); rh264_un(&b,32); rh264_u1(&b); }
+      if(rh264_u1(&b)){
+         uint32_t nuit=rh264_un(&b,32), ts=rh264_un(&b,32);
+         s->fixed_frame_rate=rh264_u1(&b);
+         if(nuit&&ts&&nuit<=0x7fffffffu&&ts<=0x7fffffffu){
+            s->timing_present=1;
+            s->num_units_in_tick=(int)nuit; s->time_scale=(int)ts; } }
       { int hrd0,hrd1,k;
         /* cpb_cnt_minus1 is 0..31 (E.2.2); an unbounded count spins on a
          * reader that has already run out of data, since a spent
@@ -917,165 +956,7 @@ static void rh264_ihadamard4x4(const int32_t *in,int32_t *out){
 }
 
 
-/* ==================== rh264_cavlc_ct.h ==================== */
-/* Base CAVLC tables adapted from OpenH264 encoder tables (BSD-2-Clause);
- * verified prefix-free. All {len,code}. */
-static const uint8_t rh264_ct_len[4][17][4]={
- {{1,0,0,0},{6,2,0,0},{8,6,3,0},{9,8,7,5},{10,9,8,6},{11,10,9,7},{13,11,10,8},{13,13,11,9},{13,13,13,10},{14,14,13,11},{14,14,14,13},{15,15,14,14},{15,15,15,14},{16,15,15,15},{16,16,16,15},{16,16,16,16},{16,16,16,16},},
- {{2,0,0,0},{6,2,0,0},{6,5,3,0},{7,6,6,4},{8,6,6,4},{8,7,7,5},{9,8,8,6},{11,9,9,6},{11,11,11,7},{12,11,11,9},{12,12,12,11},{12,12,12,11},{13,13,13,12},{13,13,13,13},{13,14,13,13},{14,14,14,13},{14,14,14,14},},
- {{4,0,0,0},{6,4,0,0},{6,5,4,0},{6,5,5,4},{7,5,5,4},{7,5,5,4},{7,6,6,4},{7,6,6,4},{8,7,7,5},{8,8,7,6},{9,8,8,7},{9,9,8,8},{9,9,9,8},{10,9,9,9},{10,10,10,10},{10,10,10,10},{10,10,10,10},},
- {{6,0,0,0},{6,6,0,0},{6,6,6,0},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},{6,6,6,6},},
-};
-static const uint8_t rh264_ct_code[4][17][4]={
- {{1,0,0,0},{5,1,0,0},{7,4,1,0},{7,6,5,3},{7,6,5,3},{7,6,5,4},{15,6,5,4},{11,14,5,4},{8,10,13,4},{15,14,9,4},{11,10,13,12},{15,14,9,12},{11,10,13,8},{15,1,9,12},{11,14,13,8},{7,10,9,12},{4,6,5,8},},
- {{3,0,0,0},{11,2,0,0},{7,7,3,0},{7,10,9,5},{7,6,5,4},{4,6,5,6},{7,6,5,8},{15,6,5,4},{11,14,13,4},{15,10,9,4},{11,14,13,12},{8,10,9,8},{15,14,13,12},{11,10,9,12},{7,11,6,8},{9,8,10,1},{7,6,5,4},},
- {{15,0,0,0},{15,14,0,0},{11,15,13,0},{8,12,14,12},{15,10,11,11},{11,8,9,10},{9,14,13,9},{8,10,9,8},{15,14,13,13},{11,14,10,12},{15,10,13,12},{11,14,9,12},{8,10,13,8},{13,7,9,12},{9,12,11,10},{5,8,7,6},{1,4,3,2},},
- {{3,0,0,0},{0,1,0,0},{4,5,6,0},{8,9,10,11},{12,13,14,15},{16,17,18,19},{20,21,22,23},{24,25,26,27},{28,29,30,31},{32,33,34,35},{36,37,38,39},{40,41,42,43},{44,45,46,47},{48,49,50,51},{52,53,54,55},{56,57,58,59},{60,61,62,63},},
-};
-static const uint8_t rh264_ctc_len[17][4]={
- {2,0,0,0},
- {6,1,0,0},
- {6,6,3,0},
- {6,7,7,6},
- {6,8,8,7},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
-};
-static const uint8_t rh264_ctc_code[17][4]={
- {1,0,0,0},
- {7,1,0,0},
- {4,6,1,0},
- {3,3,2,5},
- {2,3,2,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
- {0,0,0,0},
-};
-static const uint8_t rh264_tz_len[16][16]={
- {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9},
- {3,3,3,3,3,4,4,4,4,5,5,6,6,6,6,0},
- {4,3,3,3,4,4,3,3,4,5,5,6,5,6,0,0},
- {5,3,4,4,3,3,3,4,3,4,5,5,5,0,0,0},
- {4,4,4,3,3,3,3,3,4,5,4,5,0,0,0,0},
- {6,5,3,3,3,3,3,3,4,3,6,0,0,0,0,0},
- {6,5,3,3,3,2,3,4,3,6,0,0,0,0,0,0},
- {6,4,5,3,2,2,3,3,6,0,0,0,0,0,0,0},
- {6,6,4,2,2,3,2,5,0,0,0,0,0,0,0,0},
- {5,5,3,2,2,2,4,0,0,0,0,0,0,0,0,0},
- {4,4,3,3,1,3,0,0,0,0,0,0,0,0,0,0},
- {4,4,2,1,3,0,0,0,0,0,0,0,0,0,0,0},
- {3,3,1,2,0,0,0,0,0,0,0,0,0,0,0,0},
- {2,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-};
-static const uint8_t rh264_tz_code[16][16]={
- {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1},
- {7,6,5,4,3,5,4,3,2,3,2,3,2,1,0,0},
- {5,7,6,5,4,3,4,3,2,3,2,1,1,0,0,0},
- {3,7,5,4,6,5,4,3,3,2,2,1,0,0,0,0},
- {5,4,3,7,6,5,4,3,2,1,1,0,0,0,0,0},
- {1,1,7,6,5,4,3,2,1,1,0,0,0,0,0,0},
- {1,1,5,4,3,3,2,1,1,0,0,0,0,0,0,0},
- {1,1,1,3,3,2,2,1,0,0,0,0,0,0,0,0},
- {1,0,1,3,2,1,1,1,0,0,0,0,0,0,0,0},
- {1,0,1,3,2,1,1,0,0,0,0,0,0,0,0,0},
- {0,1,1,2,1,3,0,0,0,0,0,0,0,0,0,0},
- {0,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0},
- {0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0},
- {0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-};
-static const uint8_t rh264_rb_len[8][15]={
- {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,2,2,0,0,0,0,0,0,0,0,0,0,0,0},
- {2,2,2,2,0,0,0,0,0,0,0,0,0,0,0},
- {2,2,2,3,3,0,0,0,0,0,0,0,0,0,0},
- {2,2,3,3,3,3,0,0,0,0,0,0,0,0,0},
- {2,3,3,3,3,3,3,0,0,0,0,0,0,0,0},
- {3,3,3,3,3,3,3,4,5,6,7,8,9,10,11},
-};
-static const uint8_t rh264_rb_code[8][15]={
- {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {1,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
- {3,2,1,0,0,0,0,0,0,0,0,0,0,0,0},
- {3,2,1,1,0,0,0,0,0,0,0,0,0,0,0},
- {3,2,3,2,1,0,0,0,0,0,0,0,0,0,0},
- {3,0,1,3,2,5,4,0,0,0,0,0,0,0,0},
- {7,6,5,4,3,2,1,1,1,1,1,1,1,1,1},
-};
-/* coeff_token for the chroma DC block of a 4:2:2 macroblock (nC == -2,
- * eight coefficients).  Indexed [trailing_ones][total_coeff]. */
-/* H.264 Tables 9-5 and 9-9: 4:2:2 chroma DC. */
-static const uint8_t rh264_ctc422_len[4][9]={
-   { 1, 7, 7, 9, 9,10,11,12,13},
-   { 0, 2, 7, 7, 9,10,11,12,12},
-   { 0, 0, 3, 7, 7, 9,10,11,12},
-   { 0, 0, 0, 5, 6, 7, 7,10,11}
-};
-static const uint8_t rh264_ctc422_code[4][9]={
-   { 1,15,14, 7, 6, 7, 7, 7, 7},
-   { 0, 1,13,12, 5, 6, 6, 6, 5},
-   { 0, 0, 1,11,10, 4, 5, 5, 4},
-   { 0, 0, 0, 1, 1, 9, 8, 4, 4}
-};
-/* total_zeros for the same block, indexed [total_coeff][zeros]. */
-static const uint8_t rh264_cdctz422_len[8][8]={
-   { 0},
-   { 1, 3, 3, 4, 4, 4, 5, 5},
-   { 3, 2, 3, 3, 3, 3, 3, 0},
-   { 3, 3, 2, 2, 3, 3, 0, 0},
-   { 3, 2, 2, 2, 3, 0, 0, 0},
-   { 2, 2, 2, 2, 0, 0, 0, 0},
-   { 2, 2, 1, 0, 0, 0, 0, 0},
-   { 1, 1, 0, 0, 0, 0, 0, 0}
-};
-static const uint8_t rh264_cdctz422_code[8][8]={
-   { 0},
-   { 1, 2, 3, 2, 3, 1, 1, 0},
-   { 0, 1, 1, 4, 5, 6, 7, 0},
-   { 0, 1, 1, 2, 6, 7, 0, 0},
-   { 6, 0, 1, 2, 7, 0, 0, 0},
-   { 0, 1, 2, 3, 0, 0, 0, 0},
-   { 0, 1, 1, 0, 0, 0, 0, 0},
-   { 0, 1, 0, 0, 0, 0, 0, 0}
-};
-
-static const uint8_t rh264_cdctz_len[4][4]={
- {0,0,0,0},
- {1,2,3,3},
- {1,2,2,0},
- {1,1,0,0},
-};
-static const uint8_t rh264_cdctz_code[4][4]={
- {0,0,0,0},
- {1,1,1,0},
- {1,1,0,0},
- {1,0,0,0},
-};
-
+#include "rh264_cavlc_tables.h"
 
 /* ==================== rh264_cavlc.h ==================== */
 /* rh264 -- CAVLC residual block decode (H.264 clause 9.2), using tables
@@ -1725,9 +1606,6 @@ static RH264_INLINE void rh264_pcm_put(const rh264_frame *f, uint8_t *p,
  * samples; the frame's sample width (bsh: 0 for a byte per sample, 1
  * for two) picks the instantiation.  The 8-bit path is exactly what
  * the kernels were before the split. */
-#define RH264_K2(f, name, p1, p2, ...) \
-   do { if ((f)->bsh) rh264_##name##_16((uint16_t*)(p1), (uint16_t*)(p2), __VA_ARGS__, (f)->bd); \
-        else          rh264_##name##_8 ((p1), (p2), __VA_ARGS__, 8); } while (0)
 static void rh264_add_bypass(const rh264_frame *f, uint8_t *dst, int stride,
       const int32_t *r, int rstride, int w, int h)
 {  if (f->bsh) rh264_add_bypass_16((uint16_t*)dst, stride, r, rstride, w, h, f->bd);
@@ -1780,8 +1658,8 @@ static void rh264_mc_luma(const rh264_frame *f, uint8_t *dst, int dstride,
 static void rh264_mc_chroma(const rh264_frame *f, uint8_t *dst, int dstride,
       const uint8_t *ref, int rstride, int rw, int rh,
       int ox, int oy, int bw, int bh, int mvx, int mvy)
-{  if (f->bsh) rh264_mc_chroma_16((uint16_t*)dst, dstride, (const uint16_t*)ref, rstride, rw, rh, ox, oy, bw, bh, mvx, mvy, f->bd);
-   else        rh264_mc_chroma_8(dst, dstride, ref, rstride, rw, rh, ox, oy, bw, bh, mvx, mvy, 8); }
+{  if (f->bsh) rh264_mc_chroma_16((uint16_t*)dst, dstride, (const uint16_t*)ref, rstride, rw, rh, ox, oy, bw, bh, mvx, mvy);
+   else        rh264_mc_chroma_8(dst, dstride, ref, rstride, rw, rh, ox, oy, bw, bh, mvx, mvy); }
 static void rh264_wp_row(const rh264_frame *f, uint8_t *d, int n, int w,
       int rnd, int sh, int o)
 {  if (f->bsh) rh264_wp_row_16((uint16_t*)d, n, w, rnd, sh, o, f->bd);
@@ -1793,9 +1671,8 @@ static void rh264_bi_block(const rh264_frame *f, uint8_t *d, int dstride,
    else        rh264_bi_block_8(d, dstride, s0, s0s, s1, s1s, w, h, w0, w1, rnd, sh, o, 8); }
 static void rh264_avg_block(const rh264_frame *f, uint8_t *d, int dstride,
       const uint8_t *s0, int s0s, const uint8_t *s1, int s1s, int w, int h)
-{  if (f->bsh) rh264_avg_block_16((uint16_t*)d, dstride, (const uint16_t*)s0, s0s, (const uint16_t*)s1, s1s, w, h, f->bd);
-   else        rh264_avg_block_8(d, dstride, s0, s0s, s1, s1s, w, h, 8); }
-#undef RH264_K2
+{  if (f->bsh) rh264_avg_block_16((uint16_t*)d, dstride, (const uint16_t*)s0, s0s, (const uint16_t*)s1, s1s, w, h);
+   else        rh264_avg_block_8(d, dstride, s0, s0s, s1, s1s, w, h); }
 
 /* Macroblock position from its address.  With macroblock-adaptive
  * frame/field coding the picture is scanned in vertical PAIRS:
@@ -4016,7 +3893,7 @@ static RH264_INLINE int rh264_col_zero(const rh264_mv *c)
 /* Spatial direct per-macroblock preparation (8.4.1.2.2): the minimum
  * non-negative reference of the three MV predictor neighbours per list, and
  * the 16x16 median predictor toward it. */
-static void rh264_b_direct_prepare(const rh264_bctx *bc, const rh264_mv *mvg,
+static void rh264_b_direct_prepare(const rh264_mv *mvg,
       int gwmax, int ghmax, int mbx, int mby,
       int *l0r, int *l1r, int *pm0x, int *pm0y, int *pm1x, int *pm1y)
 {
@@ -4238,7 +4115,7 @@ static int rh264_b_direct_mb(rh264_frame *f, const rh264_bctx *bc,
 {
    int l0r = -1, l1r = -1, pm0x = 0, pm0y = 0, pm1x = 0, pm1y = 0, q;
    if (bc->direct_spatial)
-      rh264_b_direct_prepare(bc, mvg, gwmax, ghmax, mbx, mby,
+      rh264_b_direct_prepare(mvg, gwmax, ghmax, mbx, mby,
             &l0r, &l1r, &pm0x, &pm0y, &pm1x, &pm1y);
    for (q = 0; q < 4; q++)
       if (rh264_b_direct_quadrant(bc, mvg, gwmax, mbx, mby,
@@ -4270,8 +4147,8 @@ static const int8_t rh264_b_sub_pdir[13] = {3, 0, 1, 2, 0, 0, 1, 1, 2, 2, 0, 1, 
 
 /* One non-direct B partition, both lists resolved: predict per list off the
  * grid, fill the cells, compensate. Refs below zero mean the list is unused. */
-static void rh264_b_part(rh264_frame *f, const rh264_bctx *bc,
-      const rh264_slice_hdr *sh, rh264_mv *mvg, int gwmax, int ghmax,
+static void rh264_b_part(const rh264_bctx *bc,
+      rh264_mv *mvg, int gwmax, int ghmax,
       int mbx, int mby, int bx, int by, int bw, int bh,
       int r0, int mvd0x, int mvd0y, int r1, int mvd1x, int mvd1y,
       int hint, int *m0x, int *m0y, int *m1x, int *m1y)
@@ -4419,7 +4296,7 @@ static int rh264_decode_bslice(rh264_bits *b, const rh264_sps *sps,
             if (pd == 1 || pd == 2) r1 = rh264_ref_idx_te(b, bc->n1);
             if (r0 >= 0) { d0x = rh264_se(b); d0y = rh264_se(b); }
             if (r1 >= 0) { d1x = rh264_se(b); d1y = rh264_se(b); }
-            rh264_b_part(f, bc, sh, mvg, gwmax, ghmax, mbx, mby, 0, 0, 16, 16,
+            rh264_b_part(bc, mvg, gwmax, ghmax, mbx, mby, 0, 0, 16, 16,
                   r0, d0x, d0y, r1, d1x, d1y, RH264_MVP_MEDIAN,
                   &m0x, &m0y, &m1x, &m1y);
             rh264_b_pred_block(f, bc, sh, mbx, mby, 0, 0, 16, 16,
@@ -4453,7 +4330,7 @@ static int rh264_decode_bslice(rh264_bits *b, const rh264_sps *sps,
                int bx = is16x8 ? 0 : pi * 8, by = is16x8 ? pi * 8 : 0;
                int bw = is16x8 ? 16 : 8,     bh = is16x8 ? 8 : 16;
                int rr0 = pi ? r0b : r0a, rr1 = pi ? r1b : r1a;
-               rh264_b_part(f, bc, sh, mvg, gwmax, ghmax, mbx, mby,
+               rh264_b_part(bc, mvg, gwmax, ghmax, mbx, mby,
                      bx, by, bw, bh, rr0, d0[pi*2], d0[pi*2+1],
                      rr1, d1[pi*2], d1[pi*2+1], hints[pi],
                      &m0[pi*2], &m0[pi*2+1], &m1[pi*2], &m1[pi*2+1]);
@@ -4487,7 +4364,7 @@ static int rh264_decode_bslice(rh264_bits *b, const rh264_sps *sps,
             if (need_prepare)
             {
                if (bc->direct_spatial)
-                  rh264_b_direct_prepare(bc, mvg, gwmax, ghmax, mbx, mby,
+                  rh264_b_direct_prepare(mvg, gwmax, ghmax, mbx, mby,
                         &l0r, &l1r, &pm0x, &pm0y, &pm1x, &pm1y);
                for (p = 0; p < 4; p++)
                   if (rh264_b_sub_pdir[sub[p]] == 3)
@@ -5171,6 +5048,7 @@ typedef struct rh264_pic_ctx
    rh264_frame refs[RH264_MAX_REFS * 2 + 2];
    int         nrefs;
    int         alloc_w, alloc_h;  /* geometry the context's frame is for */
+   uint64_t  pic_tag;           /* the caller's tag when it opened    */
    int       pic_open;
    int       saw_switching;
    int       pic_kind;          /* 1 IDR-I, 2 recovery-I, 3 P, 4 B    */
@@ -5318,6 +5196,8 @@ struct rh264_video
     * gen counts IDRs: POC restarts at an IDR, and every picture after it in
     * decode order also follows it in output order (8.2.1). */
    rh264_frame out[RH264_OUT_SLOTS];
+   uint64_t   out_tag[RH264_OUT_SLOTS];
+   uint64_t   tag;              /* rh264_video_set_tag's, for the next picture */
    int        out_poc[RH264_OUT_SLOTS];
    int        out_gen[RH264_OUT_SLOTS];
    int        out_used[RH264_OUT_SLOTS];
@@ -5360,6 +5240,10 @@ struct rh264_video
    int deferred_readback;
    int output_ready;
    int output_exported;
+   /* A threaded decoder's picture closed by a savestate rather than by
+    * the next picture opening: what that opening would have shown it
+    * shows still, so the output keeps its timing. */
+   int pend_shown;
    /* Slice-decode workspace for rh264_video_decode_inter.  As locals
     * these were a 7.5 KiB frame -- the slice header, the B-list
     * context with its implicit-weight table, and the reference-list
@@ -5945,7 +5829,7 @@ static int rh264_frame_alloc_if_needed(rh264_video *v)
 static uint8_t *rh264_unescape_scratch(struct rh264_video *v,
       const uint8_t *nal, size_t len, size_t *out_size)
 {
-   uint8_t *r; size_t i, o = 0;
+   uint8_t *r;
    size_t need = len ? len : 1;
    if (need > v->cur->rbsp_scratch_cap)
    {
@@ -5954,13 +5838,8 @@ static uint8_t *rh264_unescape_scratch(struct rh264_video *v,
       v->cur->rbsp_scratch_cap = need;
    }
    r = v->cur->rbsp_scratch;
-   for (i = 0; i < len; i++)
-   {
-      if (i >= 2 && nal[i] == 0x03 && nal[i-1] == 0x00 && nal[i-2] == 0x00
-            && i + 1 < len && nal[i+1] <= 0x03) continue;
-      r[o++] = nal[i];
-   }
-   *out_size = o; return r;
+   *out_size = rh264_unescape_into(nal, len, r);
+   return r;
 }
 
 rh264_video *rh264_video_open(void)
@@ -6025,7 +5904,11 @@ void rh264_video_close(rh264_video *v)
    free(v);
 }
 
-/* parse one SPS or PPS NAL (RBSP already unescaped elsewhere). */
+/* Parse one SPS or PPS NAL.  Unescaped into the current context's
+ * scratch, as a slice is, rather than into an allocation of its own:
+ * streams repeat their parameter sets in band, often before every IDR,
+ * so this runs during playback.  Nothing of a slice is in the scratch
+ * between NALs - a queued slice took its buffer with it. */
 static void rh264_video_take_ps(rh264_video *v, const uint8_t *nal, size_t len)
 {
    int type;
@@ -6033,12 +5916,11 @@ static void rh264_video_take_ps(rh264_video *v, const uint8_t *nal, size_t len)
    uint8_t *rbsp;
    if (len < 1) return;
    type = nal[0] & 0x1f;
-   rbsp = rh264_unescape(nal + 1, len - 1, &rl);
+   rbsp = rh264_unescape_scratch(v, nal + 1, len - 1, &rl);
    if (!rbsp) return;
    if (type == 7) { if (rh264_parse_sps(rbsp, rl, &v->sps)) v->have_sps = 1; }
    else if (type == 8) { if (rh264_parse_pps(rbsp, rl, &v->pps,
          v->have_sps && v->sps.chroma_format_idc == 3)) v->have_pps = 1; }
-   free(rbsp);
 }
 
 int rh264_video_set_extradata(rh264_video *v, const uint8_t *avcc, size_t len)
@@ -8661,7 +8543,7 @@ static int rh264_cabac_decode_bslice(rh264_bits *b, const rh264_sps *sps,
                if (r1 >= 0)
                   rh264_cabac_b_mvd(cb, am1, gwmax, mbx*4, mby*4, 4, 4,
                         &d1x, &d1y);
-               rh264_b_part(f, bc, sh, mvg, gwmax, ghmax, mbx, mby,
+               rh264_b_part(bc, mvg, gwmax, ghmax, mbx, mby,
                      0, 0, 16, 16, r0, d0x, d0y, r1, d1x, d1y,
                      RH264_MVP_MEDIAN, &m0x, &m0y, &m1x, &m1y);
                rh264_b_pred_block(f, bc, sh, mbx, mby, 0, 0, 16, 16,
@@ -8730,7 +8612,7 @@ static int rh264_cabac_decode_bslice(rh264_bits *b, const rh264_sps *sps,
                   int bx = is16x8 ? 0 : pi * 8, by = is16x8 ? pi * 8 : 0;
                   int bw = is16x8 ? 16 : 8,     bh = is16x8 ? 8 : 16;
                   int rr0 = pi ? r0b : r0a, rr1 = pi ? r1b : r1a;
-                  rh264_b_part(f, bc, sh, mvg, gwmax, ghmax, mbx, mby,
+                  rh264_b_part(bc, mvg, gwmax, ghmax, mbx, mby,
                         bx, by, bw, bh, rr0, d0[pi*2], d0[pi*2+1],
                         rr1, d1[pi*2], d1[pi*2+1], hints[pi],
                         &m0[pi*2], &m0[pi*2+1], &m1[pi*2], &m1[pi*2+1]);
@@ -8763,7 +8645,7 @@ static int rh264_cabac_decode_bslice(rh264_bits *b, const rh264_sps *sps,
                if (need_prepare)
                {
                   if (bc->direct_spatial)
-                     rh264_b_direct_prepare(bc, mvg, gwmax, ghmax, mbx, mby,
+                     rh264_b_direct_prepare(mvg, gwmax, ghmax, mbx, mby,
                            &l0r, &l1r, &pm0x, &pm0y, &pm1x, &pm1y);
                   for (p = 0; p < 4; p++)
                      if (rh264_b_sub_pdir[sub[p]] == 3)
@@ -9209,6 +9091,7 @@ static int rh264_out_push(rh264_video *v, int poc, int is_idr)
       rh264_frame_copy_planes(&v->out[slot], &v->cur->f);
    v->out[slot].w = v->cur->f.w; v->out[slot].h = v->cur->f.h;
    v->out_poc[slot] = poc; v->out_gen[slot] = v->idr_gen;
+   v->out_tag[slot] = v->cur->pic_tag;
    v->out_used[slot] = 1;  v->out_len++;
    /* An IDR arriving with nothing pending can leave at once: no picture
     * after it in decode order may precede it in output order. Otherwise
@@ -9352,6 +9235,9 @@ static int rh264_video_next_ctx(rh264_video *v, int *got_pic)
        * the sequence is settled now, with its rows still counting up. */
       rh264_video_post_picture(v);
       rh264_video_finish_picture(v, got_pic);
+      if (v->pend_shown)
+         *got_pic = 1;
+      v->pend_shown = 0;
    }
    if (v->nctx > 1)
    {
@@ -9411,6 +9297,7 @@ static int rh264_video_decode_idr(rh264_video *v, const uint8_t *nal, size_t len
       else if (fld) { v->pair_open=1; v->pair_frame_num=sh.frame_num;
                       v->pair_poc=v->last_poc; }
       else v->pair_open=0;
+      if (!(fld && second)) v->cur->pic_tag = v->tag;
       v->cur->pic_open = 1; v->cur->pic_kind = 1; v->cur->pic_ref = nri;
       v->cur->pic_end = 0;  v->cur->pic_nslices = 0;
       v->cur->f.rows_deblocked = 0;
@@ -9754,6 +9641,7 @@ static int rh264_video_decode_inter(rh264_video *v, const uint8_t *nal, size_t l
       else if (fld) { v->pair_open=1; v->pair_frame_num=sh->frame_num;
                       v->pair_poc=v->last_poc; }
       else v->pair_open=0;
+      if (!(fld && second)) v->cur->pic_tag = v->tag;
       v->cur->pic_open = 1; v->cur->pic_kind = kind; v->cur->pic_ref = nri;
       v->cur->pic_end = 0;  v->cur->pic_nslices = 0;
       v->cur->f.rows_deblocked = 0;
@@ -10475,6 +10363,7 @@ typedef struct rh264_hw
    size_t bs_len, bs_cap;
    uint32_t offs[RH264_MAX_SLICES];
    unsigned nslices;
+   uint64_t pic_tag, shown_tag;
    int pic_open, skip, slot;
    int frame_num, idr_pic_id, idr, ref, intra;
    int poc[2];
@@ -10482,6 +10371,7 @@ typedef struct rh264_hw
    int dpb_hw[RH264_MAX_REFS];
    int dpb_poc2[RH264_MAX_REFS][2];
    /* pictures waiting to be shown */
+   uint64_t out_tag[RH264_OUT_SLOTS];
    int out_slot[RH264_OUT_SLOTS];
    int out_poc[RH264_OUT_SLOTS];
    int out_gen[RH264_OUT_SLOTS];
@@ -10723,6 +10613,7 @@ static int rh264_hw_show(rh264_video *v, int i)
    rh264_hw *hw     = v->hw;
    video_hw_frame_t shown;
    int r;
+   hw->shown_tag    = hw->out_tag[i];
    if (v->hw_readback)
    {
       hw->have_cpu    = 0;
@@ -10767,6 +10658,7 @@ static int rh264_hw_out_push(rh264_video *v, int poc, int is_idr)
    if (slot < 0)
       return -1;
    hw->out_slot[slot] = hw->slot;
+   hw->out_tag[slot]  = hw->pic_tag;
    hw->out_poc[slot]  = poc;
    hw->out_gen[slot]  = v->idr_gen;
    hw->out_used[slot] = 1;
@@ -10966,6 +10858,7 @@ static int rh264_hw_slice(rh264_video *v, const uint8_t *nal, size_t len,
          return -1;
       hw->bs_len   = 0;
       hw->nslices  = 0;
+      hw->pic_tag  = v->tag;
       hw->pic_open = 1;
    }
    else if (!hw->pic_open)
@@ -11127,6 +11020,52 @@ void rh264_video_set_hw_readback(rh264_video *v, int enable)
 int rh264_video_is_hw(const rh264_video *v)
 {
    return (v && v->hw) ? 1 : 0;
+}
+
+int rh264_video_restart_hw(rh264_video **video)
+{
+   rh264_video *old, *v;
+   rh264_hw *hw;
+   if (!video || !(old = *video) || !old->hw || old->hw->broken)
+      return 0;
+   if (!(v = rh264_video_open()))
+      return 0;
+   if (!(hw = (rh264_hw*)calloc(1, sizeof(*hw))))
+   {
+      rh264_video_close(v);
+      return 0;
+   }
+   v->sps = old->sps;
+   v->pps = old->pps;
+   v->have_sps = old->have_sps;
+   v->have_pps = old->have_pps;
+   v->nal_length_size = old->nal_length_size;
+   v->dpb_size = old->dpb_size;
+   v->reorder_delay = old->reorder_delay;
+   v->max_lt_idx = -1;
+   v->hw_readback = old->hw_readback;
+   v->deferred_readback = old->deferred_readback;
+   retro_atomic_store_relaxed_int(&v->skip_nonref,
+         retro_atomic_load_relaxed_int(&old->skip_nonref));
+   hw->ops = old->hw->ops;
+   hw->dec = old->hw->dec;
+   hw->sps = old->hw->sps;
+   hw->pps = old->hw->pps;
+   hw->params_gen = old->hw->params_gen;
+   hw->nslots = old->hw->nslots;
+   hw->can_defer = old->hw->can_defer;
+   hw->bs = old->hw->bs;
+   hw->bs_cap = old->hw->bs_cap;
+   hw->cpu = old->hw->cpu;
+   hw->cpu_w = old->hw->cpu_w;
+   hw->cpu_h = old->hw->cpu_h;
+   old->hw->dec = NULL;
+   old->hw->bs = NULL;
+   old->hw->cpu = NULL;
+   v->hw = hw;
+   rh264_video_close(old);
+   *video = v;
+   return 1;
 }
 
 int rh264_video_hw_frame(const rh264_video *v, video_hw_frame_t *out)
@@ -11383,12 +11322,70 @@ void rh264_video_set_thread_pool(rh264_video *v, void *pool, int threads)
 #endif
 }
 
+unsigned rh264_video_reorder_depth(const rh264_video *v)
+{
+   return v && v->reorder_delay > 0 ? (unsigned)v->reorder_delay : 0;
+}
+
+int rh264_video_get_color(const rh264_video *v, rh264_video_color_t *out)
+{
+   if (!out) return -1;
+   memset(out, 0, sizeof(*out));
+   if (!v || !v->have_sps) return -1;
+   *out = v->sps.color;
+   return 0;
+}
+
+int rh264_video_framerate(const rh264_video *v, unsigned *num, unsigned *den)
+{
+   unsigned n, d;
+   if (!v || !v->have_sps || !v->sps.timing_present) return -1;
+   /* a frame is two ticks (E.2.1): time_scale / (2 num_units_in_tick) */
+   n = (unsigned)v->sps.time_scale;
+   d = (unsigned)v->sps.num_units_in_tick;
+   if (n % 2 == 0) n /= 2;
+   else d *= 2;
+   if (num) *num = n;
+   if (den) *den = d;
+   return 0;
+}
+
+void rh264_video_set_tag(rh264_video *v, uint64_t tag)
+{
+   if (v)
+      v->tag = tag;
+}
+
+uint64_t rh264_video_tag(const rh264_video *v)
+{
+   if (!v)
+      return 0;
+   if (v->hw)
+      return v->hw->shown_tag;
+   return v->out_show >= 0 ? v->out_tag[v->out_show] : 0;
+}
+
 int rh264_video_bit_depth(const rh264_video *v)
 {
    const rh264_frame *f;
    if (!v) return 0;
    f = (v->out_show >= 0) ? &v->out[v->out_show] : &v->cur->f;
    return f->bd ? f->bd : 8;
+}
+
+void *rh264_video_retain_planes(const rh264_video *v)
+{
+   const rh264_frame *f;
+   if (!v || v->hw || v->out_show < 0) return NULL;
+   f = &v->out[v->out_show];
+   if (!f->planes || f->field) return NULL;
+   retro_atomic_fetch_add_int(&rh264_block_of(f->planes)->refs, 1);
+   return f->planes;
+}
+
+void rh264_video_release_planes(void *owner)
+{
+   rh264_block_release(owner);
 }
 
 const uint8_t *rh264_video_plane(const rh264_video *v, int plane,
@@ -11457,14 +11454,15 @@ static int rh264_video_drain_internal(rh264_video *v)
       /* The last picture never saw a next one open: it goes to the
        * pool now and takes its place, and every picture in flight
        * lands before the queue is read. */
-      int got = 0;
+      int got = v->pend_shown;
+      v->pend_shown = 0;
       if (v->cur->pic_open)
       {
          rh264_video_post_picture(v);
          rh264_video_finish_picture(v, &got);
-         if (got)
-            return 0;
       }
+      if (got)
+         return 0;
 #ifdef HAVE_THREADS
       for (i = 0; i < v->nctx; i++)
          rh264_ctx_join(v, &v->ctx[i]);
@@ -11567,6 +11565,456 @@ int rh264_video_drain(rh264_video *v)
    if (!v) return -1;
    rh264_video_expire_output(v);
    result = rh264_video_drain_internal(v);
+   if (result < 0 && v->hw && v->hw->broken)
+      result = -2;
    v->output_ready = result == 0;
    return result;
+}
+
+/* ==================== savestates ==================== */
+
+/* The state is the sequence's side of the decoder - parameter sets,
+ * picture order, reference marking, the DPB and the output queue - with
+ * the samples and motion of every picture held there. Pictures are
+ * stored whole, each block on its own: a block shared between a DPB slot
+ * and an output slot comes back as two, which decodes the same since
+ * neither is written while shared. */
+
+#define RH264_STATE_MAGIC   0x53343652u   /* "R64S" */
+#define RH264_STATE_VERSION 3u   /* 2: the output queue's tags; 3: the SPS's timing */
+
+typedef struct
+{
+   uint8_t       *dst;      /* save: where to write, NULL to measure */
+   const uint8_t *src;      /* load: what to read */
+   size_t         pos, len;
+   int            fail;
+} rh264_state_io;
+
+static void rh264_state_bytes(rh264_state_io *io, void *p, size_t n)
+{
+   if (io->fail)
+      return;
+   if (io->src)
+   {
+      if (n > io->len - io->pos)
+      {
+         io->fail = 1;
+         return;
+      }
+      memcpy(p, io->src + io->pos, n);
+   }
+   else if (io->dst)
+   {
+      if (n > io->len - io->pos)
+      {
+         io->fail = 1;
+         return;
+      }
+      memcpy(io->dst + io->pos, p, n);
+   }
+   io->pos += n;
+}
+
+#define RH264_ST(io, x) rh264_state_bytes((io), &(x), sizeof(x))
+
+/* Where a frame's blocks live, from @src: the pointers in rh264_frame,
+ * which a state neither carries nor takes. */
+static void rh264_frame_ptrs(rh264_frame *f, const rh264_frame *src)
+{
+   f->Y = src->Y; f->U = src->U; f->V = src->V;
+   f->planes      = src->planes;
+   f->meta        = src->meta;
+   f->scr_row     = src->scr_row;
+   f->scr_toprow  = src->scr_toprow;
+   f->scr_skiprow = src->scr_skiprow;
+   f->scr_topskip = src->scr_topskip;
+   f->scr_typerow = src->scr_typerow;
+   f->scr_toptype = src->scr_toptype;
+   f->scr_am0     = src->scr_am0;
+   f->scr_am1     = src->scr_am1;
+   f->scr_bipred  = src->scr_bipred;
+   f->scr_mc      = src->scr_mc;
+   f->scr_tbsave  = src->scr_tbsave;
+   f->Yb = src->Yb; f->Ub = src->Ub; f->Vb = src->Vb;
+   f->plane_len   = src->plane_len;
+   f->mvg_meta    = src->mvg_meta;
+   f->mvg2_meta   = src->mvg2_meta;
+   f->mvg_shared  = src->mvg_shared;
+   f->mvg_cells   = src->mvg_cells;
+   f->i4mode      = src->i4mode;
+   f->nzL         = src->nzL;
+   f->nzC[0]      = src->nzC[0];
+   f->nzC[1]      = src->nzC[1];
+   f->mbqp        = src->mbqp;
+   f->mbt8        = src->mbt8;
+   f->mbslice     = src->mbslice;
+   f->mvg         = src->mvg;
+   f->mvg2        = src->mvg2;
+   f->row_done    = src->row_done;
+   f->row_user    = src->row_user;
+}
+
+static const rh264_frame rh264_frame_none;   /* no blocks anywhere */
+
+/* A frame's own description: everything in rh264_frame but where its
+ * blocks live, which the frame the state lands in keeps. Its geometry
+ * must be that frame's, and where its samples start follows from its
+ * parity; -1 for a description that does not fit. */
+static int rh264_frame_take_desc(rh264_frame *f, const rh264_frame *s,
+      const uint32_t *offs)
+{
+   rh264_frame live = *f;
+   if (s->w != f->w || s->h != f->h || s->mbw != f->mbw
+         || s->ysb != f->ysb || s->csb != f->csb
+         || s->mbh_frame != f->mbh_frame || s->cmbh != f->cmbh
+         || s->c444 != f->c444 || s->bd != f->bd || s->bsh != f->bsh
+         || s->qpbd != f->qpbd || s->cropx != f->cropx
+         || s->cropy != f->cropy || s->field < 0 || s->field > 2)
+      return -1;
+   *f = *s;
+   rh264_frame_ptrs(f, &live);
+   f->ystride = f->field ? f->ysb * 2 : f->ysb;
+   f->cstride = f->field ? f->csb * 2 : f->csb;
+   f->mbh     = f->field ? f->mbh_frame / 2 : f->mbh_frame;
+   f->Y = f->U = f->V = NULL;
+   if (f->Yb)
+   {
+      size_t yo = RH264_OFF(f, f->field == 2 ? f->ysb : 0);
+      size_t co = RH264_OFF(f, f->field == 2 ? f->csb : 0);
+      if (offs[0] != yo || offs[1] != co || offs[2] != co)
+         return -1;
+      f->Y = f->Yb + yo;
+      f->U = f->Ub + co;
+      f->V = f->Vb + co;
+   }
+   return 0;
+}
+
+/* One stored picture: what it is, its samples, and for a reference its
+ * motion. @ref is the DPB's (motion kept), otherwise an output slot's. */
+static void rh264_state_frame(rh264_state_io *io, rh264_video *v,
+      rh264_frame *f, int ref)
+{
+   rh264_frame desc;
+   uint32_t    offs[3]  = { 0, 0, 0 };
+   /* frame, planes, mvg, mvg2 (1: mvg's block, 2: its own) */
+   uint8_t     have[4]  = { 0, 0, 0, 0 };
+   uint32_t    plane_len = 0, cells = 0;
+   if (!io->src)
+   {
+      desc    = *f;
+      rh264_frame_ptrs(&desc, &rh264_frame_none);
+      have[0] = f->meta != NULL;
+      have[1] = f->planes != NULL;
+      if (ref)
+      {
+         have[2] = f->mvg != NULL;
+         have[3] = !f->mvg2 ? 0 : f->mvg2 == f->mvg ? 1 : 2;
+      }
+      if (f->planes)
+      {
+         offs[0]   = (uint32_t)(f->Y - f->Yb);
+         offs[1]   = (uint32_t)(f->U - f->Ub);
+         offs[2]   = (uint32_t)(f->V - f->Vb);
+         plane_len = (uint32_t)f->plane_len;
+      }
+      cells = (uint32_t)f->mvg_cells;
+   }
+   rh264_state_bytes(io, have, sizeof(have));
+   if (!have[0])
+      return;
+   RH264_ST(io, desc);
+   rh264_state_bytes(io, offs, sizeof(offs));
+   RH264_ST(io, plane_len);
+   RH264_ST(io, cells);
+   if (io->fail)
+      return;
+   if (io->src)
+   {
+      if (ref)
+      {
+         if (!f->meta || !have[1] || desc.mbw != f->mbw
+               || desc.mbh_frame != f->mbh_frame || plane_len != f->plane_len
+               || (have[3] && !have[2])
+               || cells != f->mvg_cells)
+         {
+            io->fail = 1;
+            return;
+         }
+      }
+      else if (rh264_frame_alloc(f, &v->sps, have[1]
+               ? RH264_FRAME_ALLOC_PLAIN : RH264_FRAME_ALLOC_SHELL) != 0
+            || (have[1] && plane_len != f->plane_len))
+      {
+         io->fail = 1;
+         return;
+      }
+      if (have[1] && rh264_frame_own_planes(f, f->plane_len) != 0)
+      {
+         io->fail = 1;
+         return;
+      }
+      if (have[2])
+         rh264_frame_own_mvg(f);
+      else if (ref)
+      {
+         if (f->mvg_shared)
+            rh264_mvg_release(f->mvg);
+         f->mvg        = NULL;
+         f->mvg2       = NULL;
+         f->mvg_shared = 0;
+      }
+      if ((have[2] && !f->mvg) || (!have[1] && f->planes)
+            || rh264_frame_take_desc(f, &desc, offs) != 0)
+      {
+         io->fail = 1;
+         return;
+      }
+      if (have[3] == 1)
+         f->mvg2 = f->mvg;
+      else if (!have[3])
+         f->mvg2 = NULL;
+   }
+   if (have[1])
+      rh264_state_bytes(io, f->planes, plane_len);
+   if (have[2])
+      rh264_state_bytes(io, f->mvg, (size_t)cells * sizeof(rh264_mv));
+   if (have[3] == 2)
+      rh264_state_bytes(io, f->mvg2, (size_t)cells * sizeof(rh264_mv));
+   if (io->src && have[1] && !io->fail)
+      rh264_block_publish_rows(f->planes, f->mbh_frame);
+}
+
+static void rh264_state_run(rh264_state_io *io, rh264_video *v)
+{
+   uint32_t hdr[6];
+   int geo[3];   /* alloc_w, alloc_h, dpb_size */
+   int i;
+   hdr[0] = RH264_STATE_MAGIC;
+   hdr[1] = RH264_STATE_VERSION;
+   hdr[2] = (uint32_t)sizeof(rh264_frame);
+   hdr[3] = (uint32_t)sizeof(rh264_sps);
+   hdr[4] = (uint32_t)sizeof(rh264_pps);
+   hdr[5] = (uint32_t)sizeof(rh264_mv);
+   if (io->src)
+   {
+      uint32_t want[6];
+      memcpy(want, hdr, sizeof(want));
+      rh264_state_bytes(io, hdr, sizeof(hdr));
+      /* version 1 is version 2 without the tags */
+      if (!io->fail && hdr[1] == 1u)
+         want[1] = 1u;
+      if (io->fail || memcmp(hdr, want, sizeof(hdr)))
+      {
+         io->fail = 1;
+         return;
+      }
+   }
+   else
+      rh264_state_bytes(io, hdr, sizeof(hdr));
+
+   RH264_ST(io, v->sps);
+   RH264_ST(io, v->pps);
+   RH264_ST(io, v->have_sps);
+   RH264_ST(io, v->have_pps);
+   RH264_ST(io, v->nal_length_size);
+   geo[0] = v->alloc_w;
+   geo[1] = v->alloc_h;
+   geo[2] = v->dpb_size;
+   rh264_state_bytes(io, geo, sizeof(geo));
+   if (io->fail)
+      return;
+   if (io->src)
+   {
+      int k;
+      if (geo[2] < 0 || geo[2] > RH264_MAX_REFS || (geo[0] > 0 && !v->have_sps))
+      {
+         io->fail = 1;
+         return;
+      }
+      /* The DPB and output queue for the saved geometry, made the way
+       * the decoder makes them, to take the pictures below. */
+      for (k = 0; k < RH264_OUT_SLOTS; k++)
+         rh264_frame_free(&v->out[k]);
+      if (geo[0] > 0)
+      {
+         v->alloc_w = -1;
+         if (rh264_frame_alloc_if_needed(v) != 0 || v->dpb_size != geo[2]
+               || v->alloc_w != geo[0] || v->alloc_h != geo[1])
+         {
+            io->fail = 1;
+            return;
+         }
+      }
+      else
+      {
+         for (k = 0; k < v->dpb_size; k++)
+            rh264_frame_free(&v->dpb[k]);
+         v->dpb_size = 0;
+         v->alloc_w  = geo[0];
+         v->alloc_h  = geo[1];
+         if (geo[2])
+            io->fail = 1;
+      }
+   }
+
+   RH264_ST(io, v->cur_field);
+   RH264_ST(io, v->pair_open);
+   RH264_ST(io, v->pair_frame_num);
+   RH264_ST(io, v->pair_poc);
+   RH264_ST(io, v->pair_slot);
+   RH264_ST(io, v->skip_pic);
+   RH264_ST(io, v->broken);
+   RH264_ST(io, v->dpb_slot);
+   RH264_ST(io, v->dpb_pn);
+   RH264_ST(io, v->dpb_len);
+   RH264_ST(io, v->dpb_poc);
+   RH264_ST(io, v->have_ref);
+   RH264_ST(io, v->last_picnum);
+   RH264_ST(io, v->last_poc);
+   RH264_ST(io, v->prev_poc_msb);
+   RH264_ST(io, v->prev_poc_lsb);
+   RH264_ST(io, v->prev_frame_num);
+   RH264_ST(io, v->fn_offset);
+   RH264_ST(io, v->poc_top);
+   RH264_ST(io, v->poc_bot);
+   RH264_ST(io, v->out_poc);
+   RH264_ST(io, v->out_gen);
+   if (hdr[1] >= 2u)
+      RH264_ST(io, v->out_tag);
+   else
+      memset(v->out_tag, 0, sizeof(v->out_tag));
+   RH264_ST(io, v->out_used);
+   RH264_ST(io, v->out_len);
+   RH264_ST(io, v->out_show);
+   RH264_ST(io, v->idr_gen);
+   RH264_ST(io, v->reorder_delay);
+   RH264_ST(io, v->pend_n_mmco);
+   RH264_ST(io, v->pend_mmco_op);
+   RH264_ST(io, v->pend_mmco_a);
+   RH264_ST(io, v->pend_mmco_b);
+   RH264_ST(io, v->pend_idr_ltr);
+   RH264_ST(io, v->dpb_lt);
+   RH264_ST(io, v->dpb_fields);
+   RH264_ST(io, v->dpb_poc_fld);
+   RH264_ST(io, v->max_lt_idx);
+   RH264_ST(io, v->pend_shown);
+   if (io->src && !io->fail && v->pend_shown && !v->threaded)
+      io->fail = 1;   /* only a threaded decoder shows it on time */
+   if (io->src && !io->fail
+         && (v->dpb_len < 0 || v->dpb_len > v->dpb_size
+            || v->out_len < 0 || v->out_len > RH264_OUT_SLOTS
+            || v->out_show < -1 || v->out_show >= RH264_OUT_SLOTS))
+      io->fail = 1;
+
+   for (i = 0; i < v->dpb_size && !io->fail; i++)
+      rh264_state_frame(io, v, &v->dpb[i], 1);
+   for (i = 0; i < RH264_OUT_SLOTS && !io->fail; i++)
+      rh264_state_frame(io, v, &v->out[i], 0);
+}
+
+/* Pictures still decoding finish first; there is no state to give
+ * while a picture is open (half a field pair) or on a backend. */
+static int rh264_state_ready(rh264_video *v)
+{
+   int k;
+   if (!v || v->hw || v->pair_open)
+      return 0;
+   /* A threaded decoder holds its last picture open until the next one
+    * opens. Between access units it is whole: it is closed here, and
+    * shown when the next one opens, as it would have been. */
+   if (v->threaded && v->cur->pic_open)
+   {
+      int got = 0;
+      rh264_video_post_picture(v);
+      rh264_video_finish_picture(v, &got);
+      if (got)
+         v->pend_shown = 1;
+   }
+   for (k = 0; k < RH264_MAX_CTX; k++)
+   {
+#ifdef HAVE_THREADS
+      rh264_ctx_join(v, &v->ctx[k]);
+#endif
+      if (v->ctx[k].pic_open)
+         return 0;
+   }
+   return 1;
+}
+
+size_t rh264_video_state_size(rh264_video *v)
+{
+   rh264_state_io io;
+   if (!rh264_state_ready(v))
+      return 0;
+   memset(&io, 0, sizeof(io));
+   rh264_state_run(&io, v);
+   return io.fail ? 0 : io.pos;
+}
+
+size_t rh264_video_save_state(rh264_video *v, void *data, size_t size)
+{
+   rh264_state_io io;
+   if (!data || !rh264_state_ready(v))
+      return 0;
+   memset(&io, 0, sizeof(io));
+   io.dst = (uint8_t*)data;
+   io.len = size;
+   rh264_state_run(&io, v);
+   return io.fail ? 0 : io.pos;
+}
+
+int rh264_video_load_state(rh264_video *v, const void *data, size_t size)
+{
+   rh264_state_io io;
+   struct { rh264_sps sps; rh264_pps pps; } *ps;   /* too big for a frame */
+   int k, have_sps, have_pps, nls;
+   if (!v || !data || v->hw
+         || !(ps = malloc(sizeof(*ps))))
+      return -1;
+   /* what was decoding here is dropped, not finished */
+   for (k = 0; k < RH264_MAX_CTX; k++)
+   {
+#ifdef HAVE_THREADS
+      rh264_ctx_join(v, &v->ctx[k]);
+#endif
+      v->ctx[k].pic_open = 0;
+   }
+   v->pair_open = 0;
+   ps->sps  = v->sps;
+   ps->pps  = v->pps;
+   have_sps = v->have_sps;
+   have_pps = v->have_pps;
+   nls      = v->nal_length_size;
+   memset(&io, 0, sizeof(io));
+   io.src = (const uint8_t*)data;
+   io.len = size;
+   rh264_state_run(&io, v);
+   v->output_ready = 0;
+   if (!io.fail && io.pos == size)
+   {
+      free(ps);
+      return 0;
+   }
+   /* Nothing half-loaded decodes on: the parameter sets as they were,
+    * no pictures, the next IDR starts over as after a seek. */
+   for (k = 0; k < RH264_MAX_REFS; k++) rh264_frame_free(&v->dpb[k]);
+   for (k = 0; k < RH264_OUT_SLOTS; k++) rh264_frame_free(&v->out[k]);
+   v->sps             = ps->sps;
+   v->pps             = ps->pps;
+   free(ps);
+   v->have_sps        = have_sps;
+   v->have_pps        = have_pps;
+   v->nal_length_size = nls;
+   v->dpb_size = v->dpb_len = 0;
+   memset(v->out_used, 0, sizeof(v->out_used));
+   v->out_len    = 0;
+   v->out_show   = -1;
+   v->have_ref   = 0;
+   v->alloc_w    = v->alloc_h = 0;
+   v->pair_open  = 0;
+   v->pend_shown = 0;
+   v->pend_n_mmco = 0;
+   return -1;
 }

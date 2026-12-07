@@ -35,6 +35,7 @@
 #include "../verbosity.h"
 #include "../input/input_driver.h"
 #include "../input/input_remapping.h"
+#include "../input/input_pad_tag.h"
 
 #include "tasks_internal.h"
 #include "../input/drivers_hid/winusb_bind.h"
@@ -44,6 +45,7 @@
 
 #ifdef HAVE_MENU
 #include "../menu/menu_driver.h"
+#include "../msg_hash_lbl_str.h"
 #endif
 
 #include "../retroarch.h"
@@ -105,6 +107,11 @@ typedef struct
  * main thread by the callbacks. */
 static retro_atomic_int_t autoconfig_port_seq[MAX_INPUT_DEVICES];
 
+/* The number of the last reconnect on each port that a driver's report
+ * of the same device replaced; that report shows the toast instead.
+ * Read by the connect scan. */
+static retro_atomic_int_t autoconfig_port_replaced[MAX_INPUT_DEVICES];
+
 /* What is still pending on one port, as seen by
  * autoconfigure_port_finder: the newest queued connect or disconnect
  * and, for a connect, the device it names. */
@@ -117,6 +124,7 @@ typedef struct
    uint32_t name_hash;
    uint8_t  found;
    uint8_t  is_connect;
+   uint8_t  reconnect;
 } autoconfig_port_pending_t;
 
 /* Whether @handle's operation is still the newest on its port */
@@ -1121,6 +1129,49 @@ static bool input_autoconfigure_scan_config_files_external(
    return true;
 }
 
+/* A built-in profile's identity, read in place from its const text.
+ * DECL_AUTOCONF_DEVICE and DECL_AUTOCONF_PID put it on the leading
+ * lines and built-ins carry no alternatives or physical location
+ * (samples/input/builtin_autoconf holds both), so this ranks with
+ * input_autoconfigure_tuple_affinity like the parsed profile would.
+ * Any other leading line ranks as a candidate, left to the parse. */
+static unsigned input_autoconfigure_builtin_affinity(
+      autoconfig_handle_t *autoconfig_handle, const char *conf)
+{
+   static const char dev_key[] = "input_device = \"";
+   static const char pid_key[] = "input_product_id = ";
+   static const char vid_key[] = "\ninput_vendor_id = ";
+   const char *name = autoconfig_handle->device_info.name;
+   char *end        = NULL;
+   long pid, vid;
+
+   if (!strncmp(conf, dev_key, sizeof(dev_key) - 1))
+   {
+      size_t _len;
+      const char *s = conf + sizeof(dev_key) - 1;
+      const char *q = strchr(s, '"');
+      if (!q)
+         return 1;
+      _len = (size_t)(q - s);
+      /* An equal name is passed as the device's own string */
+      if (_len && !strncmp(name, s, _len) && name[_len] == '\0')
+         return input_autoconfigure_tuple_affinity(
+               autoconfig_handle, 0, 0, name, NULL, 0);
+      return 0;
+   }
+
+   if (strncmp(conf, pid_key, sizeof(pid_key) - 1))
+      return 1;
+   pid = strtol(conf + sizeof(pid_key) - 1, &end, 0);
+   if (strncmp(end, vid_key, sizeof(vid_key) - 1))
+      return 1;
+   vid = strtol(end + sizeof(vid_key) - 1, &end, 0);
+   if (*end != '\n')
+      return 1;
+   return input_autoconfigure_tuple_affinity(autoconfig_handle,
+         (uint16_t)vid, (uint16_t)pid, NULL, NULL, 0);
+}
+
 static bool input_autoconfigure_scan_config_files_internal(
       autoconfig_handle_t *autoconfig_handle)
 {
@@ -1138,9 +1189,14 @@ static bool input_autoconfigure_scan_config_files_internal(
       if (!input_builtin_autoconfs[i] || !*input_builtin_autoconfs[i])
          continue;
 
-      /* Load autoconfig string.  The strdup stays (the builtin is
-       * const and the parse mutates), but the copy is handed over:
-       * the conf adopts it and entries borrow from it. */
+      /* Only a candidate is copied and parsed */
+      if (     autoconfig_handle
+            && !input_autoconfigure_builtin_affinity(
+               autoconfig_handle, input_builtin_autoconfs[i]))
+         continue;
+
+      /* The builtin is const and the parse mutates, so the copy is
+       * handed over: the conf adopts it and entries borrow from it. */
       autoconfig_str = strdup(input_builtin_autoconfs[i]);
       config         = config_file_new_take_string(
             autoconfig_str, 0, NULL);
@@ -1185,7 +1241,8 @@ static bool input_autoconfigure_scan_config_files_internal(
  * - if there is no reservation, do not change anything
  *      (not even the assignment to first free player port)
  */
-static void reallocate_port_if_needed(
+static void reallocate_leading_ports(
+      const uint8_t *leader,
       unsigned detected_port,
       unsigned int vendor_id,
       unsigned int product_id,
@@ -1196,6 +1253,7 @@ static void reallocate_port_if_needed(
    char settings_value[NAME_MAX_LENGTH];
    char settings_value_device_name[NAME_MAX_LENGTH];
    unsigned prev_assigned_player_slots[MAX_USERS];
+   unsigned holder;
    unsigned int settings_value_vendor_id  = 0;
    unsigned int settings_value_product_id = 0;
    unsigned first_free_player_slot        = MAX_USERS + 1;
@@ -1206,14 +1264,6 @@ static void reallocate_port_if_needed(
    if (detected_port >= MAX_USERS)
       return;
 
-   /* The swaps below are transpositions of input_joypad_index[]: they
-    * preserve a one player <-> one pad mapping but cannot restore one,
-    * so a mapping that arrives with two players on the same pad keeps
-    * both of them there on every subsequent hotplug, and a single
-    * controller drives two libretro ports. Assert the invariant before
-    * relying on it. */
-   input_config_sanitize_joypad_indices();
-
    /* MAX_USERS marks a pad index that no player is mapped to. Zero
     * initialising this would instead claim such pads for player 1,
     * making the reassignment below write to an unrelated slot. */
@@ -1222,6 +1272,9 @@ static void reallocate_port_if_needed(
 
    for (player = 0; player < MAX_USERS; player++)
    {
+      /* a port sharing a lower port's pad goes where that one goes */
+      if (leader[player] != player)
+         continue;
       if (     first_free_player_slot > MAX_USERS
             && (detected_port == settings->uints.input_joypad_index[player]
             || !input_config_get_device_name(settings->uints.input_joypad_index[player]))
@@ -1252,16 +1305,15 @@ static void reallocate_port_if_needed(
       return;
    }
 
-   /* Both reassignment branches below write through
-    * prev_assigned_player_slots[detected_port]. The sanitisation above
-    * makes the mapping total, so this cannot trigger; it keeps the
-    * writes in bounds if that ever stops holding. */
-   if (prev_assigned_player_slots[detected_port] >= MAX_USERS)
-      return;
+   /* With ports sharing a pad, a pad can arrive where no port is.
+    * Then nobody is displaced: the port taking it just takes it. */
+   holder = prev_assigned_player_slots[detected_port];
 
    for (player = 0; player < MAX_USERS; player++)
    {
-      if (settings->uints.input_device_reservation_type[player] != INPUT_DEVICE_RESERVATION_NONE)
+      if (leader[player] != player)
+         settings_value[0] = '\0';
+      else if (settings->uints.input_device_reservation_type[player] != INPUT_DEVICE_RESERVATION_NONE)
          strlcpy(settings_value, settings->arrays.input_reserved_devices[player],
                  sizeof(settings_value));
       else
@@ -1269,8 +1321,6 @@ static void reallocate_port_if_needed(
 
       if (*settings_value)
       {
-         char *endptr;
-         char *colon;
          unsigned long parsed_vid;
          unsigned long parsed_pid;
 
@@ -1280,27 +1330,13 @@ static void reallocate_port_if_needed(
                    settings->uints.input_device_reservation_type[player],
                    settings_value, vendor_id, product_id);
 
-         colon      = strchr(settings_value, ':');
-         parsed_vid = strtoul(settings_value, &endptr, 16);
-
-         if (colon && endptr == colon)
+         if (input_config_parse_vid_pid(settings_value,
+                  &parsed_vid, &parsed_pid, NULL))
          {
-            parsed_pid = strtoul(colon + 1, &endptr, 16);
-            if (endptr != colon + 1 && (*endptr == ' ' || *endptr == '\0'))
-            {
-               settings_value_vendor_id  = (unsigned int)parsed_vid;
-               settings_value_product_id = (unsigned int)parsed_pid;
-               device_has_reserved_slot  = (  vendor_id  == settings_value_vendor_id
-                                           && product_id == settings_value_product_id);
-            }
-            else
-            {
-               strlcpy(settings_value_device_name, settings_value,
-                       sizeof(settings_value_device_name));
-               device_has_reserved_slot =
-                     string_is_equal(device_name, settings_value_device_name)
-                  || string_is_equal(device_display_name, settings_value_device_name);
-            }
+            settings_value_vendor_id  = (unsigned int)parsed_vid;
+            settings_value_product_id = (unsigned int)parsed_pid;
+            device_has_reserved_slot  = (  vendor_id  == settings_value_vendor_id
+                                        && product_id == settings_value_product_id);
          }
          else
          {
@@ -1345,20 +1381,23 @@ static void reallocate_port_if_needed(
          /* todo: fix the pushed info message */
          settings->uints.input_joypad_index[player] = detected_port;
 
-         RARCH_LOG("[Autoconf] Preferred slot was taken earlier by "
-                   "\"%s\", reassigning that to %d.\n",
-                    input_config_get_device_name(prev_assigned_port),
-                    prev_assigned_player_slots[detected_port]+1);
-         settings->uints.input_joypad_index[prev_assigned_player_slots[detected_port]] = prev_assigned_port;
-         if (input_config_get_device_name(prev_assigned_port))
+         if (holder < MAX_USERS)
          {
-            unsigned prev_assigned_port_l2 = settings->uints.input_joypad_index[first_free_player_slot];
+            RARCH_LOG("[Autoconf] Preferred slot was taken earlier by "
+                      "\"%s\", reassigning that to %d.\n",
+                       input_config_get_device_name(prev_assigned_port),
+                       holder+1);
+            settings->uints.input_joypad_index[holder] = prev_assigned_port;
+            if (input_config_get_device_name(prev_assigned_port))
+            {
+               unsigned prev_assigned_port_l2 = settings->uints.input_joypad_index[first_free_player_slot];
 
-            RARCH_LOG("[Autoconf] 2nd level reassignment, moving "
-                      "previously assigned port %d to first free player %d.\n",
-                      prev_assigned_port_l2, first_free_player_slot+1);
-            settings->uints.input_joypad_index[prev_assigned_player_slots[detected_port]] = prev_assigned_port_l2;
-            settings->uints.input_joypad_index[first_free_player_slot]                    = prev_assigned_port;
+               RARCH_LOG("[Autoconf] 2nd level reassignment, moving "
+                         "previously assigned port %d to first free player %d.\n",
+                         prev_assigned_port_l2, first_free_player_slot+1);
+               settings->uints.input_joypad_index[holder]                 = prev_assigned_port_l2;
+               settings->uints.input_joypad_index[first_free_player_slot] = prev_assigned_port;
+            }
          }
       }
       else
@@ -1376,18 +1415,109 @@ static void reallocate_port_if_needed(
             "any player slot.\n",
             device_name, vendor_id, product_id);
       if (   no_reservation_at_all
-            || prev_assigned_player_slots[detected_port] == first_free_player_slot)
+            || holder == first_free_player_slot)
          return;
 
       prev_assigned_port = settings->uints.input_joypad_index[first_free_player_slot];
       settings->uints.input_joypad_index[first_free_player_slot] = detected_port;
-      settings->uints.input_joypad_index[prev_assigned_player_slots[detected_port]] =
-         prev_assigned_port;
+      if (holder < MAX_USERS)
+         settings->uints.input_joypad_index[holder] = prev_assigned_port;
       RARCH_DBG("[Autoconf] Earlier free player slot found, "
             "reassigning to player %d.\n",
             first_free_player_slot+1);
    }
 }
+
+static void reallocate_port_if_needed(
+      unsigned detected_port,
+      unsigned int vendor_id,
+      unsigned int product_id,
+      const char *device_name,
+      const char *device_display_name,
+      bool connect)
+{
+   uint8_t leader[MAX_USERS];
+   bool runtime;
+
+   if (detected_port >= MAX_USERS)
+      return;
+   input_config_sanitize_joypad_indices();
+   /* placed by Plays As, else as the reservations place it */
+   if (input_config_plays_as_place(detected_port, connect))
+      return;
+   runtime = input_driver_ports_runtime();
+   input_config_shared_ports(leader);
+   reallocate_leading_ports(leader, detected_port, vendor_id, product_id,
+         device_name, device_display_name);
+   input_config_follow_shared_ports(leader);
+   /* placed over runtime moves, the reservation's are runtime too */
+   if (runtime)
+      input_driver_ports_runtime_moved();
+}
+
+/* Only what a Player, Max Users or override change moves is placed
+ * again, as its connect placed it: no other controller moves into a
+ * port emptied since. No driver restarts; the headset's hands follow
+ * on the next poll. */
+static void input_autoconfigure_place_again(const uint8_t *again)
+{
+   unsigned s;
+   for (s = 0; s < MAX_USERS; s++)
+   {
+      const char *name = input_config_get_device_name(s);
+      if (!again[s] || !name)
+         continue;
+      reallocate_port_if_needed(s,
+            input_config_get_device_vid(s),
+            input_config_get_device_pid(s),
+            name,
+            input_config_get_device_display_name(s), false);
+   }
+   /* the ports may have changed controllers: their deadzones with them,
+    * and the hotkeys a sharer reads by its controller */
+   input_driver_deadzones_refresh();
+   input_config_binds_changed();
+}
+
+void input_autoconfigure_reallocate_ports(unsigned slot)
+{
+   uint8_t again[MAX_USERS];
+
+   if (slot < MAX_USERS)
+   {
+      memset(again, 0, sizeof(again));
+      again[slot] = 1;
+   }
+   else
+      input_config_plays_as_max_users_changed(again);
+   input_autoconfigure_place_again(again);
+}
+
+void input_autoconfigure_plays_as_reread(const uint8_t *before)
+{
+   uint8_t again[MAX_USERS];
+   input_config_plays_as_reread(before, again);
+   input_autoconfigure_place_again(again);
+}
+
+#ifdef HAVE_MENU
+/* Settings > Input > Controllers, Port N Controls > Controllers and the
+ * Quick Menu's Port N Controls have rows for controllers: if shown,
+ * the list is made again. */
+static void input_autoconfigure_refresh_controllers(void)
+{
+   const char *menu_label = NULL;
+   menu_entries_get_last_stack(NULL, &menu_label, NULL, NULL, NULL);
+   if (     string_is_equal(menu_label,
+               MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST_STR)
+         || string_is_equal(menu_label,
+               MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST_STR)
+         || string_is_equal(menu_label,
+               MENU_ENUM_LABEL_DEFERRED_REMAPPINGS_PORT_LIST_STR))
+      menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                                   | MENU_ST_FLAG_PREVENT_POPULATE;
+}
+#endif
 
 /*************************/
 /* Autoconfigure Connect */
@@ -1449,6 +1579,8 @@ static void cb_input_autoconfigure_connect(
     * scan again; drivers that report none clear it. */
    input_config_set_device_phys(port,
          autoconfig_handle->device_info.phys);
+   input_config_set_device_ident(port, autoconfig_handle->device_info.ident,
+         autoconfig_handle->device_info.tag);
 
    /* > VID/PID */
    input_config_set_device_vid(port, autoconfig_handle->device_info.vid);
@@ -1502,7 +1634,8 @@ static void cb_input_autoconfigure_connect(
    reallocate_port_if_needed(port,autoconfig_handle->device_info.vid,
          autoconfig_handle->device_info.pid,
          autoconfig_handle->device_info.name,
-         autoconfig_handle->device_info.display_name);
+         autoconfig_handle->device_info.display_name,
+         !(autoconfig_handle->flags & AUTOCONF_FLAG_RECONNECT));
    /* the ports may have changed controllers: their deadzones with them */
    input_driver_deadzones_refresh();
 
@@ -1515,6 +1648,9 @@ static void cb_input_autoconfigure_connect(
          autoconfig_handle->device_info.phys,
          autoconfig_handle->device_info.vid,
          autoconfig_handle->device_info.pid);
+#ifdef HAVE_MENU
+   input_autoconfigure_refresh_controllers();
+#endif
 }
 
 static void input_autoconfigure_connect_handler(retro_task_t *task)
@@ -1688,15 +1824,138 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
    }
 #endif
 
-   /* Update task title */
+   /* Update task title, unless a driver's report replaced this
+    * reconnect: that one shows its own */
    task_free_title(task);
-   if (*task_title)
+   if (     *task_title
+         && autoconfig_handle->seq != (unsigned)retro_atomic_load_acquire_int(
+               &autoconfig_port_replaced[autoconfig_handle->port]))
    {
       task_set_title(task, strdup(task_title));
       RARCH_LOG("[Autoconf] %s.\n", task_title);
    }
 
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+/* A connect or disconnect reported on another thread, copied for the
+ * main thread.  There the queue is searched exactly, which another
+ * thread's task_queue_find() is not, and settings and the port's
+ * state are read where they are written. */
+typedef struct
+{
+   char    *name;
+   char    *display_name;
+   char    *phys;
+   char    *driver;
+   unsigned port;
+   unsigned vid;
+   unsigned pid;
+   uint32_t ident;
+   char     tag[INPUT_PAD_TAG_LEN + 1];
+   uint8_t  flags;
+   uint8_t  is_connect;
+} autoconfig_handoff_t;
+
+/* input_device_info_t's tag holds a whole one: fails to compile if not */
+typedef char input_device_info_tag_fits[
+   (sizeof(((input_device_info_t*)0)->tag) == INPUT_PAD_TAG_LEN + 1) ? 1 : -1];
+
+static bool input_autoconfigure_connect_main(const char *name,
+      const char *display_name, const char *phys, const char *driver,
+      unsigned port, unsigned vid, unsigned pid, uint8_t flags,
+      uint32_t ident, const char *tag);
+static bool input_autoconfigure_disconnect_main(unsigned port,
+      const char *name);
+
+static void free_autoconfig_handoff(autoconfig_handoff_t *handoff)
+{
+   free(handoff->name);
+   free(handoff->display_name);
+   free(handoff->phys);
+   free(handoff->driver);
+   free(handoff);
+}
+
+static void input_autoconfigure_handoff_free(retro_task_t *task)
+{
+   autoconfig_handoff_t *handoff = (autoconfig_handoff_t*)task->state;
+
+   if (!handoff)
+      return;
+   free_autoconfig_handoff(handoff);
+   task->state = NULL;
+}
+
+static void input_autoconfigure_handoff_handler(retro_task_t *task)
+{
+   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+/* In the callback, not the handler: the unthreaded queue's find does
+ * not see the tasks its gather has taken off to run.  A main-thread
+ * task's callbacks come in push order. */
+static void cb_input_autoconfigure_handoff(retro_task_t *task,
+      void *task_data, void *user_data, const char *err)
+{
+   autoconfig_handoff_t *handoff = (autoconfig_handoff_t*)task->state;
+
+   if (!handoff || (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
+      return;
+   if (handoff->is_connect)
+      input_autoconfigure_connect_main(handoff->name,
+            handoff->display_name, handoff->phys, handoff->driver,
+            handoff->port, handoff->vid, handoff->pid, handoff->flags,
+            handoff->ident, handoff->tag);
+   else
+      input_autoconfigure_disconnect_main(handoff->port, handoff->name);
+}
+
+static bool input_autoconfigure_handoff_dup(char **dst, const char *s)
+{
+   if (s && *s && !(*dst = strdup(s)))
+      return false;
+   return true;
+}
+
+/* True once queued; the main thread decides what it does. */
+static bool input_autoconfigure_handoff(bool is_connect,
+      const char *name, const char *display_name, const char *phys,
+      const char *driver, unsigned port, unsigned vid, unsigned pid,
+      uint8_t flags, uint32_t ident, const char *tag)
+{
+   retro_task_t *task;
+   autoconfig_handoff_t *handoff = (autoconfig_handoff_t*)
+      calloc(1, sizeof(*handoff));
+
+   if (!handoff)
+      return false;
+   handoff->port       = port;
+   handoff->vid        = vid;
+   handoff->pid        = pid;
+   handoff->ident      = ident;
+   handoff->flags      = flags;
+   if (tag)
+      strlcpy(handoff->tag, tag, sizeof(handoff->tag));
+   handoff->is_connect = is_connect ? 1 : 0;
+
+   if (     !input_autoconfigure_handoff_dup(&handoff->name, name)
+         || !input_autoconfigure_handoff_dup(&handoff->display_name,
+               display_name)
+         || !input_autoconfigure_handoff_dup(&handoff->phys, phys)
+         || !input_autoconfigure_handoff_dup(&handoff->driver, driver)
+         || !(task = task_init()))
+   {
+      free_autoconfig_handoff(handoff);
+      return false;
+   }
+   task->handler  = input_autoconfigure_handoff_handler;
+   task->callback = cb_input_autoconfigure_handoff;
+   task->cleanup  = input_autoconfigure_handoff_free;
+   task->state    = handoff;
+   task_set_flags(task, RETRO_TASK_FLG_MAIN_THREAD, true);
+   task_queue_push(task);
+   return true;
 }
 
 static void input_autoconfigure_disconnect_handler(retro_task_t *task);
@@ -1728,6 +1987,8 @@ static bool autoconfigure_port_finder(retro_task_t *task, void *user_data)
 
    pending->found      = 1;
    pending->is_connect = is_connect ? 1 : 0;
+   pending->reconnect  = (autoconfig_handle->flags
+         & AUTOCONF_FLAG_RECONNECT) ? 1 : 0;
    pending->seq        = autoconfig_handle->seq;
    pending->vid        = autoconfig_handle->device_info.vid;
    pending->pid        = autoconfig_handle->device_info.pid;
@@ -1740,7 +2001,8 @@ static bool autoconfigure_any_finder(retro_task_t *task, void *user_data)
 {
    return task
       && (   task->handler == input_autoconfigure_connect_handler
-          || task->handler == input_autoconfigure_disconnect_handler);
+          || task->handler == input_autoconfigure_disconnect_handler
+          || task->handler == input_autoconfigure_handoff_handler);
 }
 
 /* Whether a connect or disconnect on any port has yet to be applied.
@@ -1758,6 +2020,28 @@ bool input_autoconfigure_pending(void)
 }
 #endif
 
+static bool input_autoconfigure_connect_id(
+      const char *name,
+      const char *display_name,
+      const char *phys,
+      const char *driver,
+      unsigned port,
+      unsigned vid,
+      unsigned pid,
+      uint8_t flags,
+      uint32_t ident,
+      const char *tag)
+{
+   if (port >= MAX_INPUT_DEVICES)
+      return false;
+   /* Reported on a driver's own thread. */
+   if (!task_is_on_main_thread())
+      return input_autoconfigure_handoff(true, name, display_name, phys,
+            driver, port, vid, pid, flags, ident, tag);
+   return input_autoconfigure_connect_main(name, display_name, phys,
+         driver, port, vid, pid, flags, ident, tag);
+}
+
 bool input_autoconfigure_connect(
       const char *name,
       const char *display_name,
@@ -1769,6 +2053,23 @@ bool input_autoconfigure_connect(
 {
    return input_autoconfigure_connect_ex(name, display_name, phys,
          driver, port, vid, pid, 0);
+}
+
+bool input_autoconfigure_connect_uniq(
+      const char *name,
+      const char *display_name,
+      const char *phys,
+      const char *uniq,
+      const char *driver,
+      unsigned port,
+      unsigned vid,
+      unsigned pid)
+{
+   char tag[INPUT_PAD_TAG_LEN + 1];
+   uint32_t ident = input_pad_tag_ident(vid, pid, uniq, phys);
+   return input_autoconfigure_connect_id(name, display_name, phys,
+         driver, port, vid, pid, 0, ident,
+         input_pad_tag_text(ident, tag));
 }
 
 /**
@@ -1796,12 +2097,29 @@ bool input_autoconfigure_connect_ex(
       unsigned pid,
       uint8_t flags)
 {
+   return input_autoconfigure_connect_id(name, display_name, phys,
+         driver, port, vid, pid, flags, 0, NULL);
+}
+
+static bool input_autoconfigure_connect_main(
+      const char *name,
+      const char *display_name,
+      const char *phys,
+      const char *driver,
+      unsigned port,
+      unsigned vid,
+      unsigned pid,
+      uint8_t flags,
+      uint32_t ident,
+      const char *tag)
+{
    task_finder_data_t find_data;
    autoconfig_port_pending_t pending;
    uint32_t name_hash;
    retro_task_t *task                     = NULL;
    autoconfig_handle_t *autoconfig_handle = NULL;
    bool driver_valid                      = false;
+   bool replaces                          = false;
    settings_t *settings                   = config_get_ptr();
    bool autoconfig_enabled                = settings ?
          settings->bools.input_autodetect_enable : false;
@@ -1819,7 +2137,9 @@ bool input_autoconfigure_connect_ex(
     * newest thing queued for the port changes nothing.  Anything
     * else is queued behind what is pending - a different device, or
     * this one again after a disconnect - and wins when it completes,
-    * however long the earlier scan takes. */
+    * however long the earlier scan takes. A driver's report is not
+    * dropped behind a reconnect either: the reconnect takes no Plays
+    * As entry, and a joypad driver restart's report must. */
    name_hash          = djb2_calculate((name && *name) ? name : "");
    memset(&pending, 0, sizeof(pending));
    pending.port       = port;
@@ -1832,7 +2152,11 @@ bool input_autoconfigure_connect_ex(
          && pending.vid       == vid
          && pending.pid       == pid
          && pending.name_hash == name_hash)
-      return false;
+   {
+      if (!pending.reconnect || (flags & AUTOCONF_FLAG_RECONNECT))
+         return false;
+      replaces = true;
+   }
 
    /* Configure handle */
    if (!(autoconfig_handle = (autoconfig_handle_t*)
@@ -1850,6 +2174,9 @@ bool input_autoconfigure_connect_ex(
    autoconfig_handle->device_info.joypad_driver[0] = '\0';
    autoconfig_handle->device_info.autoconfigured   = false;
    autoconfig_handle->device_info.name_index       = 0;
+   autoconfig_handle->device_info.ident            = ident;
+   strlcpy(autoconfig_handle->device_info.tag, tag ? tag : "",
+         sizeof(autoconfig_handle->device_info.tag));
    autoconfig_handle->flags                        = flags;
    if (autoconfig_enabled)
       autoconfig_handle->flags |= AUTOCONF_FLAG_AUTOCONFIG_ENABLED;
@@ -1950,6 +2277,9 @@ bool input_autoconfigure_connect_ex(
    task->cleanup  = input_autoconfigure_free;
    task->flags   &= ~RETRO_TASK_FLG_MUTE;
 
+   if (replaces)
+      retro_atomic_store_release_int(&autoconfig_port_replaced[port],
+            (int)pending.seq);
    autoconfig_handle->seq = (unsigned)retro_atomic_fetch_add_int(
          &autoconfig_port_seq[port], 1) + 1;
    task_queue_push(task);
@@ -1982,14 +2312,17 @@ bool input_autoconfigure_reconnect(unsigned port)
    if (!name || !*name)
       return false;
 
-   return input_autoconfigure_connect(
+   return input_autoconfigure_connect_id(
          name,
          NULL,
          input_config_get_device_phys(port),
          input_config_get_device_joypad_driver(port),
          port,
          input_config_get_device_vid(port),
-         input_config_get_device_pid(port));
+         input_config_get_device_pid(port),
+         AUTOCONF_FLAG_RECONNECT,
+         input_config_get_device_ident(port),
+         input_config_get_device_ident_tag(port));
 }
 
 /****************************/
@@ -2025,12 +2358,17 @@ static void cb_input_autoconfigure_disconnect(
    input_config_clear_device_config_name(port);
    input_config_clear_device_joypad_driver(port);
    input_config_set_device_phys(port, NULL);
+   input_config_set_device_ident(port, 0, NULL);
    input_config_set_device_vid(port, 0);
    input_config_set_device_pid(port, 0);
    input_config_set_device_autoconfigured(port, false);
    input_config_reset_autoconfig_binds(port);
+   input_config_plays_as_release(port);
 
    input_driver_registry_disconnect(port);
+#ifdef HAVE_MENU
+   input_autoconfigure_refresh_controllers();
+#endif
 }
 
 static void input_autoconfigure_disconnect_handler(retro_task_t *task)
@@ -2080,6 +2418,17 @@ static void input_autoconfigure_disconnect_handler(retro_task_t *task)
  * - By using a task for both 'connect' and 'disconnect',
  *   we ensure uniformity of OSD status messages */
 bool input_autoconfigure_disconnect(unsigned port, const char *name)
+{
+   if (port >= MAX_INPUT_DEVICES)
+      return false;
+   if (!task_is_on_main_thread())
+      return input_autoconfigure_handoff(false, name, NULL, NULL, NULL,
+            port, 0, 0, 0, 0, NULL);
+   return input_autoconfigure_disconnect_main(port, name);
+}
+
+static bool input_autoconfigure_disconnect_main(unsigned port,
+      const char *name)
 {
    task_finder_data_t find_data;
    autoconfig_port_pending_t pending;

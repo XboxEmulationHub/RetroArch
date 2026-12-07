@@ -20,6 +20,7 @@
 #include "../../../gfx/video_driver.h"
 #include "../../../network/netplay/netplay.h"
 #include "../../../menu/menu_driver.h"
+#include "../../../verbosity.h"
 static unsigned failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %u: %s\n", (unsigned)__LINE__, #c); failures++; } } while (0)
 static bool blocked;
@@ -52,6 +53,33 @@ static void receive(command_t *cmd, const char *data, size_t n)
    (void)cmd;
    if (n >= sizeof(reply)) n = sizeof(reply)-1;
    memcpy(reply,data,n); reply[n]=0;
+}
+/* An interface that lends its own buffer for a reply: what it was
+ * asked for, and whether the reply came back where it was lent. */
+static char   lend_buf[65536];
+static size_t lend_asked;
+static bool   lend_in_place;
+static char *lend_room(command_t *cmd, size_t n)
+{
+   (void)cmd;
+   lend_asked = n;
+   return n <= sizeof(lend_buf) ? lend_buf : NULL;
+}
+static void lend_receive(command_t *cmd, const char *data, size_t n)
+{
+   lend_in_place = data == lend_buf && n <= lend_asked;
+   receive(cmd, data, n);
+}
+/* a whole reply, however long */
+static char   whole[65536];
+static size_t whole_len;
+static void whole_receive(command_t *cmd, const char *data, size_t n)
+{
+   if (cmd->reply_room)
+      lend_in_place = data == lend_buf && n <= lend_asked;
+   whole_len = n < sizeof(whole) ? n : sizeof(whole) - 1;
+   memcpy(whole, data, whole_len);
+   whole[whole_len] = '\0';
 }
 /* @line sent to the network command interface as a client would, read
  * through its own parser; the reply, if any, in @out. */
@@ -179,9 +207,9 @@ int main(int argc, char **argv)
 
    /* STATE answers as STATE, not as the command it runs */
    reply[0]=0;
-   CHECK(!command_state(&cmd,"lo") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback"));
+   CHECK(!command_state(&cmd,"lo") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback|rewind"));
    reply[0]=0;
-   CHECK(!command_state(&cmd,"loads 1") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback"));
+   CHECK(!command_state(&cmd,"loads 1") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback|rewind"));
    reply[0]=0;
    CHECK(!command_state(&cmd,"load") && !strcmp(reply,"STATE ERROR a slot number, not nothing"));
    strlcpy(loop->name.savestate,"command_frames_test.state",
@@ -218,6 +246,31 @@ int main(int argc, char **argv)
       snprintf(want,sizeof(want),"%u",(at + 1) & 0xff);
       CHECK(ram7(&cmd) == ((at + 1) & 0xff));
       (void)want;
+   }
+   /* checkpoints in turn, the second written beside the first and the
+    * third over it: each rolls back to its own state */
+   {
+      unsigned k, at;
+      for (k=0;k<3;k++)
+      {
+         reply[0]=0;
+         CHECK(command_state(&cmd,"checkpoint"));
+         for (i=0;i<8 && !reply[0];i++) { task_queue_check(); }
+         CHECK(!strcmp(reply,"STATE checkpoint"));
+         at=ram7(&cmd);
+         CHECK(command_run_frames(&cmd,"3"));
+         for (i=0;i<3;i++) runloop_iterate();
+         reply[0]=0;
+         CHECK(command_state(&cmd,"rollback"));
+         for (i=0;i<8 && !reply[0];i++) { task_queue_check(); }
+         CHECK(!strcmp(reply,"STATE rollback"));
+         CHECK(command_run_frames(&cmd,"1"));
+         runloop_iterate();
+         CHECK(ram7(&cmd) == ((at + 1) & 0xff));
+         /* on past it, so the next checkpoint holds another state */
+         CHECK(command_run_frames(&cmd,"2"));
+         for (i=0;i<2;i++) runloop_iterate();
+      }
    }
 #ifdef HAVE_BSV_MOVIE
    /* a recording would go on from a state it never saw: refused, as a
@@ -266,7 +319,7 @@ int main(int argc, char **argv)
    CHECK(!command_replay(&cmd,"seek 600") && !strncmp(reply,"REPLAY ERROR ",13));
    cmd.structured=true;
    reply[0]=0;
-   CHECK(command_menu(&cmd,"up") && !strcmp(reply,"MENU up pressed\n"));
+   CHECK(command_menu(&cmd,"show") && !strcmp(reply,"CLOSED\n"));
    /* a command that answers nothing of its own answers as the tool */
    reply[0]=0;
    CHECK(command_reinit(&cmd,"audio") && !strcmp(reply,"REINIT audio\n"));
@@ -376,6 +429,29 @@ int main(int argc, char **argv)
    reply[0]=0;
    CHECK(command_read_memory(&cmd,"100e 8")
          && !strcmp(reply,"READ_CORE_MEMORY 100e 0E 0F 10 11 12 13 14 15\n"));
+   /* several ranges, a line each, as one range answers */
+   reply[0]=0;
+   CHECK(command_read_memory(&cmd,"1001 2 1010 3")
+         && !strcmp(reply,"READ_CORE_MEMORY 1001 0F 10\n"
+            "READ_CORE_MEMORY 1010 10 11 12\n"));
+   reply[0]=0;
+   CHECK(command_read_memory(&cmd,"101e 4  1000 1 ")
+         && !strcmp(reply,"READ_CORE_MEMORY 101e 1E 1F\nTRUNCATED 2\n"
+            "READ_CORE_MEMORY 1000 00\n"));
+   /* one nothing maps is the answer, alone */
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 20000 1")
+         && !strncmp(reply,"READ_CORE_MEMORY 20000 -1",25));
+   cmd.error=false; reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 zz")
+         && strstr(reply,"READ_CORE_MEMORY ERROR"));
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 1001")
+         && strstr(reply,"READ_CORE_MEMORY ERROR"));
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 16384 1000 1")
+         && strstr(reply,"16384 in all"));
+   cmd.error=false;
    /* and one outside every region says so, as it always has */
    reply[0]=0;
    CHECK(!command_read_memory(&cmd,"20000 1")
@@ -388,6 +464,59 @@ int main(int argc, char **argv)
              * region where the core leaves it zero */
             "1000\t10\t1ff0\t0\tsystem\trw\tlittle\tram\n"
             "1010\t10\t1ff0\t0\tsystem\trw\tlittle\tram\n"));
+   /* where the interface lends room, a read and the map are written
+    * there and sent from it, the same bytes as from a copy */
+   cmd.replier=lend_receive; cmd.reply_room=lend_room;
+   cmd.error=false; reply[0]=0; lend_in_place=false;
+   CHECK(command_read_memory(&cmd,"1001 2 1010 3") && lend_in_place
+         && !strcmp(reply,"READ_CORE_MEMORY 1001 0F 10\n"
+            "READ_CORE_MEMORY 1010 10 11 12\n"));
+   reply[0]=0; lend_in_place=false;
+   CHECK(!command_read_memory(&cmd,"1000 1 20000 1") && lend_in_place
+         && !strncmp(reply,"READ_CORE_MEMORY 20000 -1",25));
+   cmd.error=false; reply[0]=0; lend_in_place=false;
+   CHECK(command_get_memory_map(&cmd,"") && lend_in_place
+         && !strncmp(reply,"1000\t10\t1ff0\t0\tsystem\t",22));
+   /* through a family too: the rows go on as they are, still where
+    * they were lent */
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_option(&cmd,"show pause") && lend_in_place
+         && !strncmp(reply,"pause\t",6));
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_option(&cmd,"show") && lend_in_place
+         && strstr(reply,"pause\t"));
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_list_cores(&cmd,"") && lend_in_place
+         && (strstr(reply,"\t") || !strcmp(reply,"LIST_CORES none\n")));
+   /* the log, with lines gone before they were read, the same from
+    * lent room as from a buffer of its own */
+   {
+      static char a[sizeof(whole)];
+      char     req[32];
+      unsigned k, since = 0;
+      const char *nx;
+      bool verbose = verbosity_is_enabled();
+      verbosity_enable();
+      cmd.replier=whole_receive; cmd.reply_room=NULL;
+      CHECK(command_get_log(&cmd,"") && (nx = strstr(whole,"NEXT ")));
+      since = nx ? (unsigned)strtoul(nx + 5, NULL, 10) : 0;
+      for (k=0;k<300;k++)
+         RARCH_LOG("[Test] lent log line %u\n", k);
+      snprintf(req,sizeof(req),"%u",since);
+      CHECK(command_get_log(&cmd,req) && !strncmp(whole,"SKIPPED ",8)
+            && strstr(whole,"lent log line 299\n"));
+      memcpy(a, whole, whole_len + 1);
+      cmd.reply_room=lend_room; lend_in_place=false;
+      CHECK(command_get_log(&cmd,req) && lend_in_place && !strcmp(a, whole));
+      /* and with none gone */
+      snprintf(req,sizeof(req),"%u",since + 290);
+      lend_in_place=false;
+      CHECK(command_get_log(&cmd,req) && lend_in_place
+            && !strncmp(whole,"[",1) && strstr(whole,"lent log line 299\nNEXT "));
+      if (!verbose)
+         verbosity_disable();
+   }
+   cmd.replier=receive; cmd.reply_room=NULL;
 
    /* GET_INPUT reads what a player holds without changing it, which
     * SET_INPUT cannot do and RELEASE_INPUT undoes before answering */
@@ -461,9 +590,86 @@ int main(int argc, char **argv)
    /* a family of commands as one: the word picks the command, and only
     * the ones that take a number take what follows */
    reply[0]=0; cmd.error=false;
-   CHECK(!command_menu(&cmd,"toggle") && strstr(reply,"MENU ERROR one of up|"));
+#ifdef HAVE_SCREENSHOTS
+   /* GET_FRAME answers with an image, which a line interface cannot carry */
+   reply[0]=0; cmd.error=false;
+   CHECK(!command_get_frame(&cmd,"") && strstr(reply,"carries no image"));
+   reply[0]=0; cmd.error=false;
+   CHECK(!command_get_frame(&cmd,"1000") && strstr(reply,"64 to 640"));
+#endif
+   reply[0]=0; cmd.error=false;
+   CHECK(!command_menu(&cmd,"toggle") && strstr(reply,"MENU ERROR one of show|"));
    reply[0]=0;
-   CHECK(!command_menu(&cmd,"up 5") && strstr(reply,"nothing after up"));
+   CHECK(!command_menu(&cmd,"up 5") && strstr(reply,"up takes no index"));
+   reply[0]=0;
+   CHECK(!command_menu(&cmd,"down") && strstr(reply,"the menu is closed"));
+   /* MENU answers once the menu has run its action, with what it shows */
+   reply[0]=0; cmd.error=false;
+   CHECK(command_menu(&cmd,"open") && !reply[0]);
+   for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+   CHECK(!strncmp(reply,"MENU ",5) && strstr(reply,"\nSELECTED 0\nCOUNT "));
+   reply[0]=0;
+   CHECK(command_menu(&cmd,"down") && !reply[0]);
+   /* a second request replaces the first, which is told */
+   CHECK(command_menu(&cmd,"down") && strstr(reply,"replaced by another"));
+   reply[0]=0;
+   for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+   CHECK(strstr(reply,"\nSELECTED 1\n") != NULL);
+   reply[0]=0;
+   CHECK(command_menu(&cmd,"select 0") && !reply[0]);
+   for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+   CHECK(strstr(reply,"\nSELECTED 0\n") != NULL);
+   reply[0]=0;
+   CHECK(!command_menu(&cmd,"select 9999") && strstr(reply,"no entry 9999"));
+   /* a list another hand changes before the frame: the entry asked for
+    * is not reached, and the request after it is not held to that */
+   {
+      menu_entry_t *entry = (menu_entry_t*)malloc(sizeof(*entry));
+      reply[0]=0; cmd.error=false;
+      CHECK(entry && command_menu(&cmd,"select 0") && !reply[0]);
+      if (entry)
+      {
+         MENU_ENTRY_INITIALIZE((*entry));
+         menu_entry_get(entry, 0, 0, NULL, false);
+         menu_entry_action(entry, 0, MENU_ACTION_OK);
+         free(entry);
+      }
+      for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+      CHECK(strstr(reply,"the list changed") != NULL);
+      reply[0]=0; cmd.error=false;
+      CHECK(command_menu(&cmd,"b") && !reply[0]);
+      for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+      CHECK(!strncmp(reply,"MENU ",5) && !cmd.error);
+   }
+   /* one whose menu closes first is told so, not left waiting */
+   reply[0]=0; cmd.error=false;
+   CHECK(command_menu(&cmd,"down") && !reply[0]);
+   command_event(CMD_EVENT_MENU_TOGGLE,NULL);
+   for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+   CHECK(!strcmp(reply,"CLOSED\n"));
+   reply[0]=0;
+   CHECK(command_menu(&cmd,"open"));
+   for (i=0;i<8 && !reply[0];i++) runloop_iterate();
+   reply[0]=0; cmd.error=false;
+   CHECK(command_menu(&cmd,"close") && !strcmp(reply,"CLOSED\n"));
+   /* INPUT, OPTION and CORE_OPTION: their rows as they are, their
+    * errors under their own names */
+   reply[0]=0; cmd.error=false;
+   CHECK(command_input(&cmd,"show 1") && !strcmp(reply,"1\tnone\tnone\n"));
+   reply[0]=0;
+   CHECK(!command_input(&cmd,"set 1 a") && !strncmp(reply,"INPUT ERROR ",12));
+   reply[0]=0; cmd.error=false;
+   CHECK(command_option(&cmd,"show pause") && !strncmp(reply,"pause\t",6));
+   reply[0]=0;
+   CHECK(!command_option(&cmd,"set nope on") && strstr(reply,
+         "OPTION ERROR no such option nope; OPTION show lists them"));
+   reply[0]=0; cmd.error=false;
+   CHECK(!command_option(&cmd,"toggle") && strstr(reply,
+         "OPTION ERROR one of show|set"));
+   reply[0]=0; cmd.error=false;
+   CHECK(!command_core_option(&cmd,"show nope") && strstr(reply,
+         "CORE_OPTION ERROR "));
+   cmd.error=false;
    reply[0]=0;
    CHECK(!command_replay(&cmd,"record 3") && strstr(reply,"nothing after record"));
    reply[0]=0;
@@ -527,30 +733,42 @@ int main(int argc, char **argv)
    reply[0]=0;
    CHECK(command_run_until(&cmd,"1002 == 34") && !strcmp(reply,
          "MET 0\none\t1003\t51\ntwo\t1002\t34\nVALUE 34\n"));
-   /* RUN_UNTIL and the watches look the byte up every frame, so a
-    * core that moves its memory is followed, and one that stops mapping
-    * it is told apart from a byte that holds a value */
+   /* RUN_UNTIL and the watches follow a core that moves its memory and
+    * sets its map again, and tell one that stops mapping it apart from
+    * a byte that holds a value */
    {
       uint8_t alt[16];
-      rarch_memory_descriptor_t *d = &loop->system.mmaps.descriptors[0];
-      void *was = d->core.ptr;
+      struct retro_memory_descriptor moved[16];
+      struct retro_memory_map map;
+      unsigned n = loop->system.mmaps.num_descriptors;
+      void *was  = loop->system.mmaps.descriptors[0].ptr;
+      CHECK(n > 0 && n <= 16);
+      memcpy(moved,loop->system.mmaps.descriptors,n*sizeof(*moved));
+      map.descriptors     = moved;
+      map.num_descriptors = n;
       memcpy(alt,was,sizeof(alt));
       alt[2]=99;
       reply[0]=0;
       CHECK(command_run_until(&cmd,"1002 == 99") && !reply[0]);
-      d->core.ptr=alt;
+      /* one frame on the old map: its bytes are lent now */
       runloop_iterate();
-      CHECK(!strcmp(reply,"MET 1\none\t1003\t51\ntwo\t1002\t99\nVALUE 99\n"));
+      CHECK(!reply[0]);
+      moved[0].ptr=alt;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
+      runloop_iterate();
+      CHECK(!strcmp(reply,"MET 2\none\t1003\t51\ntwo\t1002\t99\nVALUE 99\n"));
       reply[0]=0;
       CHECK(command_run_until(&cmd,"1002 == 1") && !reply[0]);
-      d->core.ptr=NULL;
+      moved[0].ptr=NULL;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
       runloop_iterate();
       CHECK(!strcmp(reply,"RUN_UNTIL ERROR nothing maps the address waited on now")
             && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
       reply[0]=0;
       CHECK(command_watch(&cmd,"")
             && !strcmp(reply,"one\t1003\tnone\ntwo\t1002\tnone\n"));
-      d->core.ptr=was;
+      moved[0].ptr=was;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
       /* a later RUN_FRAMES carries no VALUE of its own */
       reply[0]=0;
       CHECK(command_run_frames(&cmd,"1"));
@@ -590,6 +808,15 @@ int main(int argc, char **argv)
             && strstr(reply,"at most 16 bytes watched"));
       /* room made earlier in the same request counts */
       CHECK(command_watch(&cmd,"w15 off w16 1009 w16 off w15 100f"));
+      /* an off after it makes room as well: the limit is on the list
+       * the request leaves */
+      reply[0]=0;
+      CHECK(command_watch(&cmd,"w16 1009 w0 off")
+            && !strncmp(reply,"w1\t",3) && strstr(reply,"w16\t1009\t"));
+      reply[0]=0;
+      CHECK(!command_watch(&cmd,"w17 100a w18 100b w1 off")
+            && strstr(reply,"at most 16 bytes watched"));
+      CHECK(command_watch(&cmd,"w16 off w0 1000"));
       /* but replacing one of the sixteen still works */
       CHECK(command_watch(&cmd,"w0 1005"));
       for (w = 0; w < 16; w++)
@@ -650,7 +877,7 @@ int main(int argc, char **argv)
    /* a press holds input for every frame it runs, so it is bounded by
     * what a client waits for, not by RUN_FRAMES' ten minutes */
    reply[0]=0;
-   CHECK(!command_press(&cmd,"1 a 601") && strstr(reply,"SET_INPUT"));
+   CHECK(!command_press(&cmd,"1 a 601") && strstr(reply,"INPUT set"));
    /* a player past 32 bits is refused, not taken as player 1 */
    reply[0]=0;
    CHECK(!command_press(&cmd,"4294967297 a 1") && strstr(reply,"a player from 1"));
@@ -917,6 +1144,83 @@ int main(int argc, char **argv)
       reply[0]=0;
       CHECK(!command_run_until(&cmd,"1006 & 0x+4 == 4") && strstr(reply,"a mask"));
       cmd.error=false;
+      /* how far apart two bytes are, signed: ram[5] holds 5, ram[6] 6 */
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1006 - 1005 == 1") && !strcmp(reply,"MET 0\nVALUE 1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1005 - 1006 == -1") && !strcmp(reply,"MET 0\nVALUE -1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1005-1006 < 0") && !strcmp(reply,"MET 0\nVALUE -1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1006:1007 - 1006:1007 == 0") && !strcmp(reply,"MET 0\nVALUE 0\n"));
+      {
+         char want[64];
+         int  v;
+         now=ram7(&cmd); reply[0]=0;
+         v=(int)((now + 2) & 0xff) - 6;
+         snprintf(req,sizeof(req),"1007 - 1006 == %d",v);
+         CHECK(command_run_until(&cmd,req) && !reply[0]);
+         runloop_iterate(); runloop_iterate();
+         snprintf(want,sizeof(want),"MET 2\nVALUE %d\n",v);
+         CHECK(!strcmp(reply,want));
+      }
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"until 1006 - 1005 == 1") && !strcmp(reply,"DONE 0\nSTEP 1\n"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - == 1") && strstr(reply,"after the \"-\""));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 == 256") && strstr(reply,"-255 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 == -256") && strstr(reply,"-255 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006:1007 - 1005 == 65536") && strstr(reply,"-65535 to 65535"));
+      /* below zero only for a difference */
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 == -1") && strstr(reply,"0 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 & 1 == 0") && strstr(reply,"a mask"));
+      /* the second address is found before any frame runs, as the first */
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 99000 == 0") && strstr(reply,"RUN_UNTIL ERROR"));
+      reply[0]=0;
+      CHECK(!command_steps(&cmd,"run 1; stop 1006 - 99000 == 0") && strstr(reply,"STEPS ERROR"));
+      cmd.error=false;
+      /* a stop already holding ends the list at its first frame; one
+       * that becomes true only once it starts to */
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop 1006 == 6"));
+      runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 1\nSTOP 1\nSTEP 1\n"));
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop becomes 1006 == 6"));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 1\n"));
+      /* spaced out all the same */
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop  becomes  1006 == 6"));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 1\n"));
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"run 10; stop becomes 1007 == %u",(now + 3) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 3\nSTOP 1\nSTEP 1\n"));
+      /* true, false for a frame, then true again: it fires there */
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"run 10; stop becomes 1007 != %u",(now + 2) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 3\nSTOP 1\nSTEP 1\n"));
+      /* so a checkpoint after a wait is kept, the stop already holding */
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"until 1007 == %u; checkpoint; run 1; "
+            "stop becomes 1006 == 6",(now + 2) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 3\n"));
+      reply[0]=0;
+      CHECK(!command_steps(&cmd,"run 1; stop becomes") && strstr(reply,"STEPS ERROR"));
+      cmd.error=false;
       /* any of several stops ends the list */
       now=ram7(&cmd); reply[0]=0;
       snprintf(req,sizeof(req),"run 20; stop 1006 == 7; stop 1007 == %u",(now + 2) & 0xff);
@@ -1097,6 +1401,13 @@ int main(int argc, char **argv)
             && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
       reply[0]=0;
       CHECK(command_steps(&cmd,"|on") && !strcmp(reply,"QUEUED 0\n"));
+      /* a queued list's stop that becomes true is read as that list
+       * starts, not as it is queued */
+      CHECK(command_steps(&cmd,"run 2|on"));
+      CHECK(command_steps(&cmd,"run 3; stop becomes 1006 == 6|on"));
+      for (i=0;i<6;i++) runloop_iterate();
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"|on") && !strncmp(reply,"QUEUED 0\nIDLE ",14));
       /* each queued list runs with its own stops, none where it has
        * none, and counts its own frames */
       now=ram7(&cmd); reply[0]=0;
@@ -1215,6 +1526,19 @@ int main(int argc, char **argv)
       reply[0]=0;
       CHECK(command_steps(&cmd,"|on") && !strcmp(reply,"QUEUED 0\n")
             && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
+      /* so does achievements' hardcore mode taking effect, which lets
+       * go of held input too, and says why the queue ended */
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 100|on"));
+      runloop_iterate();
+      CHECK(command_set_input(&cmd,"1 a 1")
+            && input_driver_command_held(0,axes) != 0);
+      command_hardcore_entered();
+      CHECK(input_driver_command_held(0,axes) == 0
+            && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"|on") && !strcmp(reply,
+            "QUEUED 0\nPREVIOUS ERROR achievements hardcore mode is on\n"));
       /* idle is time the content sat paused: a frame it runs ends it */
       reply[0]=0;
       CHECK(command_steps(&cmd,"run 1|on"));

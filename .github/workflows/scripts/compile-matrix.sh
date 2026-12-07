@@ -58,6 +58,7 @@ check() {
 }
 
 AUDIO="libretro-common/formats/audio_transfer.c libretro-common/audio/audio_mixer.c"
+check "wma only" "-DHAVE_RWMA" $AUDIO
 
 echo "== audio codec combinations =="
 # the sets real platform makefiles select, plus each codec alone and none
@@ -182,14 +183,14 @@ console_set "switch tls"    "-I$STUBS/libnx"              "-DHAVE_LIBNX -DSWITCH
 # The built-in NFS client, which the 3DS, Vita, Switch and Wii U
 # build, under the defines their Makefiles set (RARCH_CONSOLE for the
 # console sleep and the 3DS transfer cap, Vita's legacy socket layer):
-# Wii U against its own wiiu/include, Vita against stubs of vitasdk's
+# Wii U against its own os/wiiu/include, Vita against stubs of vitasdk's
 # socket headers.
 NFS_SET="libretro-common/net/net_nfs3.c libretro-common/vfs/vfs_implementation_nfs.c libretro-common/vfs/vfs_prefetch.c"
 NFSD="-DHAVE_RETRONFS -DHAVE_NFSCLIENT"
 console_set "3ds nfs"       "-Itools/platform_stubs/ctr $NFSD"  "-D_3DS -DARM11 -DRARCH_CONSOLE" $NFS_SET
 console_set "vita nfs"      "-Itools/platform_stubs/vita $NFSD" "-DVITA -DRARCH_CONSOLE -DHAVE_SOCKET_LEGACY" $NFS_SET
 console_set "switch nfs"    "-I$STUBS/libnx $NFSD"              "-DHAVE_LIBNX -DSWITCH -D__SWITCH__ -DRARCH_CONSOLE" $NFS_SET
-console_set "wiiu nfs"      "-Iwiiu/include -Itools/platform_stubs/wiiu $NFSD" "-DWIIU -D__WUT__ -DHW_WUP -D__wiiu__ -DRARCH_CONSOLE" $NFS_SET
+console_set "wiiu nfs"      "-Ios/wiiu/include -Itools/platform_stubs/wiiu $NFSD" "-DWIIU -D__WUT__ -DHW_WUP -D__wiiu__ -DRARCH_CONSOLE" $NFS_SET
 # The built-in SMB and Kerberos clients, which the 3DS, Vita and Switch
 # build on their crypto (the Wii U has no kernel RNG for it to draw on).
 SMB_SET="libretro-common/net/net_smb2.c libretro-common/net/net_krb5.c libretro-common/vfs/vfs_implementation_smb.c"
@@ -344,7 +345,11 @@ platform_video "dingux video"   "-DDINGUX" "-I/usr/include/SDL" \
 platform_video "rs90 video"     "-DDINGUX -DRS90" "-I/usr/include/SDL" \
    gfx/drivers/sdl_rs90_gfx.c /usr/include/SDL/SDL.h
 platform_video "wiiu gx2 video" "-DWIIU $HOSTOFF" \
-   "-Iwiiu/include -Iwiiu" gfx/drivers/gx2_gfx.c ""
+   "-Ios/wiiu/include -Ios/wiiu" gfx/drivers/gx2_gfx.c ""
+# The iosuhax client, devoptab and libfat sector interface that replaced
+# deps/libiosuhax, against newlib's devoptab order.
+platform_video "wiiu iosuhax" "-DWIIU -D__wiiu__ -DHAVE_IOSUHAX $HOSTOFF" \
+   "-Ios/wiiu/include -Itools/platform_stubs/wiiu" os/wiiu/fs/iosuhax.c ""
 platform_video "hub75 video" "" "" gfx/drivers/hub75_gfx.c ""
 platform_video "openvg video" "-DHAVE_VG -DHAVE_EGL" \
    "-Itools/platform_stubs/openvg" gfx/drivers/vg.c ""
@@ -355,7 +360,7 @@ platform_video "openvg video" "-DHAVE_VG -DHAVE_EGL" \
 # core's views, through calls these lanes check.
 platform_video "drm video" "" "-I/usr/include/libdrm" \
    gfx/drivers/drm_gfx.c /usr/include/xf86drm.h
-platform_video "exynos video" "-DHAVE_EXYNOS" \
+platform_video "exynos video" "-DHAVE_EXYNOS -DHAVE_OVERLAY" \
    "-I$STUBS/exynos -I/usr/include/libdrm" \
    gfx/drivers/exynos_gfx.c /usr/include/libdrm/drm_fourcc.h
 platform_video "dispmanx video" "-DHAVE_DISPMANX" "-I$STUBS/videocore" \
@@ -363,6 +368,13 @@ platform_video "dispmanx video" "-DHAVE_DISPMANX" "-I$STUBS/videocore" \
 platform_video "oga video" "-DHAVE_ODROIDGO2" \
    "-I$STUBS/rga -I/usr/include/libdrm" \
    gfx/drivers/oga_gfx.c /usr/include/xf86drm.h
+# Its GL context: the RGA rotate and page flip that libgo2 used to do,
+# against the same librga stand-in.
+platform_video "go2 drm context" \
+   "-DHAVE_ODROIDGO2 -DHAVE_KMS -DHAVE_EGL -DHAVE_OPENGLES -DHAVE_GLSL" \
+   "-I$STUBS/rga -I/usr/include/libdrm" \
+   gfx/drivers_context/drm_go2_ctx.c \
+   "/usr/include/xf86drm.h /usr/include/gbm.h /usr/include/EGL/egl.h"
 
 # The Direct3D drivers, against the DirectX headers the tree vendors in
 # gfx/include/dxsdk. Six drivers no other lane compiles, and they read
@@ -440,6 +452,28 @@ d3d_video "d3d11 video, no threads"  "$D3DDEFS -DHAVE_D3D11 -UHAVE_THREADS" \
    gfx/drivers/d3d11.c
 d3d_video "d3d12 video, no threads"  "$D3DDEFS -DHAVE_D3D12 -UHAVE_THREADS" \
    gfx/drivers/d3d12.c
+d3d_video "d3d12 video, temporal upscaler" "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER" \
+   gfx/drivers/d3d12.c
+d3d_video "d3d12 NGX backend" "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER" \
+   gfx/common/d3d12_ngx.c
+d3d_video "d3d12 NGX backend, no threads" \
+   "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER -UHAVE_THREADS" gfx/common/d3d12_ngx.c
+d3d_video "d3d12 upscaler dispatch" "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER" \
+   gfx/common/d3d12_upscaler.c
+d3d_video "d3d12 FSR backend" "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER" \
+   gfx/common/d3d12_ffx.c
+d3d_video "d3d12 FSR backend, no threads" \
+   "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER -UHAVE_THREADS" gfx/common/d3d12_ffx.c
+d3d_video "d3d12 XeSS backend" "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER" \
+   gfx/common/d3d12_xess.c
+d3d_video "d3d12 XeSS backend, no threads" \
+   "$D3DDEFS -DHAVE_D3D12 -DHAVE_TEMPORAL_UPSCALER -UHAVE_THREADS" gfx/common/d3d12_xess.c
+# NVENC recording as a --disable-networking build has it: no
+# HAVE_NETWORKING and no HAVE_COMMAND, so nothing reaches command.h
+# through input_driver.h and the file has to include it itself.
+d3d_video "nvenc record, no networking" \
+   "$D3DDEFS -DHAVE_D3D12 -DHAVE_RAC3 -UHAVE_NETWORKING -UHAVE_COMMAND" \
+   record/drivers/record_nvenc.c
 # With the MP4 previews: frames from rh264's D3D11 video backend,
 # imported by D3D11 and D3D12 through shared handles and fences (11.4
 # interfaces from the bundled headers), and the backend itself.
@@ -584,7 +618,19 @@ check "gl2: GLES3" \
    "$GLDEFS -DHAVE_OPENGLES -DHAVE_OPENGLES3 -DHAVE_EGL $GLINC" gfx/drivers/gl2.c
 check "gl2: desktop" \
    "$GLDEFS $GLINC" gfx/drivers/gl2.c
-GL3DEFS="-DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_SLANG -DHAVE_GLSLANG -DHAVE_SPIRV_CROSS -DHAVE_REWIND -DHAVE_OVERLAY -Ideps/SPIRV-Cross"
+# On KMS, gl2 samples a software core's frames from GBM buffers
+# (gfx/common/egl_gbm_frames.c): its own path, in GLES and desktop GL
+KMSINC="$(pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm)"
+check "gl2: GLES2 on KMS" \
+   "$GLDEFS -DHAVE_OPENGLES -DHAVE_OPENGLES2 -DHAVE_EGL -DHAVE_KMS $GLINC $KMSINC" \
+   gfx/drivers/gl2.c gfx/common/egl_gbm_frames.c
+check "gl2: GLES3 on KMS" \
+   "$GLDEFS -DHAVE_OPENGLES -DHAVE_OPENGLES3 -DHAVE_EGL -DHAVE_KMS $GLINC $KMSINC" \
+   gfx/drivers/gl2.c gfx/common/egl_gbm_frames.c
+check "gl2: desktop on KMS" \
+   "$GLDEFS -DHAVE_EGL -DHAVE_KMS $GLINC $KMSINC" \
+   gfx/drivers/gl2.c gfx/common/egl_gbm_frames.c
+GL3DEFS="-DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_SLANG -DHAVE_RSLC -DHAVE_REWIND -DHAVE_OVERLAY"
 check "gl3: desktop" \
    "$GL3DEFS $GLINC" gfx/drivers/gl3.c
 check "gl3: GLES3" \
@@ -725,6 +771,13 @@ check "features_cpu: ps3"        "$HOSTOFF -Itools/platform_stubs/ps3 -D__PS3__ 
 check "features_cpu: psl1ght"    "$HOSTOFF -Itools/platform_stubs/psl1ght -D__PS3__ -D__PSL1GHT__ -DRARCH_CONSOLE" $FCPU_TU
 check "features_cpu: emscripten" "$HOSTOFF -Itools/platform_stubs/emscripten -D__EMSCRIPTEN__ -DEMSCRIPTEN" $FCPU_TU
 
+# The Allegrex (VFPU) branches of the sample converters, which only the
+# PSP toolchain compiles. The host cannot assemble the VFPU, but the C
+# around it - alignment heads, loop selection - is checked here, with
+# the x86 SIMD paths that would otherwise take precedence shed.
+CONV_TUS="libretro-common/audio/conversion/float_to_s16.c libretro-common/audio/conversion/s16_to_float.c"
+check "conversion: allegrex" "$HOSTOFF -U__SSE__ -U__SSE2__ -U__AVX2__ -U__AVX512F__ -DPSP -D_MIPS_ARCH_ALLEGREX -DDEBUG -std=c89 -pedantic -Wno-long-long -Werror" $CONV_TUS
+
 # Shared menu and video code under the console platform macros. These
 # files are compiled by every desktop job, but the blocks inside them
 # that a console selects are not, and a change to a struct those blocks
@@ -733,7 +786,8 @@ check "features_cpu: emscripten" "$HOSTOFF -Itools/platform_stubs/emscripten -D_
 # the stubs already here and shed the host identity like the ones
 # above.
 MENUGFX="gfx/video_driver.c gfx/gfx_display.c gfx/gfx_widgets.c \
- gfx/gfx_thumbnail.c gfx/gfx_surface.c gfx/gfx_surface_player.c \
+ gfx/gfx_thumbnail.c gfx/gfx_thumbnail_match.c gfx/gfx_thumbnail_results.c \
+ gfx/gfx_surface.c \
  gfx/video_thread_wrapper.c menu/drivers/xmb.c menu/drivers/ozone.c menu/drivers/materialui.c"
 MG_BASE="-DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_RGUI \
  -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DRARCH_CONSOLE \
@@ -791,7 +845,7 @@ check "psp: psp_joypad"        "$PSP_DEFS $CDECL" input/drivers_joypad/psp_joypa
 check "orbis: ps4_audio"       "$HOSTOFF -Itools/platform_stubs/orbis -DORBIS $CDECL" audio/drivers/ps4_audio.c
 check "qnx: alsa_qsa"          "$HOSTOFF -Itools/platform_stubs/qnx -D__QNX__ $CDECL" audio/drivers/alsa_qsa.c
 check "android: vfs saf"       "$HOSTOFF -Itools/platform_stubs/android -DANDROID $CDECL" libretro-common/vfs/vfs_implementation_saf.c
-check "android: play delivery" "$HOSTOFF -Itools/platform_stubs/android -DANDROID $CDECL" play_feature_delivery/play_feature_delivery.c
+check "android: play delivery" "$HOSTOFF -Itools/platform_stubs/android -DANDROID $CDECL" os/android/play_feature_delivery.c
 # the Android build carries the built-in NFS client and its backend
 # (HAVE_RETRONFS in pkg/android/phoenix-common/jni/Android.mk) and the
 # prefetcher both network backends read through
@@ -833,6 +887,13 @@ for tu in libretro-common/crypto/crypto.c libretro-common/crypto/kdf.c libretro-
    android_clang "android clang/aarch64: $(basename $tu)" "$ANDROID_NET" "$tu"
 done
 android_clang "android clang/aarch64: camera" "-Itools/platform_stubs/android -DHAVE_OPENGLES -DHAVE_OPENGLES2 -DHAVE_CAMERA -DRARCH_INTERNAL -include tools/platform_stubs/android/jni.h -include frontend/drivers/platform_unix.h -include verbosity.h" camera/drivers/android.c
+# The core signature files' Android branches, otherwise compiled only inside
+# griffin on the Android job
+CORESIG_ANDROID="-Itools/platform_stubs/android -DHAVE_CRYPTO -DHAVE_DYNAMIC -DHAVE_CORE_SIGNATURES -DHAVE_CORE_LOAD_CHECK -DRARCH_INTERNAL -D_GNU_SOURCE -include tools/platform_stubs/android/jni.h"
+for tu in core_signature.c core_signature_io.c core_trust_runtime.c core_install_check.c core_load_file.c core_load_check.c; do
+   android_clang "android clang/aarch64: $tu" "$CORESIG_ANDROID" "$tu"
+   check "android: $tu" "-DANDROID -D__ANDROID__ $CORESIG_ANDROID $CDECL" "$tu"
+done
 # rwebaudio is its own translation unit in the emscripten build, not
 # part of griffin's, and nothing else compiles it at all.
 check "emscripten: rwebaudio"  "$HOSTOFF -Itools/platform_stubs/emscripten -D__EMSCRIPTEN__ -DEMSCRIPTEN -DHAVE_RWEBAUDIO $CDECL" audio/drivers/rwebaudio.c
@@ -876,6 +937,72 @@ salamander_link "salamander link: rtime.c" \
    "$HOSTOFF -UHAVE_THREADS -Itools/platform_stubs/vita -DVITA -DIS_SALAMANDER -DRARCH_CONSOLE" \
    libretro-common/time/rtime.c
 
+# Every launcher's whole libretro-common list, read from its Makefile,
+# linked with frontend_salamander.c and a host frontend driver: a unit
+# in a list that calls into one the list leaves out fails the link the
+# way that launcher's would.
+salamander_objs() {
+   case "$1" in
+      Makefile.wiiu)
+         sed -n '/^ifeq ($(SALAMANDER_BUILD),1)/,/^else/p' "$1" ;;
+      *) cat "$1" ;;
+   esac | grep -oE '(libretro-common/[A-Za-z0-9_/]+|verbosity)\.o' \
+        | sed 's/\.o$/.c/' | sort -u
+}
+for mk in Makefile.*.salamander Makefile.wiiu; do
+   if ! out=$($CC $WARN $INC $BASE -UHAVE_THREADS -DIS_SALAMANDER \
+         -DRARCH_CONSOLE -DHAVE_MAIN -o /tmp/salamander_link_check \
+         tools/platform_stubs/salamander_frontend.c \
+         frontend/frontend_salamander.c $(salamander_objs "$mk") 2>&1); then
+      echo "FAIL  salamander link: $mk object set"
+      show_out "$out"
+      fail=1
+   else
+      echo "ok    salamander link: $mk object set"
+   fi
+   rm -f /tmp/salamander_link_check
+done
+
+# The calendar reads in rtime.c and the snapshot behind them, down each
+# arm of rtime.c's ladder: POSIX with a looked-up clock_gettime on
+# Apple, the system property on Android, the plain time(NULL) arm every
+# other console takes, and Win32 desktop and WinRT through mingw-w64.
+# Orbis is FreeBSD to its compiler, so it is checked with that target.
+CALTU="libretro-common/time/rtime.c calendar_time.c"
+check "calendar: apple"   "$HOSTOFF -D__APPLE__ -D__MACH__ -Itools/platform_stubs/apple -Werror" $CALTU
+check "calendar: android" "$HOSTOFF -DANDROID -Itools/platform_stubs/android -Werror" $CALTU
+for plat in GEKKO _3DS __SWITCH__ VITA PSP DJGPP __EMSCRIPTEN__ __QNX__ _XBOX; do
+   check "calendar: $plat, C89" "$HOSTOFF -D$plat $C89" $CALTU
+done
+if command -v clang > /dev/null 2>&1 \
+      && clang --target=x86_64-scei-ps4 -x c -c -o /dev/null /dev/null \
+         > /dev/null 2>&1; then
+   CC_SAVED=$CC
+   CC="clang --target=x86_64-scei-ps4 -isystem tools/platform_stubs/sce -isystem /usr/include"
+   [ -d /usr/include/x86_64-linux-gnu ] \
+      && CC="$CC -isystem /usr/include/x86_64-linux-gnu"
+   check "calendar: orbis" "$HOSTOFF -DORBIS -Itools/platform_stubs/orbis -Werror" $CALTU
+   CC=$CC_SAVED
+else
+   echo "skip  calendar: orbis (no clang for x86_64-scei-ps4)"
+fi
+for mingw in x86_64-w64-mingw32-gcc i686-w64-mingw32-gcc; do
+   if ! command -v $mingw > /dev/null 2>&1; then
+      echo "skip  calendar: $mingw"
+      continue
+   fi
+   for winrt in "" "-D__WINRT__ -D_WIN32_WINNT=0x0A00"; do
+      if ! out=$($mingw -std=gnu99 -Wall -Werror $INC $winrt \
+            -fsyntax-only $CALTU 2>&1); then
+         echo "FAIL  calendar: $mingw $winrt"
+         show_out "$out"
+         fail=1
+      else
+         echo "ok    calendar: $mingw $winrt"
+      fi
+   done
+done
+
 # runloop.c under Android: runloop_idle_wait's looper branch, and every
 # other ANDROID block in the file, compiled against hermetic NDK stubs
 # (jni, looper, native_activity, sensor, configuration, window) with
@@ -914,8 +1041,14 @@ check "AV1 hardware registry: threads" "-DHAVE_RAV1" libretro-common/formats/av1
 check_nothreads "no threads: AV1 hardware registry" "-DHAVE_RAV1" libretro-common/formats/av1/rav1_hw.c
 check "vp9/h265/video streams: threads" "-DHAVE_RVP9 -DHAVE_RVP8 -DHAVE_RWEBM -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RH265" libretro-common/formats/vp9/rvp9.c libretro-common/formats/h265/rh265.c libretro-common/formats/webm/rwebm_video.c libretro-common/formats/mp4/rmp4_video.c libretro-common/formats/image/image_blit_bands.c
 check_nothreads "no threads: vp9/h265/video streams" "-DHAVE_RVP9 -DHAVE_RVP8 -DHAVE_RWEBM -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RH265" libretro-common/formats/vp9/rvp9.c libretro-common/formats/h265/rh265.c libretro-common/formats/webm/rwebm_video.c libretro-common/formats/mp4/rmp4_video.c libretro-common/formats/image/image_blit_bands.c
-check "gfx_surface: threads" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c gfx/gfx_surface_player.c libretro-common/formats/video_player.c
-check_nothreads "no threads: gfx_surface" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c gfx/gfx_surface_player.c libretro-common/formats/video_player.c
+check "Matroska AVC/HEVC without MP4 or VP9" "-DHAVE_RWEBM" \
+   libretro-common/formats/h264/rh264.c libretro-common/formats/h265/rh265.c \
+   libretro-common/formats/webm/rwebm_video.c libretro-common/formats/image_transfer.c
+check_nothreads "no threads: Matroska AVC/HEVC without MP4 or VP9" "-DHAVE_RWEBM" \
+   libretro-common/formats/h264/rh264.c libretro-common/formats/h265/rh265.c \
+   libretro-common/formats/webm/rwebm_video.c libretro-common/formats/image_transfer.c
+check "gfx_surface: threads" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c libretro-common/formats/video_player.c
+check_nothreads "no threads: gfx_surface" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c libretro-common/formats/video_player.c
 check_nothreads "no threads: gl2"          "$GLDEFS $GLINC"       gfx/drivers/gl2.c
 check_nothreads "no threads: video_driver" "$GLINC"               gfx/video_driver.c
 check_nothreads "no threads: retroarch"    "$GLINC -DHAVE_COMMAND -DHAVE_STDIN_CMD" retroarch.c
@@ -1010,8 +1143,19 @@ check_gates "griffin: HAVE_RETROSMB + cloud sync"  "$UIDEFS -DRARCH_INTERNAL -DH
 # griffin can carry. A static helper in one translation unit that
 # another one also defines (get32 in net_smb2.c and rvorbis.c) only
 # collides here, so this lane carries as much of griffin as a host can.
-GRIFFIN_FULL="-DRARCH_INTERNAL -DHAVE_GRIFFIN=1 -DHAVE_MENU -DHAVE_RGUI -DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DHAVE_CHEEVOS -DRC_DISABLE_LUA -DHAVE_RUNAHEAD -DHAVE_REWIND -DHAVE_PATCH -DHAVE_XDELTA -DHAVE_CHEATS -DHAVE_SCREENSHOTS -DHAVE_TRANSLATE -DHAVE_LIBRETRODB -DHAVE_DYNAMIC -DHAVE_DYLIB -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_DSP_FILTER -DHAVE_VIDEO_FILTER -DHAVE_RWAV -DHAVE_RFLAC -DHAVE_RVORBIS -DHAVE_RMP3 -DHAVE_RAC3 -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RBMP -DHAVE_RTGA -DHAVE_RWEBP -DHAVE_RDDS -DHAVE_RZSTD -DHAVE_7ZIP -DHAVE_CHD -DHAVE_RCHD -DHAVE_IMAGEVIEWER -DHAVE_STB_FONT -DHAVE_NETWORKING -DHAVE_IFINFO -DHAVE_NETWORK_CMD -DHAVE_NETPLAYDISCOVERY -DHAVE_ONLINE_UPDATER -DHAVE_UPDATE_ASSETS -DHAVE_UPDATE_CORES -DHAVE_UPDATE_CORE_INFO -DHAVE_CORE_INFO_CACHE -DHAVE_CLOUDSYNC -DHAVE_S3 -DHAVE_CRYPTO -DHAVE_KEYCHAIN -DHAVE_SSL -DHAVE_RETROSSL -DHAVE_SMBCLIENT -DHAVE_RETROSMB -DHAVE_NFSCLIENT -DHAVE_RETRONFS -DHAVE_LANGEXTRA -DHAVE_SHADERPIPELINE -DHAVE_GLSL -DHAVE_OPENGL -D_GNU_SOURCE"
+GRIFFIN_FULL="-DRARCH_INTERNAL -DHAVE_GRIFFIN=1 -DHAVE_MENU -DHAVE_RGUI -DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DHAVE_CHEEVOS -DRC_DISABLE_LUA -DHAVE_RUNAHEAD -DHAVE_REWIND -DHAVE_PATCH -DHAVE_XDELTA -DHAVE_CHEATS -DHAVE_SCREENSHOTS -DHAVE_TRANSLATE -DHAVE_LIBRETRODB -DHAVE_DYNAMIC -DHAVE_DYLIB -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_DSP_FILTER -DHAVE_VIDEO_FILTER -DHAVE_RWAV -DHAVE_RFLAC -DHAVE_RVORBIS -DHAVE_RMP3 -DHAVE_RAC3 -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RBMP -DHAVE_RTGA -DHAVE_RGIF -DHAVE_RWEBP -DHAVE_RDDS -DHAVE_RZSTD -DHAVE_7ZIP -DHAVE_CHD -DHAVE_RCHD -DHAVE_STB_FONT -DHAVE_NETWORKING -DHAVE_IFINFO -DHAVE_NETWORK_CMD -DHAVE_NETPLAYDISCOVERY -DHAVE_ONLINE_UPDATER -DHAVE_UPDATE_ASSETS -DHAVE_UPDATE_CORES -DHAVE_UPDATE_CORE_INFO -DHAVE_CORE_INFO_CACHE -DHAVE_CLOUDSYNC -DHAVE_S3 -DHAVE_CRYPTO -DHAVE_KEYCHAIN -DHAVE_SSL -DHAVE_RETROSSL -DHAVE_SMBCLIENT -DHAVE_RETROSMB -DHAVE_NFSCLIENT -DHAVE_RETRONFS -DHAVE_LANGEXTRA -DHAVE_SHADERPIPELINE -DHAVE_GLSL -DHAVE_OPENGL -D_GNU_SOURCE"
 check_gates "griffin: full unity (every codec + network stack)" "$UIDEFS $GRIFFIN_FULL" griffin/griffin.c
+check_gates "griffin: full unity + built-in filters" \
+   "$UIDEFS $GRIFFIN_FULL -DHAVE_FILTERS_BUILTIN" griffin/griffin.c
+GRIFFIN_MUSIC="-DRARCH_INTERNAL -DHAVE_GRIFFIN=1 -DHAVE_MENU -DHAVE_RGUI -DHAVE_AUDIOMIXER -DHAVE_CONFIGFILE -DHAVE_RWAV -D_GNU_SOURCE"
+check_gates "griffin: music + built-in DSP (Android)" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_FILTERS_BUILTIN -DHAVE_DSP_FILTER" griffin/griffin.c
+check_gates "griffin: music + built-in filters, no DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_FILTERS_BUILTIN" griffin/griffin.c
+check_gates "griffin: music + external DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_DSP_FILTER" griffin/griffin.c
+check_gates "griffin: music, no DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC" griffin/griffin.c
 # The SMB show-settings row read a HAVE_MENU-only default under
 # HAVE_SMBCLIENT alone; with the built-in client on by default that
 # broke every --disable-menu build. configuration.c with SMB and no
@@ -1075,12 +1219,20 @@ GFXDEFS="-DHAVE_RGUI -DHAVE_OVERLAY -DHAVE_GFX_WIDGETS"
 VK_H=/usr/include/vulkan/vulkan.h
 platform_video "vulkan back end" "$GFXDEFS -DHAVE_VULKAN" "" \
    gfx/drivers/vulkan.c "$VK_H"
+check "Vulkan Video: Matroska without MP4" "-DHAVE_VULKAN -DHAVE_RWEBM -DHAVE_DYLIB -Igfx/include" \
+   gfx/common/vulkan_common.c gfx/common/vulkan_video_decode.c
 check "Vulkan Video: AV1 disabled" "-DHAVE_VULKAN -DHAVE_RMP4 -DHAVE_DYLIB -Igfx/include" gfx/common/vulkan_common.c gfx/common/vulkan_video_decode.c
 check "Vulkan Video: AV1 enabled, VP9 disabled" "-DHAVE_VULKAN -DHAVE_RMP4 -DHAVE_RAV1 -DHAVE_DYLIB -Igfx/include" gfx/common/vulkan_common.c gfx/common/vulkan_video_decode.c
 platform_video "vulkan shader back end" "$GFXDEFS -DHAVE_VULKAN" "" \
    gfx/drivers_shader/shader_vulkan.c "$VK_H"
 check "cg shader back end" "$GFXDEFS -DHAVE_CG -DHAVE_OPENGL" \
    gfx/drivers_shader/shader_gl_cg.c
+for api in OPENGLES2 OPENGLES3; do
+   defs="$GFXDEFS -DHAVE_CG -DHAVE_OPENGL -DHAVE_OPENGLES -DHAVE_$api"
+   check "cg shader back end: $api" "$defs" gfx/drivers_shader/shader_gl_cg.c
+   d3d_video "cg shader back end: $api mingw" "$defs -Igfx/include/ANGLE" \
+      gfx/drivers_shader/shader_gl_cg.c
+done
 check "framebuffer back ends" "$GFXDEFS" \
    gfx/drivers/fpga_gfx.c gfx/drivers/hub75_gfx.c gfx/drivers/sunxi_gfx.c
 X11_H=/usr/include/X11/Xlib.h
@@ -1099,13 +1251,27 @@ check "runahead: HAVE_DYLIB only"  "$RADEFS -DHAVE_DYLIB"               runahead
 check "runahead: HAVE_DYNAMIC"     "$RADEFS -DHAVE_DYNAMIC"             runahead.c
 check "runahead: both"             "$RADEFS -DHAVE_DYNAMIC -DHAVE_DYLIB" runahead.c
 
+echo "== core_instance: with and without run-ahead's shadow, and DEBUG =="
+# The slot tables hold one function a slot: two with a shadow, one
+# without; the probe compiles only under DEBUG.
+for ci_dbg in "" -DDEBUG; do
+   check "core_instance: shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD -DHAVE_DYNAMIC $ci_dbg" core_instance.c led/led_driver.c
+   check "core_instance: no shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD $ci_dbg" core_instance.c led/led_driver.c
+done
+check "core_instance: static" "" core_instance.c led/led_driver.c
+
 # The Metal driver, as Objective-C against stand-ins for the parts of the
 # macOS SDK it uses (tools/platform_stubs/metal). No runner here has the
 # SDK, so the Apple jobs used to be the first to compile it. A selector
 # the stand-ins do not declare is an error: a new Metal call needs its
-# declaration added there.
+# declaration added there. HAVE_SHADERPIPELINE reaches the menu effects'
+# calls into gfx_display (the glow prepass), which no other set compiles.
 if command -v clang > /dev/null 2>&1; then
-   for metal_features in "" "-DHAVE_RMP4 -DHAVE_THREADS"; do
+   for metal_features in "" "-DHAVE_RMP4 -DHAVE_THREADS" "-DHAVE_RWEBM -DHAVE_THREADS" \
+         "-DHAVE_SHADERPIPELINE" "-DHAVE_SLANG -DHAVE_RSLC" \
+         "-DHAVE_SLANG -DHAVE_RSLC -UHAVE_THREADS"; do
    for metal_ownership in "" "-fobjc-arc"; do
    if ! out=$(clang -x objective-c -fobjc-runtime=macosx-10.13 -fblocks $metal_ownership \
          -fsyntax-only -Wall -Wno-unused-function -Werror=objc-method-access \
@@ -1191,7 +1357,7 @@ font_layout "font layout: ps2" "" \
     -Wno-declaration-after-statement" \
    gfx/drivers/ps2_gfx.c
 font_layout "font layout: gx2" "" \
-   "-DWIIU $HOSTOFF -Iwiiu/include -Iwiiu -Wno-declaration-after-statement" \
+   "-DWIIU $HOSTOFF -Ios/wiiu/include -Ios/wiiu -Wno-declaration-after-statement" \
    gfx/drivers/gx2_gfx.c
 font_layout "font layout: glcore" "" \
    "-DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_SLANG" gfx/drivers/gl3.c
@@ -1225,11 +1391,87 @@ UNITY_DIR=$(mktemp -d)
 printf '#include "gfx/drivers/gl2.c"\n#include "gfx/drivers/gl3.c"\n#include "gfx/drivers/vulkan.c"\n' \
    > "$UNITY_DIR/unity_gfx.c"
 check "unity: gl2 + gl3 + vulkan in one translation unit" \
-   "-Igfx/include -DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_GLSL -DHAVE_VULKAN -DHAVE_SLANG -DHAVE_SHADERPIPELINE -DHAVE_SPIRV_CROSS -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_X11" \
+   "-Igfx/include -DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_GLSL -DHAVE_VULKAN -DHAVE_SLANG -DHAVE_SHADERPIPELINE -DHAVE_RSLC -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_X11" \
    "$UNITY_DIR/unity_gfx.c"
 rm -rf "$UNITY_DIR"
 
 check "image YUV: PS2 C89" "-DPS2 -DRARCH_CONSOLE $HOSTOFF -std=c89" \
    libretro-common/formats/image/image_yuv_blit.c
+
+echo "== screens' own windows: with HAVE_VIDEO_WINDOWS =="
+# The drivers' window code and the frontend's with GLES2, GLES3 and
+# without threads, which a default desktop build does not compile.
+WINDEFS="-DHAVE_VIDEO_WINDOWS -DHAVE_EGL"
+WINTU="gfx/video_driver.c gfx/video_thread_wrapper.c input/input_driver.c \
+   configuration.c menu/menu_setting.c menu/menu_displaylist.c \
+   gfx/common/egl_common.c gfx/video_windows.c"
+check "windows: frontend" "$UIDEFS $WINDEFS -DHAVE_OPENGL -DHAVE_OVERLAY" $WINTU
+check_nothreads "windows: frontend, no threads" \
+   "$UIDEFS $WINDEFS -DHAVE_OPENGL -DHAVE_OVERLAY" \
+   $(echo "$WINTU" | sed 's|gfx/video_thread_wrapper.c||')
+check "windows: gl2 GLES2" \
+   "$GLDEFS -DHAVE_OPENGLES -DHAVE_OPENGLES2 $WINDEFS $GLINC" gfx/drivers/gl2.c
+check "windows: gl2 GLES3" \
+   "$GLDEFS -DHAVE_OPENGLES -DHAVE_OPENGLES3 $WINDEFS $GLINC" gfx/drivers/gl2.c
+check "windows: gl2 desktop" "$GLDEFS $WINDEFS $GLINC" gfx/drivers/gl2.c
+check_nothreads "windows: gl2, no threads" "$GLDEFS $WINDEFS $GLINC" \
+   gfx/drivers/gl2.c
+platform_video "windows: vulkan back end" \
+   "$GFXDEFS -DHAVE_VULKAN -DHAVE_VIDEO_WINDOWS" "" gfx/drivers/vulkan.c "$VK_H"
+check "windows: vulkan second output" \
+   "-DHAVE_VULKAN -DHAVE_DYLIB -DHAVE_VIDEO_WINDOWS -Igfx/include" \
+   gfx/common/vulkan_common.c
+
+
+# PlayStation clang declares in immintrin.h only the intrinsics of the
+# ISAs the whole build enables, so a kernel built under a per-function
+# target("avx2") or target("avx512f") that the host compiles cleanly
+# does not exist there: the PS4 has AVX alone, the PS5 AVX2 and no
+# AVX-512. Every unit carrying a per-function target or 256/512-bit
+# intrinsics is found by content rather than listed, so a new one is
+# checked the day it lands, and compiled (not only parsed) for each
+# console's own target triple, which brings that console's __SCE__ and
+# CPU baseline. Host libc headers stand in for the SDK's.
+echo "== playstation x86 SIMD units =="
+SIMD_PAT='target\("(avx|fma|sse4|bmi|f16c)|_mm256_|_mm512_'
+if git rev-parse --git-dir > /dev/null 2>&1; then
+   SIMD_TU=$(git grep -lE "$SIMD_PAT" -- '*.c' ':!deps/' ':!samples/' \
+      ':!libretro-common/samples/' ':!tools/' ':!pkg/' ':!os/' ':!wiiu/')
+else
+   SIMD_TU=$(grep -rlE --include='*.c' "$SIMD_PAT" . \
+      | sed 's|^\./||' \
+      | grep -vE '^(deps|samples|libretro-common/samples|tools|pkg|os|wiiu)/')
+fi
+SCE_CC=${SCE_CC:-clang}
+SCE_SYS="-isystem tools/platform_stubs/sce -isystem /usr/include"
+[ -d /usr/include/x86_64-linux-gnu ] \
+   && SCE_SYS="$SCE_SYS -isystem /usr/include/x86_64-linux-gnu"
+SCE_DEFS="-DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_REWIND -DHAVE_CHEATS -D_BSD_SOURCE"
+for sce in "ps4 x86_64-scei-ps4 -DORBIS -Itools/platform_stubs/orbis" \
+      "ps5 x86_64-sie-ps5"; do
+   set -- $sce
+   sce_name=$1; sce_triple=$2; shift 2
+   sce_extra="$*"
+   if ! command -v "$SCE_CC" > /dev/null 2>&1 \
+         || ! "$SCE_CC" --target=$sce_triple -x c -c -o /dev/null /dev/null \
+            > /dev/null 2>&1; then
+      echo "skip  $sce_name: SIMD units (no clang for $sce_triple)"
+      continue
+   fi
+   bad=0
+   for tu in $SIMD_TU; do
+      if ! out=$("$SCE_CC" --target=$sce_triple $SCE_SYS $HOSTOFF $INC \
+            $SCE_DEFS $sce_extra \
+            -O2 -Wall -Werror=implicit-function-declaration \
+            -c -o /dev/null "$tu" 2>&1); then
+         echo "FAIL  $sce_name: SIMD units"
+         echo "      $tu"
+         show_out "$out"
+         fail=1; bad=1
+      fi
+   done
+   [ "$bad" = 1 ] \
+      || echo "ok    $sce_name: SIMD units ($(echo $SIMD_TU | wc -w) files)"
+done
 
 exit $fail

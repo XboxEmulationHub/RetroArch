@@ -10,6 +10,7 @@
 #include <net/net_compat.h>
 #include <net/net_socket.h>
 #include <net/net_socket_ssl.h>
+#include "tls_handshake_driver.h"
 
 void ssl_socket_log_verify_fail(int mode_required, const char *domain, const char *info)
 {
@@ -26,7 +27,6 @@ int main(int argc, char **argv)
    uint16_t    port = argc > 2 ? (uint16_t)atoi(argv[2]) : 443;
    unsigned    mode = argc > 3 ? (unsigned)atoi(argv[3]) : 0;
    const char *capem = argc > 4 && *argv[4] ? argv[4] : NULL;
-   char       *pem   = NULL;
    int         rounds = argc > 5 ? atoi(argv[5]) : 1;
    int         round;
    struct addrinfo *addr = NULL;
@@ -42,7 +42,9 @@ int main(int argc, char **argv)
    if (capem)
    {
       FILE *f = fopen(capem, "rb");
-      long  n;
+      char *pem;
+      long n;
+      int  loaded;
       if (!f)
          return 2;
       fseek(f, 0, SEEK_END);
@@ -53,7 +55,9 @@ int main(int argc, char **argv)
          return 2;
       pem[n] = '\0';
       fclose(f);
-      ssl_socket_retro_set_trust_pem(pem, (size_t)n);
+      loaded = ssl_socket_retro_adopt_trust_pem(pem, (size_t)n, capem);
+      if (loaded <= 0)
+         return 2;
    }
    for (round = 0; round < (rounds > 0 ? rounds : 1); round++)
    {
@@ -66,7 +70,7 @@ int main(int argc, char **argv)
    ssl = ssl_socket_init(fd, host);
    if (!ssl)
       return 2;
-   if (ssl_socket_connect(ssl, addr, true, false) < 0)
+   if (tls_test_connect(ssl, fd, addr, getenv("TLS_TEST_HANDSHAKE_STEP") != NULL) < 0)
    {
       fprintf(stderr, "TLS connect failed (%d)\n", ssl_socket_last_error(ssl));
       ssl_socket_free(ssl);

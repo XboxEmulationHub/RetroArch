@@ -597,7 +597,7 @@ static void *xv_init(const video_info_t *video)
    int ret;
    XEvent event;
    XWindowAttributes target;
-   char title[128]                        = {0};
+   const char *title;
    XSetWindowAttributes attributes        = {0};
    XVisualInfo visualtemplate             = {0};
    unsigned width                         = 0;
@@ -615,6 +615,10 @@ static void *xv_init(const video_info_t *video)
 
    XInitThreads();
 
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Kept screen windows go on the connection they were made on */
+   x11_video_windows_release_kept();
+#endif
    g_x11_dpy = XOpenDisplay(NULL);
 
    if (!g_x11_dpy)
@@ -765,9 +769,7 @@ static void *xv_init(const video_info_t *video)
 
    XMapWindow(g_x11_dpy, g_x11_win);
 
-   video_driver_get_window_title(title, sizeof(title));
-
-   if (title[0])
+   if ((title = video_driver_lend_window_title(NULL, false)))
       XStoreName(g_x11_dpy, g_x11_win, title);
 
    x11_set_window_attr(g_x11_dpy, g_x11_win);

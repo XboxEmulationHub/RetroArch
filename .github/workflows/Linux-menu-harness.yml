@@ -24,11 +24,22 @@ on:
       - 'samples/menu/playlist_nav/**'
       - 'samples/network/command_frames/**'
       - 'samples/menu/nav_repeat_stall/**'
+      - 'samples/menu/pad_tag_rows/**'
+      - 'input/input_pad_tag.h'
+      - 'input/input_driver.c'
+      - 'input/drivers_joypad/test_joypad.c'
+      - 'tasks/task_autodetect.c'
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
+      - 'runloop.h'
+      - 'retroarch.c'
+      - 'runtime_file.c'
+      - 'tasks/task_save.c'
+      - 'samples/tasks/content_load/**'
       - 'samples/menu/network_settings/**'
       - 'intl/msg_hash_lbl.h'
       - 'msg_hash_lbl_str.h'
@@ -36,6 +47,26 @@ on:
       - 'samples/menu/setting_command/**'
       - 'samples/menu/core_info_page/**'
       - 'samples/menu/load_content_filter/**'
+      - 'samples/menu/core_warning/**'
+      - 'samples/tasks/core_load_paths/**'
+      - 'samples/tasks/content_load/harness_core.c'
+      - 'core_load_check.c'
+      - 'core_load_check.h'
+      - 'core_load_file.c'
+      - 'core_load_file.h'
+      - 'runahead.c'
+      - 'retroarch.c'
+      - 'core_trust_runtime.c'
+      - 'core_trust_runtime.h'
+      - 'core_signature.c'
+      - 'core_signing_keys.h'
+      - 'core_signature.h'
+      - 'core_signature_io.c'
+      - 'runahead.h'
+      - 'Makefile.common'
+      - 'qb/config.libs.sh'
+      - 'qb/config.params.sh'
+      - 'tasks/task_netplay_find_content.c'
       - 'samples/settings/packed_rows/**'
       - 'setting_list.h'
       - 'gfx/video_defines.h'
@@ -49,11 +80,22 @@ on:
       - 'samples/menu/playlist_nav/**'
       - 'samples/network/command_frames/**'
       - 'samples/menu/nav_repeat_stall/**'
+      - 'samples/menu/pad_tag_rows/**'
+      - 'input/input_pad_tag.h'
+      - 'input/input_driver.c'
+      - 'input/drivers_joypad/test_joypad.c'
+      - 'tasks/task_autodetect.c'
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
+      - 'runloop.h'
+      - 'retroarch.c'
+      - 'runtime_file.c'
+      - 'tasks/task_save.c'
+      - 'samples/tasks/content_load/**'
       - 'samples/menu/network_settings/**'
       - 'intl/msg_hash_lbl.h'
       - 'msg_hash_lbl_str.h'
@@ -61,6 +103,26 @@ on:
       - 'samples/menu/setting_command/**'
       - 'samples/menu/core_info_page/**'
       - 'samples/menu/load_content_filter/**'
+      - 'samples/menu/core_warning/**'
+      - 'samples/tasks/core_load_paths/**'
+      - 'samples/tasks/content_load/harness_core.c'
+      - 'core_load_check.c'
+      - 'core_load_check.h'
+      - 'core_load_file.c'
+      - 'core_load_file.h'
+      - 'runahead.c'
+      - 'retroarch.c'
+      - 'core_trust_runtime.c'
+      - 'core_trust_runtime.h'
+      - 'core_signature.c'
+      - 'core_signing_keys.h'
+      - 'core_signature.h'
+      - 'core_signature_io.c'
+      - 'runahead.h'
+      - 'Makefile.common'
+      - 'qb/config.libs.sh'
+      - 'qb/config.params.sh'
+      - 'tasks/task_netplay_find_content.c'
       - 'samples/settings/packed_rows/**'
       - 'setting_list.h'
       - 'gfx/video_defines.h'
@@ -75,67 +137,35 @@ jobs:
   menu-harness:
     name: Build and run the menu navigation harness
     runs-on: ubuntu-latest
+    env:
+      APT_PKGS: build-essential zlib1g-dev ccache
     timeout-minutes: 25
 
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          pkgs="build-essential zlib1g-dev"
-          if dpkg -s $pkgs >/dev/null 2>&1; then
-            echo "All packages already present on runner image; skipping apt."
-            exit 0
-          fi
-          for i in 1 2 3; do
-            sudo timeout 90 apt-get update -y \
-              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 && break
-            echo "apt-get update failed (attempt $i); retrying in 10s"
-            sleep 10
-          done
-          # Fetch first, under a bound: a download is safe to stop and
-          # resumes, an install is not. A mirror that stalls is left for
-          # the main archive on the next attempt.
-          for i in 1 2 3; do
-            sudo timeout 240 apt-get install -y --download-only \
-              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-              $pkgs && break
-            [ $i = 3 ] && exit 1
-            echo "package download failed or stalled (attempt $i); retrying from archive.ubuntu.com"
-            if [ ! -d /etc/apt/ra-orig ]; then
-              sudo mkdir /etc/apt/ra-orig
-              sudo cp -a /etc/apt/sources.list.d /etc/apt/ra-orig/
-              [ ! -f /etc/apt/sources.list ] || sudo cp -a /etc/apt/sources.list /etc/apt/ra-orig/
-            fi
-            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do
-              [ -f "$f" ] || continue
-              sudo sed -i -e 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu/#g' \
-                -e 's#http://azure\.archive\.ubuntu\.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$f"
-            done
-            # A refresh cut short or refused leaves apt no package lists: it
-            # is retried, without translations or command-not-found data, and
-            # the mirror is put back when the archive will not answer either.
-            upd="-o Acquire::Retries=3 -o Acquire::http::Timeout=30
-              -o Acquire::Languages=none
-              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-              -o APT::Update::Error-Mode=any"
-            ok=0
-            for j in 1 2; do
-              sudo timeout 120 apt-get update -y $upd && { ok=1; break; }
-            done
-            if [ $ok = 0 ]; then
-              sudo rm -rf /etc/apt/sources.list.d
-              sudo cp -a /etc/apt/ra-orig/sources.list.d /etc/apt/
-              [ ! -f /etc/apt/ra-orig/sources.list ] || sudo cp -a /etc/apt/ra-orig/sources.list /etc/apt/
-              sudo rm -rf /etc/apt/ra-orig
-              sudo timeout 120 apt-get update -y $upd || true
-            fi
-          done
-          sudo apt-get install -y \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-            $pkgs
-
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Apt cache key
+        id: apt
+        run: sh .github/workflows/scripts/apt-cache-key.sh "$APT_PKGS"
+
+      - name: Restore apt cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: sh .github/workflows/scripts/apt-install.sh $APT_PKGS
+
+      - name: Save apt cache
+        if: env.APT_CACHE_SAVE == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
 
       - name: Link with lld
         run: sh .github/workflows/scripts/use-lld.sh
@@ -151,7 +181,6 @@ jobs:
       - name: Enable ccache
         run: |
           set -eu
-          command -v ccache >/dev/null 2>&1 || sudo apt-get install -y -qq ccache
           export CCACHE_DIR="$HOME/.ccache"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
@@ -257,6 +286,27 @@ jobs:
           ./samples/menu/nav_repeat_stall/menu_nav_repeat_stall_test
           make -C samples/menu/nav_repeat_stall clean
 
+      - name: Build and run pad_tags_test
+        shell: bash
+        run: |
+          set -eu
+          # Two controllers shown with one name: each is told apart by
+          # a tag hashed from its own identity (its serial or address,
+          # none of which is shown, else its port, never the slot),
+          # numbered when two tags are the same, "#N" with no identity
+          # where no slot number is beside it. While two share a name,
+          # a press of a button or a pull of a trigger marks the pad's
+          # rows "Pressed" for a second and the rows' sublabels say a
+          # press finds one, except in Ozone, whose footer hint is up on
+          # the controller pages only. Test joypad pads through the real
+          # frame loop. Shares the non-Qt build made above. --bridge
+          # runs it all again with the pads read through the snapshot
+          # bridge, where a press is found in the view the poll left.
+          samples/menu/pad_tag_rows/build.sh
+          ./samples/menu/pad_tag_rows/pad_tags_test
+          ./samples/menu/pad_tag_rows/pad_tags_test --bridge
+          make -C samples/menu/pad_tag_rows clean
+
       - name: Build and run menu_icon_ownership_test
         shell: bash
         run: |
@@ -270,6 +320,7 @@ jobs:
           # threaded video. MaterialUI's playlist icon array could be
           # rebuilt under a decode still in flight. The contentless
           # cores list's icons, fallback and per core, go at deinit.
+          # RGUI's framebuffer must reach the video driver a reinit made.
           # Shares the non-Qt build made above; one binary, one run per
           # lane.
           samples/menu/menu_icon_ownership/build.sh
@@ -277,7 +328,47 @@ jobs:
           ./samples/menu/menu_icon_ownership/menu_icon_ownership_test xmb
           ./samples/menu/menu_icon_ownership/menu_icon_ownership_test materialui
           ./samples/menu/menu_icon_ownership/menu_icon_ownership_test contentless
+          ./samples/menu/menu_icon_ownership/menu_icon_ownership_test rgui
           make -C samples/menu/menu_icon_ownership clean
+
+      - name: Build and run msgbox_layout_test
+        shell: bash
+        run: |
+          set -eu
+          # A confirm box drawn by Ozone, XMB and MaterialUI through a
+          # recording font: its words all drawn, in order, on the
+          # screen and above the buttons; the next frame drawn the same,
+          # from the wrap the driver kept; and a frame at another size
+          # laid out as afresh. The tall lane fills the box on a small
+          # screen, where Ozone and MaterialUI cut the text short.
+          # Shares the non-Qt build made above.
+          samples/menu/msgbox_layout/build.sh
+          for d in ozone xmb materialui; do
+            ./samples/menu/msgbox_layout/msgbox_layout_test "$d" short
+            ./samples/menu/msgbox_layout/msgbox_layout_test "$d" tall
+            ./samples/menu/msgbox_layout/msgbox_layout_test "$d" firmware
+          done
+          # A rule under the confirm box's heading, under its last line
+          # when it wraps; none without a heading, or where the box fits
+          # only without the rule's line, or under the input dialog's
+          # label.
+          for d in ozone xmb materialui; do
+            for l in heading heading_wrap heading_none heading_fit; do
+              ./samples/menu/msgbox_layout/msgbox_layout_test "$d" "$l"
+            done
+          done
+          ./samples/menu/msgbox_layout/msgbox_layout_test xmb heading_osk
+          ./samples/menu/msgbox_layout/msgbox_layout_test materialui heading_osk
+          # The input dialog's caret, at the wrap's line breaks too.
+          ./samples/menu/msgbox_layout/msgbox_layout_test xmb caret
+          ./samples/menu/msgbox_layout/msgbox_layout_test materialui caret
+          # The input dialog opened again draws only its own text.
+          ./samples/menu/msgbox_layout/msgbox_layout_test xmb reopen
+          ./samples/menu/msgbox_layout/msgbox_layout_test materialui reopen
+          # RGUI uploads its framebuffer once per change to the box,
+          # not every frame the box is up.
+          ./samples/menu/msgbox_layout/msgbox_layout_test rgui redraw
+          make -C samples/menu/msgbox_layout clean
 
       - name: Build and run ozone_sublabel_scroll_test
         shell: bash
@@ -292,6 +383,18 @@ jobs:
           samples/menu/ozone_sublabel_scroll/build.sh
           ./samples/menu/ozone_sublabel_scroll/ozone_sublabel_scroll_test
           make -C samples/menu/ozone_sublabel_scroll clean
+
+      - name: Build and run ozone_omarchy_theme_test
+        shell: bash
+        run: |
+          set -eu
+          # The Omarchy theme reads its colours from a file at startup,
+          # when the menu opens and when the theme is chosen, never
+          # from the frame, and a key left out keeps its default.
+          # Shares the non-Qt build made above.
+          samples/menu/ozone_omarchy_theme/build.sh
+          ./samples/menu/ozone_omarchy_theme/ozone_omarchy_theme_test
+          make -C samples/menu/ozone_omarchy_theme clean
 
       - name: Build and run menu_mouse_click_test
         shell: bash
@@ -425,6 +528,12 @@ jobs:
           # a save state from the frame loop.
           samples/tasks/content_load/build.sh
           ./samples/tasks/content_load/content_load_test
+          for lane in suspend suspend-aggregate playlist close-core close-main; do
+            HARNESS_STATE_REVIEW=$lane ./samples/tasks/content_load/content_load_test
+          done
+          for lane in close-core close-main; do
+            HARNESS_STATE_REVIEW=$lane HARNESS_REVIEW_THREADED=1 ./samples/tasks/content_load/content_load_test
+          done
           make -C samples/tasks/content_load clean
 
       - name: Build and run video_filter_menu_test
@@ -463,10 +572,57 @@ jobs:
           set -eu
           # Load Content with no core lists every file an installed core
           # or a built-in player opens, however long the installed cores'
-          # extensions run together.
+          # extensions run together. Content Scan's Content Location
+          # lists files and folders, and Import Content offers Content
+          # Scan alone.
           samples/menu/load_content_filter/build.sh
           ./samples/menu/load_content_filter/load_content_filter_test
           make -C samples/menu/load_content_filter clean
+
+      - name: Build and run core_warning_test
+        shell: bash
+        run: |
+          set -eu
+          # The Security Warning is a confirm box with named buttons:
+          # Cancel starts highlighted, Left/Right stop at the ends, OK
+          # presses the highlighted button, Back and Info cancel, a
+          # press on a box an older request put up chooses nothing,
+          # and synthetic input can't answer it. Turning Check Core
+          # Signatures off always asks first.
+          samples/menu/core_warning/build.sh
+          ./samples/menu/core_warning/core_warning_test
+          make -C samples/menu/core_warning clean
+
+      - name: Build and run core_load_paths_test
+        shell: bash
+        run: |
+          set -eu
+          # Real loads through the load check, on this build with the
+          # public test key, one mode a run (MODES in its Makefile): a
+          # startup -L answered from the menu (Load Once, Always Trust,
+          # outside the cores folder, there with its probe cached, with
+          # content, a core that needs content, a core changed before
+          # Load Once) or refused with no menu; staged loads (task
+          # worker, a core changed before its open); playlist and
+          # subsystem loads, playlist and netplay subsystem refusals and
+          # netplay lobby joins, probe cached or not; a quiet probe;
+          # Load Core (started, changed before Load Once, failing to
+          # open after it, refused again with no menu); the first run's
+          # seed, with and without a menu and a refusal it holds;
+          # run-ahead's copy; Load Once lasting until another core
+          # loads; another load ending a waiting park; a built-in
+          # core's load, which ends a park as another core's load does;
+          # and the firmware box, whose answer keeps the menu's level,
+          # which a contentless core's refused probe still shows, and
+          # whose wait behind a confirm opens the menu to show it; with
+          # a null menu the load runs and says what firmware is missing;
+          # a load the Security Warning re-runs does not ask again; the
+          # box's Cancel leaves the running game as it was and spends a
+          # Load Once; a built-in core's start asks for no other core's
+          # firmware; and a load asked for while the box waits is turned
+          # away before it can change what the box's answer loads.
+          make -C samples/tasks/core_load_paths check
+          make -C samples/tasks/core_load_paths clean
 
       - name: Build and run explore_build_test
         shell: bash

@@ -13,7 +13,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Tests for the EDID reader in gfx/modeline/modeline_edid.c.
+/* Tests for the EDID reader in gfx/modeline/modeline.c.
  *
  * 1. Round trip: the block the writer produces for a CRT preset parses
  *    back to the same timing, range and name.
@@ -45,11 +45,7 @@ static void edid_log_drop(const char *fmt, ...) { (void)fmt; }
 #define RARCH_ERR  edid_log_drop
 #define RARCH_WARN edid_log_drop
 
-#include "../../../gfx/modeline/modeline_core.c"
-#include "../../../gfx/modeline/modeline_monitor.c"
-#include "../../../gfx/modeline/modeline_list.c"
-#include "../../../gfx/modeline/modeline_ini.c"
-#include "../../../gfx/modeline/modeline_edid.c"
+#include "../../../gfx/modeline/modeline.c"
 
 static int failures = 0;
 
@@ -289,8 +285,8 @@ static void test_modern(void)
    CHECK(info.product == 0x1234, "product %x", info.product);
    CHECK(info.serial == 0x12345678, "serial %x", (unsigned)info.serial);
    CHECK(info.week == 12 && info.year == 2022 && !info.model_year, "date");
-   CHECK(info.digital && info.bit_depth == 10 && info.interface == 5,
-         "input %d %u %u", info.digital, info.bit_depth, info.interface);
+   CHECK(info.digital && info.bit_depth == 10 && info.edid_interface == 5,
+         "input %d %u %u", info.digital, info.bit_depth, info.edid_interface);
    CHECK(info.width_cm == 60 && info.height_cm == 34, "size");
    CHECK(info.features == 0xea, "features");
    CHECK(info.red_x == 640 && info.red_y == 330, "red %u %u", info.red_x, info.red_y);
@@ -596,7 +592,7 @@ static void test_synthesize(void)
    in.hfreq_max   = 100920;
    in.pclock_max  = 533333328u;
    in.bit_depth   = 8;
-   in.interface   = 5;        /* DisplayPort */
+   in.edid_interface = 5;        /* DisplayPort */
    strlcpy(in.name, "Internal", sizeof(in.name));
    strlcpy(in.text, "DCP timings", sizeof(in.text));
    in.n_timings   = 1;
@@ -625,8 +621,8 @@ static void test_synthesize(void)
    CHECK(!strcmp(info.manufacturer, "APP"), "manufacturer '%s'", info.manufacturer);
    CHECK(info.product == 0xa049, "product 0x%04x", info.product);
    CHECK(info.serial == 4251086178u, "serial %lu", (unsigned long)info.serial);
-   CHECK(info.digital && info.bit_depth == 8 && info.interface == 5,
-         "input %d %u %u", info.digital, info.bit_depth, info.interface);
+   CHECK(info.digital && info.bit_depth == 8 && info.edid_interface == 5,
+         "input %d %u %u", info.digital, info.bit_depth, info.edid_interface);
    CHECK(info.width_cm == 29 && info.height_cm == 18, "size %u x %u",
          info.width_cm, info.height_cm);
    CHECK(info.gamma_x100 == 0, "gamma %u", info.gamma_x100);
@@ -691,8 +687,50 @@ static void test_synthesize(void)
    CHECK(modeline_edid_synthesize(&in, block, 64) == 0, "short buffer");
 }
 
+static void test_scale_bounds(void)
+{
+   video_modeline_t source, target;
+   video_modeline_range_t range;
+   video_modeline_gen_t *gen = (video_modeline_gen_t*)calloc(1, sizeof(*gen));
+   CHECK(gen != NULL, "generator allocation");
+   if (!gen) return;
+   CHECK(!scale_into_range_i(0, 192, 240), "zero integer scale");
+   CHECK(!scale_into_range_i(-1, 192, 240), "negative integer scale");
+   CHECK(scale_into_range_i(1, INT_MAX, INT_MAX) == INT_MAX,
+         "large integer scale is bounded");
+   CHECK(!scale_into_range_i(INT_MAX - 1, INT_MAX, INT_MAX),
+         "integer product overflow");
+   CHECK(scale_into_range_i(INT_MAX, INT_MAX, INT_MAX) == 1,
+         "integer endpoint");
+   CHECK(!scale_into_range_d(0.0, 49.5, 65.0), "zero refresh");
+   CHECK(!scale_into_range_d(-1.0, 49.5, 65.0), "negative refresh");
+   CHECK(!scale_into_range_d(DBL_MIN, 49.5, 65.0), "unrepresentable scale");
+   CHECK(!scale_into_range_d(HUGE_VAL, 49.5, 65.0), "infinite refresh");
+   CHECK(scale_into_range_d(0.5, 49.5, 65.0) == 99,
+         "fractional refresh integer multiple");
+   CHECK(scale_into_range_d(24.0, 48.0, 72.0) == 2,
+         "movie refresh multiple");
+   CHECK(!scale_into_range_d(24.0, 49.5, 65.0),
+         "no refresh multiple in range");
+   CHECK(scale_into_range_d(0.3, 0.9, 1.2) == 4,
+         "rounded product still meets lower bound");
+   memset(&source, 0, sizeof(source));
+   memset(&target, 0, sizeof(target));
+   memset(&range, 0, sizeof(range));
+   source.hactive = target.hactive = 640;
+   source.vactive = target.vactive = 360;
+   source.vfreq = 24.0;
+   range.vfreq_min = 49.5;
+   range.vfreq_max = 65.0;
+   CHECK(modeline_create(&source, &target, &range, gen) < 0
+         && (target.result.weight & MODELINE_R_OUT_OF_RANGE),
+         "zero-rate server mode is rejected without spinning");
+   free(gen);
+}
+
 int main(void)
 {
+   test_scale_bounds();
    test_round_trip();
    test_synthesize();
    test_modern();

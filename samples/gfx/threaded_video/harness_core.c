@@ -46,6 +46,11 @@ static int hw_mode;
  * frontend then does on the strength of an optional extension is a
  * validation error here. */
 static int hw_own_device;
+/* HARNESS_CORE_IGNORE_REQUIRED_EXTS (with HARNESS_CORE_HW_VULKAN=2):
+ * create_device leaves the required extensions out, as Flycast does,
+ * for the frontend to add. =2 also resolves vkCreateDevice through
+ * the vkGetInstanceProcAddr it gets from the one it was given. */
+static int hw_ignore_required_exts;
 /* HARNESS_CORE_HW_VULKAN=3: the core caches its context across a video
  * reinit (hw_render.cache_context), as Azahar does: the frontend keeps
  * the instance and device and calls neither context_destroy nor
@@ -466,6 +471,18 @@ static void hw_context_reset(void)
       hw_image_create();
 }
 
+/* Devices made through create_device, and destroy_device calls. Each
+ * must have had its destroy_device by retro_deinit: past it the
+ * frontend closes this library, and a call then lands in unmapped
+ * code. */
+static unsigned hw_devices_created;
+static unsigned hw_devices_destroyed;
+
+static void hw_destroy_device(void)
+{
+   hw_devices_destroyed++;
+}
+
 static bool hw_create_device(struct retro_vulkan_context *context,
       VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surface,
       PFN_vkGetInstanceProcAddr gipa,
@@ -481,8 +498,7 @@ static bool hw_create_device(struct retro_vulkan_context *context,
    PFN_vkGetPhysicalDeviceSurfaceSupportKHR surface_support =
       (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)
       gipa(instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
-   PFN_vkCreateDevice create_device = (PFN_vkCreateDevice)
-      gipa(instance, "vkCreateDevice");
+   PFN_vkCreateDevice create_device;
    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
       gipa(instance, "vkGetDeviceProcAddr");
    PFN_vkGetDeviceQueue get_queue;
@@ -495,6 +511,11 @@ static bool hw_create_device(struct retro_vulkan_context *context,
    uint32_t i;
    static const float prio = 1.0f;
 
+   if (hw_ignore_required_exts == 2)
+      gipa = (PFN_vkGetInstanceProcAddr)gipa(instance,
+            "vkGetInstanceProcAddr");
+   create_device = gipa
+      ? (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice") : NULL;
    if (!enum_gpus || !family_props || !create_device || !gdpa)
       return false;
    if (gpu == VK_NULL_HANDLE)
@@ -527,13 +548,14 @@ static bool hw_create_device(struct retro_vulkan_context *context,
    di.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
    di.queueCreateInfoCount    = 1;
    di.pQueueCreateInfos       = &qi;
-   di.enabledExtensionCount   = num_exts;
+   di.enabledExtensionCount   = hw_ignore_required_exts ? 0 : num_exts;
    di.ppEnabledExtensionNames = exts;
    di.enabledLayerCount       = num_layers;
    di.ppEnabledLayerNames     = layers;
    di.pEnabledFeatures        = features;
    if (create_device(gpu, &di, NULL, &device) != VK_SUCCESS)
       return false;
+   hw_devices_created++;
 
    get_queue = (PFN_vkGetDeviceQueue)gdpa(device, "vkGetDeviceQueue");
    context->gpu                             = gpu;
@@ -545,13 +567,14 @@ static bool hw_create_device(struct retro_vulkan_context *context,
    return true;
 }
 
-/* Version 1: create_device, and the frontend destroys what it made. */
+/* Version 1: create_device, and the frontend destroys what it made;
+ * destroy_device only counts, and must come while this library is loaded. */
 static const struct retro_hw_render_context_negotiation_interface_vulkan hw_negotiation = {
    RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN,
    1,
    NULL,
    hw_create_device,
-   NULL
+   hw_destroy_device
 };
 
 /* The image goes with the context, and the frontend is not told. */
@@ -576,6 +599,12 @@ RETRO_API unsigned harness_core_hw_cached(void) { return hw_cache_context; }
 
 /* context_reset calls so far: a cached context takes none on a reinit. */
 RETRO_API unsigned harness_core_hw_resets(void) { return hw_resets; }
+
+/* The interface the core holds, for a thread of the core's own. */
+RETRO_API const struct retro_hw_render_interface_vulkan *harness_core_hw_vk(void)
+{
+   return hw_vk;
+}
 
 /* Withdraw the image and destroy it; retro_run pushes dupes until
  * harness_core_hw_restore(). */
@@ -617,6 +646,8 @@ void retro_set_environment(retro_environment_t cb)
       hw_mode          = (hw && *hw) ? 1 : 0;
       hw_own_device    = (hw && *hw == '2') ? 1 : 0;
       hw_cache_context = (hw && *hw == '3') ? 1 : 0;
+      hw = getenv("HARNESS_CORE_IGNORE_REQUIRED_EXTS");
+      hw_ignore_required_exts = (hw && *hw) ? (*hw == '2' ? 2 : 1) : 0;
    }
    /* RGB565 by default; XRGB8888 with HARNESS_CORE_XRGB8888 set. The
     * two take different paths through a driver - Vulkan converts
@@ -647,7 +678,19 @@ void retro_set_input_state(retro_input_state_t cb) { (void)cb; }
 static void harness_env_init(void);
 static void harness_env_report(void);
 void retro_init(void) { harness_env_init(); }
-void retro_deinit(void) { harness_env_report(); }
+void retro_deinit(void)
+{
+   if (hw_devices_created)
+   {
+      if (hw_devices_destroyed == hw_devices_created)
+         fprintf(stderr, "harness: destroy_device ran before retro_deinit (%u of %u)\n",
+               hw_devices_destroyed, hw_devices_created);
+      else
+         fprintf(stderr, "harness: FAIL destroy_device ran %u times for %u devices by retro_deinit\n",
+               hw_devices_destroyed, hw_devices_created);
+   }
+   harness_env_report();
+}
 unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_get_system_info(struct retro_system_info *info)
 {
@@ -744,10 +787,21 @@ RETRO_API void harness_core_fb_access(unsigned a) { harness_fb_access = a; }
 static unsigned harness_stamp;
 /* The number the last frame pushed, not a dupe, carried */
 static unsigned harness_last_pushed;
+/* The number last written to the core's own buffer: a dupe frame
+ * writes it too, so a frame pushed from that buffer earlier now reads
+ * this */
+static unsigned harness_last_written;
+/* Whether the last frame pushed was rendered into a loan */
+static unsigned harness_last_lent;
+/* Frames pushed from the core's own buffer after a declined loan */
+static unsigned harness_fb_declined_pushes;
 RETRO_API void harness_core_stamp(unsigned on)      { harness_stamp = on; }
 RETRO_API unsigned harness_core_last_pushed(void)   { return harness_last_pushed; }
+RETRO_API unsigned harness_core_last_written(void)  { return harness_last_written; }
+RETRO_API unsigned harness_core_last_lent(void)     { return harness_last_lent; }
 RETRO_API unsigned harness_core_fb_granted(void)   { return harness_fb_granted; }
 RETRO_API unsigned harness_core_fb_uncached(void)  { return harness_fb_uncached; }
+RETRO_API unsigned harness_core_fb_declined_pushes(void) { return harness_fb_declined_pushes; }
 
 /* The same switches from the environment, for a core RetroArch loads
  * itself (samples/gfx/menu_wine/swfb.py): HARNESS_CORE_SW_FB as
@@ -855,6 +909,8 @@ void retro_run(void)
          *(uint16_t*)px = (uint16_t)v;
    }
    push = dst;
+   if (dst == frame)
+      harness_last_written = n;
    if (harness_use_fb == 2 && h == H)
    {
       /* Cropped window: CROP_Y rows down and CROP_X pixels in, at the
@@ -868,6 +924,9 @@ void retro_run(void)
    else
    {
       harness_last_pushed = n;
+      harness_last_lent   = dst != frame;
+      if (harness_use_fb && h == H && dst == frame)
+         harness_fb_declined_pushes++;
       video_cb(push, out_w, out_h, pitch);
    }
 }
